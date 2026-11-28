@@ -16,6 +16,24 @@ impl StreamingDatabase {
         })
     }
 
+    /// Open a database sharing descriptor and memory budgets with other handles.
+    pub fn open_with_resources(
+        path: impl AsRef<Path>,
+        options: Options,
+        resources: Arc<ResourceGovernor>,
+    ) -> Result<Self> {
+        Database::open_with_resources(path, options, Some(resources)).map(|inner| Self {
+            inner: Arc::new(inner),
+            write_gate: Arc::new(Mutex::new(())),
+        })
+    }
+
+    /// Возвращает общий governor, если он был подключён при open.
+    #[must_use]
+    pub fn resource_governor(&self) -> Option<Arc<ResourceGovernor>> {
+        self.inner.filesystem.0.clone()
+    }
+
     /// Записывает или заменяет значение одного ключа.
     pub fn put(
         &self,
@@ -49,7 +67,7 @@ impl StreamingDatabase {
     fn retry_after_memtable_full(&self, mut operation: impl FnMut() -> Result<()>) -> Result<()> {
         match operation() {
             Err(Error::ResourceLimit {
-                resource: "memtable_memory",
+                resource: "memtable_memory" | "shared_memtable_bytes",
                 ..
             }) => {
                 self.flush()?;
@@ -92,9 +110,18 @@ impl StreamingDatabase {
         self.inner.ensure_open()?;
         let owned_range = OwnedRange::from_range(&range)?;
         let limits = self.inner.options.limits()?;
-        let (lock_lease, snapshot, version, mut sources) = {
+        let (lock_lease, snapshot, version, mut sources, memory_lease) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
+            let memory_lease = reserve(
+                self.inner.filesystem.0.as_ref().map(|r| &r.iterators),
+                state.mutable.memory_usage().saturating_add(
+                    state
+                        .pending_flush
+                        .as_ref()
+                        .map_or(0, |p| p.memtable.memory_usage()),
+                ),
+            )?;
             let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = vec![(
                 0,
                 Box::new(crate::entry_cursor::VecEntryCursor::new(
@@ -114,6 +141,7 @@ impl StreamingDatabase {
                 snapshot,
                 Arc::clone(&state.version),
                 sources,
+                memory_lease,
             )
         };
         if snapshot.is_none() {
@@ -134,6 +162,7 @@ impl StreamingDatabase {
                 self.inner.options.max_compaction_bytes,
                 read_options.verify_checksums,
                 version.handle_pool(),
+                &self.inner.filesystem,
             )?;
             sources.push((priority, Box::new(cursor)));
             priority = priority.checked_add(1).ok_or(Error::ResourceLimit {
@@ -144,7 +173,8 @@ impl StreamingDatabase {
         }
         Ok(
             DbIterator::new_cursors(sources, snapshot, owned_range, read_options.limit)?
-                .with_leases(version, lock_lease),
+                .with_leases(version, lock_lease)
+                .with_memory_lease(memory_lease),
         )
     }
 
@@ -180,8 +210,8 @@ impl StreamingDatabase {
         self.inner.cache_stats()
     }
 
-    /// Resident SST FD metrics для GET/scan/compaction inputs этого Database.
-    /// WAL/MANIFEST/LOCK, temporary validation/outputs и другие CF вне pool.
+    /// Resident SST FD metrics для GET/scan/compaction inputs.
+    /// Для opted-in handle это общий pool; остальные FD учитывает ResourceGovernor.
     pub fn table_handle_stats(&self) -> Result<forgedb_sstable::TableHandleStats> {
         self.inner.table_handle_stats()
     }

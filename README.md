@@ -4,10 +4,10 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 
 ## Статус версий
 
-- текущая версия исходников: **v1.0.1 — Maintenance & Reliability**;
+- текущая версия исходников: **v1.1.0 — Resource Governor**;
 - первый стабильный выпуск: **[v1.0.0](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.0.0)**;
 - опубликованные бинарники: [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases);
-- оставшиеся задачи: **#31 — глобальные FD limits, #35 — mixed-family transactions, #27 — crates.io package name**.
+- оставшиеся задачи: **#35 — mixed-family transactions, #27 — crates.io package name**; #31 — общий FD budget доступен opt-in; независимые opens остаются вне него..
 
 ## Возможности ForgeDB 1.x
 
@@ -43,6 +43,31 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 - lazy random-access SST reader: header/footer и служебные blocks проверяются при открытии, data blocks читаются при запросе с CRC32C;
 - measurement throughput и read latency p50/p95/p99 в `point_lookup_bench`.
 
+## v1.1.0 — Resource Governor
+
+Новый opt-in `Arc<ResourceGovernor>` позволяет нескольким базам и named Column Families разделять FD budget, общий SST LRU и block cache, memtable, индекс/filter, scan residency и maintenance admission. Переполнение возвращает `Error::ResourceLimit` вместо неограниченного открытия файлов. Существующий `Database::open(path, options)` сохраняет независимые лимиты.
+
+```rust
+use std::sync::Arc;
+use forgedb::{Database, Options, ResourceGovernor, ResourceLimits, Result};
+
+fn run() -> Result<()> {
+    let resources = Arc::new(ResourceGovernor::new(ResourceLimits {
+        file_descriptors: 64,
+        cached_sst_handles: 32,
+        reserved_descriptors: 2,
+        ..ResourceLimits::default()
+    })?);
+    let a = Database::open_with_resources("./a", Options::default(), Arc::clone(&resources))?;
+    let b = Database::open_with_resources("./b", Options::default(), Arc::clone(&resources))?;
+    println!("{:?}", resources.stats()?);
+    a.close()?;
+    b.close()
+}
+```
+
+Лимиты охватывают только участвующие экземпляры ForgeDB, а memory charges — оценки выбранных структур, не RSS. Подробный контракт: [Resource Governor](docs/RESOURCE_GOVERNOR.md), [изменения v1.1.0](docs/releases/V1.1.0.md).
+
 ## v1.0.1 — Maintenance & Reliability
 
 - storage runtime разделён на обычные Rust-модули, без `include!`;
@@ -67,11 +92,11 @@ forgedb doctor ./restored-data --deep
 
 `doctor` и `GET/SCAN` используют read-only путь и не создают каталог по ошибочному пути. Для SCAN на непересекающихся L1+ выбор SST теперь выполняется binary range seek — O(log N + K) кандидатов вместо полного O(N) просмотра. WAL/SSTable/MANIFEST/CF_REGISTRY layouts не меняются.
 
-**Стабильный выпуск не равен обещанию всех функций DBMS.** Нет process-wide FD лимита (#31), атомарных операций между families (#35), encryption/authentication, сетевого сервера. **Имя crates.io `forgedb` занято другим проектом** (#27), поэтому не утверждается, что данный crate доступен в registry. Для Rust используйте зависимость по Git tag:
+**Стабильный выпуск не равен обещанию всех функций DBMS.** В v1.0.0 не было общего FD лимита (добавлен opt-in в v1.1.0); по-прежнему нет атомарных операций между families (#35), encryption/authentication, сетевого сервера. **Имя crates.io `forgedb` занято другим проектом** (#27), поэтому не утверждается, что данный crate доступен в registry. Для Rust используйте зависимость по Git tag:
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.0.1" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.1.0" }
 ```
 
 Статус, приемочные критерии и риски: [GA_READINESS](docs/GA_READINESS.md), [релиз v1.0.0](docs/releases/V1.0.0.md), [архив V1](docs/formats/LOGICAL_ARCHIVE_V1.md), [ADR 0020](docs/adr/0020-stable-ga-portable-archive.md).
@@ -323,7 +348,7 @@ cargo build --locked --workspace --release
 
 Основная CI matrix: Ubuntu stable, Windows stable и Rust 1.89.
 
-## Ограничения v1.0.1
+## Ограничения v1.1.0
 
 - isolation — snapshot isolation, не serializable;
 - обязательна write-write conflict detection, но full read-write validation пока отсутствует;
@@ -334,7 +359,7 @@ cargo build --locked --workspace --release
 - retired SST очищаются автоматически после compaction и вручную по вызову при освобождении reader handles; кросс-рестартная GC отсутствует;
 - auto-flush при заполнении memtable синхронен, однократен и применяется к публичным `put/delete/write` и transaction commit;
 - `max_background_flushes/max_background_compactions` и `wal_file_size` пока зарезервированы; фоновых worker pools нет;
-- общий per-DB SST read pool ограничен `table_cache_capacity`; временные validation handles, writers, LOCK и другие families вне бюджета. Общий RSS и временную память запросов не ограничивает `block_cache_size`;
+- при обычном open per-DB SST read pool ограничен `table_cache_capacity`; общий opt-in governor дополнительно учитывает validation, writers, LOCK и participating families. Независимые opens, сторонние дескрипторы, RSS и произвольные буферы caller вне этого контракта;
 - data blocks проверяются при обращении; индекс, фильтр, свойства и footer — при открытии; deep verify независимо проверяет полное содержимое;
 - benchmark не задаёт фиксированных performance thresholds: результаты зависят от среды;
 - reverse iterator и range tombstones отсутствуют;
@@ -342,6 +367,8 @@ cargo build --locked --workspace --release
 
 ## Документация
 
+- [`docs/releases/V1.1.0.md`](docs/releases/V1.1.0.md);
+- [`docs/RESOURCE_GOVERNOR.md`](docs/RESOURCE_GOVERNOR.md);
 - [`docs/releases/V1.0.1.md`](docs/releases/V1.0.1.md);
 - [`docs/REGISTRY.md`](docs/REGISTRY.md);
 - [`docs/MAINTENANCE_AUDIT.md`](docs/MAINTENANCE_AUDIT.md);

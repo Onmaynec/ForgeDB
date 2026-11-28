@@ -29,12 +29,14 @@ pub struct Options {
     pub restart_interval: usize,
     /// Число бит Bloom filter на один ключ.
     pub bloom_bits_per_key: u16,
-    /// Максимальный объём resident block cache в байтах.
+    /// Максимальный объём resident block cache в байтах при обычном open.
+    /// При open_with_resources действует общий ResourceLimits::block_cache_bytes.
     pub block_cache_size: usize,
     /// Максимум resident SST handles в общем LRU GET, streaming scan и
     /// compaction input одного Database. Не глобальная FD квота процесса:
     /// начальная metadata validation, SST writes, WAL/MANIFEST/LOCK и другие
-    /// именованные Column Families в budget не входят.
+    /// именованные Column Families в budget не входят. При open_with_resources
+    /// действует общий ResourceLimits::cached_sst_handles.
     pub table_cache_capacity: usize,
     /// Число уровней LSM.
     pub level_count: usize,

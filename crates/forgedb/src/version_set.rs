@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
+use crate::managed_fs::ManagedFs;
+use crate::resources::{Lease, reserve};
 use forgedb_core::{DatabaseId, Error, Limits, Result, SequenceNumber};
-use forgedb_fs::NativeFileSystem;
 use forgedb_manifest::ManifestState;
 use forgedb_sstable::{
     BlockCache, CacheStats, TableHandlePool, TableHandleStats, TableLookup, TableMeta, TableReader,
@@ -15,6 +16,7 @@ use crate::table_scan::TableSnapshotLookup;
 pub(crate) struct TableHandle {
     metadata: TableMeta,
     reader: Arc<TableReader>,
+    _metadata_lease: Option<Arc<Lease>>,
 }
 
 impl TableHandle {
@@ -37,6 +39,7 @@ impl TableHandle {
 #[derive(Clone, Debug)]
 pub(crate) struct VersionSet {
     directory: PathBuf,
+    filesystem: ManagedFs,
     levels: Vec<Vec<TableHandle>>,
     block_cache: Arc<BlockCache>,
     handle_pool: Arc<TableHandlePool>,
@@ -52,6 +55,29 @@ impl VersionSet {
         max_file_size: u64,
         cache_capacities: (usize, usize),
     ) -> Result<Self> {
+        Self::open_managed(
+            directory,
+            identity,
+            manifest,
+            limits,
+            level_count,
+            max_file_size,
+            cache_capacities,
+            &ManagedFs::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_managed(
+        directory: &Path,
+        identity: DatabaseId,
+        manifest: &ManifestState,
+        limits: &Limits,
+        level_count: usize,
+        max_file_size: u64,
+        cache_capacities: (usize, usize),
+        filesystem: &ManagedFs,
+    ) -> Result<Self> {
         let (block_cache_size, table_cache_capacity) = cache_capacities;
         if level_count < 2 {
             return Err(Error::invalid_argument(
@@ -59,12 +85,14 @@ impl VersionSet {
                 "VersionSet требует минимум L0 и L1",
             ));
         }
-        let filesystem = NativeFileSystem;
-        let handle_pool = Arc::new(TableHandlePool::new(table_cache_capacity));
+        let handle_pool = filesystem.0.as_ref().map_or_else(
+            || Arc::new(TableHandlePool::new(table_cache_capacity)),
+            |r| Arc::clone(&r.handle_pool),
+        );
         let mut levels = (0..level_count).map(|_| Vec::new()).collect::<Vec<_>>();
         for metadata in &manifest.l0_files {
             let reader = TableReader::open(
-                &filesystem,
+                filesystem,
                 directory,
                 identity,
                 metadata,
@@ -74,6 +102,7 @@ impl VersionSet {
             .with_native_pool(Arc::clone(&handle_pool))?;
             levels[0].push(TableHandle {
                 metadata: metadata.clone(),
+                _metadata_lease: metadata_lease(filesystem, &reader)?,
                 reader: Arc::new(reader),
             });
         }
@@ -90,7 +119,7 @@ impl VersionSet {
                 ));
             }
             let reader = TableReader::open(
-                &filesystem,
+                filesystem,
                 directory,
                 identity,
                 &leveled.table,
@@ -100,13 +129,18 @@ impl VersionSet {
             .with_native_pool(Arc::clone(&handle_pool))?;
             levels[level].push(TableHandle {
                 metadata: leveled.table.clone(),
+                _metadata_lease: metadata_lease(filesystem, &reader)?,
                 reader: Arc::new(reader),
             });
         }
         let version = Self {
             directory: directory.to_path_buf(),
+            filesystem: filesystem.clone(),
             levels,
-            block_cache: Arc::new(BlockCache::new(block_cache_size)),
+            block_cache: filesystem.0.as_ref().map_or_else(
+                || Arc::new(BlockCache::new(block_cache_size)),
+                |r| Arc::clone(&r.block_cache),
+            ),
             handle_pool,
         };
         version.validate(limits)?;
@@ -126,6 +160,7 @@ impl VersionSet {
         })?;
         level_zero.push(TableHandle {
             metadata,
+            _metadata_lease: metadata_lease(&self.filesystem, &reader)?,
             reader: Arc::new(reader.with_native_pool(Arc::clone(&self.handle_pool))?),
         });
         next.validate(limits)?;
@@ -169,6 +204,7 @@ impl VersionSet {
             })?;
             files.push(TableHandle {
                 metadata,
+                _metadata_lease: metadata_lease(&self.filesystem, &reader)?,
                 reader: Arc::new(reader.with_native_pool(Arc::clone(&self.handle_pool))?),
             });
             files.sort_by(|left, right| {
@@ -293,6 +329,20 @@ impl VersionSet {
     }
 
     /// Все поколения VersionSet и streaming cursors разделяют один SST FD budget.
+    pub(crate) fn filesystem(&self) -> &ManagedFs {
+        &self.filesystem
+    }
+
+    pub(crate) fn empty_generation(&self) -> Self {
+        Self {
+            directory: self.directory.clone(),
+            filesystem: self.filesystem.clone(),
+            levels: Vec::new(),
+            block_cache: Arc::clone(&self.block_cache),
+            handle_pool: Arc::clone(&self.handle_pool),
+        }
+    }
+
     pub(crate) fn handle_pool(&self) -> Arc<TableHandlePool> {
         Arc::clone(&self.handle_pool)
     }
@@ -306,8 +356,11 @@ impl VersionSet {
 
     pub(crate) fn evict_cached_table(&self, file_number: u64) -> Result<()> {
         // На Windows remove_file должен идти только ПОСЛЕ закрытия pooled FD.
-        self.handle_pool.evict_table(file_number)?;
-        self.block_cache.evict_table(file_number)
+        let path = self
+            .directory
+            .join(forgedb_sstable::sst_file_name(file_number));
+        self.handle_pool.evict_path(&path)?;
+        self.block_cache.evict_path(&path)
     }
 
     /// Streaming scan: L0 остаётся newest-first с проверкой каждого overlapping
@@ -481,6 +534,14 @@ fn validate_level_metadata(level_index: usize, files: &[TableMeta], limits: &Lim
         }
     }
     Ok(())
+}
+
+fn metadata_lease(filesystem: &ManagedFs, reader: &TableReader) -> Result<Option<Arc<Lease>>> {
+    Ok(reserve(
+        filesystem.0.as_ref().map(|r| &r.metadata),
+        reader.estimated_metadata_bytes(),
+    )?
+    .map(Arc::new))
 }
 
 #[cfg(test)]

@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use forgedb_core::{DatabaseId, Error, Result};
@@ -16,10 +17,10 @@ use forgedb_fs::{FileSystem, NativeFileSystem};
 use crate::{SST_HEADER_SIZE, TableMeta, decode_header, read_exact_at};
 
 /// Диагностика resident SST handles (point GET, streaming scan, compaction inputs).
-/// Metadata validation, SST writes, WAL/MANIFEST/LOCK и другие DB вне счётчика.
+/// Metadata validation, SST writes, WAL/MANIFEST/LOCK вне счётчика; shared pool может включать несколько DB.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TableHandleStats {
-    /// Конфигурационный максимум resident SST handles этого Database.
+    /// Конфигурационный максимум resident SST handles этого pool.
     pub capacity: usize,
     /// Текущее число open handles внутри LRU.
     pub open_handles: usize,
@@ -35,17 +36,18 @@ pub struct TableHandleStats {
 
 #[derive(Debug)]
 struct CachedHandle {
-    path: std::path::PathBuf,
+    identity: DatabaseId,
+    number: u64,
     file: File,
     access: u64,
 }
 
 #[derive(Debug, Default)]
 struct PoolState {
-    opened: BTreeMap<u64, CachedHandle>,
-    seen: BTreeSet<u64>,
+    opened: BTreeMap<PathBuf, CachedHandle>,
+    seen: BTreeMap<PathBuf, u64>,
     // Sorted LRU: (access counter, SST number). O(log N) insert/eviction.
-    lru: BTreeSet<(u64, u64)>,
+    lru: BTreeSet<(u64, PathBuf)>,
     clock: u64,
     hits: u64,
     misses: u64,
@@ -66,6 +68,8 @@ impl PoolState {
 pub struct TableHandlePool {
     capacity: usize,
     state: Mutex<PoolState>,
+    waiting: AtomicUsize,
+    active: AtomicUsize,
 }
 
 impl TableHandlePool {
@@ -74,7 +78,18 @@ impl TableHandlePool {
         Self {
             capacity,
             state: Mutex::new(PoolState::default()),
+            waiting: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
         }
+    }
+
+    /// Independent active and waiting read gauges, sampled without the pool mutex.
+    #[must_use]
+    pub fn read_activity(&self) -> (usize, usize) {
+        (
+            self.active.load(Ordering::Relaxed),
+            self.waiting.load(Ordering::Relaxed),
+        )
     }
 
     pub fn stats(&self) -> Result<TableHandleStats> {
@@ -109,15 +124,18 @@ impl TableHandlePool {
         metadata: &TableMeta,
         read: impl FnOnce(&mut File) -> Result<T>,
     ) -> Result<T> {
+        let waiting = Gauge::enter(&self.waiting);
         let mut state = self.lock()?;
+        drop(waiting);
+        let _active = Gauge::enter(&self.active);
         let number = metadata.file_number;
-        let was_open = state.opened.contains_key(&number);
-        if let Some(existing) = state.opened.get(&number) {
-            if existing.path != path {
-                return Err(Error::InternalInvariant {
-                    invariant: "I-SST-HANDLE-PATH-IDENTITY",
-                    reason: "один file_number назначен двум разным путям".to_owned(),
-                });
+        let was_open = state.opened.contains_key(path);
+        if let Some(existing) = state.opened.get(path) {
+            if existing.identity != identity || existing.number != number {
+                return Err(Error::corruption(
+                    "SSTable handle",
+                    "cached path belongs to another database",
+                ));
             }
         } else {
             if self.capacity == 0 {
@@ -135,12 +153,12 @@ impl TableHandlePool {
                         .lru
                         .iter()
                         .next()
-                        .copied()
+                        .cloned()
                         .ok_or(Error::InternalInvariant {
                             invariant: "I-SST-HANDLE-LRU",
                             reason: "open_handles > 0, но LRU пуст".to_owned(),
                         })?;
-                state.lru.remove(&(access, oldest));
+                state.lru.remove(&(access, oldest.clone()));
                 state
                     .opened
                     .remove(&oldest)
@@ -169,17 +187,18 @@ impl TableHandlePool {
                     "последовательности в header не совпадают с MANIFEST",
                 ));
             }
-            if state.seen.contains(&number) {
+            if state.seen.contains_key(path) {
                 state.reopens = state.reopens.saturating_add(1);
             } else {
-                state.seen.insert(number);
+                state.seen.insert(path.to_path_buf(), number);
             }
             state.misses = state.misses.saturating_add(1);
             let access = state.tick();
             state.opened.insert(
-                number,
+                path.to_path_buf(),
                 CachedHandle {
-                    path: path.to_path_buf(),
+                    identity,
+                    number,
                     file,
                     access,
                 },
@@ -195,27 +214,24 @@ impl TableHandlePool {
         // Даже при повторном чтении File владеет handle до конца callback.
         let previous = state
             .opened
-            .get(&number)
+            .get(path)
             .ok_or(Error::InternalInvariant {
                 invariant: "I-SST-HANDLE-LRU",
                 reason: "открытый reader отсутствует в pool".to_owned(),
             })?
             .access;
-        if was_open && !state.lru.remove(&(previous, number)) {
+        if was_open && !state.lru.remove(&(previous, path.to_path_buf())) {
             return Err(Error::InternalInvariant {
                 invariant: "I-SST-HANDLE-LRU",
                 reason: "resident handle отсутствует в LRU индексе".to_owned(),
             });
         }
         let access = state.tick();
-        state.lru.insert((access, number));
-        let entry = state
-            .opened
-            .get_mut(&number)
-            .ok_or(Error::InternalInvariant {
-                invariant: "I-SST-HANDLE-LRU",
-                reason: "открытый reader отсутствует в pool".to_owned(),
-            })?;
+        state.lru.insert((access, path.to_path_buf()));
+        let entry = state.opened.get_mut(path).ok_or(Error::InternalInvariant {
+            invariant: "I-SST-HANDLE-LRU",
+            reason: "открытый reader отсутствует в pool".to_owned(),
+        })?;
         entry.access = access;
         read(&mut entry.file)
     }
@@ -223,9 +239,36 @@ impl TableHandlePool {
     /// При удалении retired SST закрыть cached handle ДО Windows remove_file.
     /// Вызывающий код проверил, что TableReader больше не удерживается snapshot.
     pub fn evict_table(&self, file_number: u64) -> Result<()> {
+        self.evict_matching(|_, number| number == file_number)
+    }
+
+    /// Evict only the specified path in a shared pool.
+    pub fn evict_path(&self, path: &Path) -> Result<()> {
+        Self::remove_path(&mut *self.lock()?, path)
+    }
+
+    /// Release all cached handles belonging to one database.
+    pub fn evict_directory(&self, directory: &Path) -> Result<()> {
+        self.evict_matching(|path, _| path.parent() == Some(directory))
+    }
+
+    fn evict_matching(&self, matches: impl Fn(&Path, u64) -> bool) -> Result<()> {
         let mut state = self.lock()?;
-        if let Some(removed) = state.opened.remove(&file_number) {
-            if !state.lru.remove(&(removed.access, file_number)) {
+        let paths = state
+            .seen
+            .iter()
+            .filter(|(p, number)| matches(p, **number))
+            .map(|(p, _)| p.clone())
+            .collect::<Vec<_>>();
+        for path in paths {
+            Self::remove_path(&mut state, &path)?;
+        }
+        Ok(())
+    }
+
+    fn remove_path(state: &mut PoolState, path: &Path) -> Result<()> {
+        if let Some(removed) = state.opened.remove(path) {
+            if !state.lru.remove(&(removed.access, path.to_path_buf())) {
                 return Err(Error::InternalInvariant {
                     invariant: "I-SST-HANDLE-LRU",
                     reason: "evicted handle отсутствует в LRU индексе".to_owned(),
@@ -233,9 +276,22 @@ impl TableHandlePool {
             }
             state.evictions = state.evictions.saturating_add(1);
         }
-        // ID retired и больше никогда не будет повторно использоваться:
-        // не накапливаем бесконечный seen set при частых compactions.
-        state.seen.remove(&file_number);
+        state.seen.remove(path);
         Ok(())
+    }
+}
+
+struct Gauge<'a>(&'a AtomicUsize);
+
+impl<'a> Gauge<'a> {
+    fn enter(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for Gauge<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }

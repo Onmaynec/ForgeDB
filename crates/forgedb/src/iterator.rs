@@ -3,8 +3,9 @@ use std::collections::BinaryHeap;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
+use crate::managed_fs::ManagedLock;
+use crate::resources::Lease;
 use forgedb_core::{Error, InternalKey, Result, SequenceNumber, ValueType};
-use forgedb_fs::NativeLockGuard;
 use forgedb_sstable::{TableEntry, TableMeta};
 
 use crate::entry_cursor::{EntryCursor, VecEntryCursor};
@@ -162,7 +163,8 @@ pub struct DbIterator {
     failed: bool,
     // Пинним поколение файлов для Windows-safe lifetime SST cursors.
     version_lease: Option<Arc<VersionSet>>,
-    lock_lease: Option<Arc<NativeLockGuard>>,
+    lock_lease: Option<Arc<ManagedLock>>,
+    memory_lease: Option<Lease>,
 }
 
 impl DbIterator {
@@ -210,6 +212,7 @@ impl DbIterator {
             failed: false,
             version_lease: None,
             lock_lease: None,
+            memory_lease: None,
         };
         for source_index in 0..iterator.sources.len() {
             iterator.queue_current(source_index)?;
@@ -228,17 +231,23 @@ impl DbIterator {
             failed: false,
             version_lease: None,
             lock_lease: None,
+            memory_lease: None,
         }
     }
 
-    pub(crate) fn with_leases(
-        mut self,
-        version: Arc<VersionSet>,
-        lock: Arc<NativeLockGuard>,
-    ) -> Self {
+    pub(crate) fn with_leases(mut self, version: Arc<VersionSet>, lock: Arc<ManagedLock>) -> Self {
         if !self.heap.is_empty() {
             self.version_lease = Some(version);
             self.lock_lease = Some(lock);
+        } else {
+            self.release_leases();
+        }
+        self
+    }
+
+    pub(crate) fn with_memory_lease(mut self, lease: Option<Lease>) -> Self {
+        if !self.heap.is_empty() {
+            self.memory_lease = lease;
         }
         self
     }
@@ -248,6 +257,7 @@ impl DbIterator {
         self.heap.clear();
         self.version_lease.take();
         self.lock_lease.take();
+        self.memory_lease.take();
     }
 
     fn queue_current(&mut self, source_index: usize) -> Result<()> {

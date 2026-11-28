@@ -1,4 +1,6 @@
-use std::fs::File;
+use crate::managed_fs::{ManagedFile, ManagedFs};
+use crate::resources::{Budget, Lease, reserve};
+use forgedb_fs::FileSystem;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,7 +48,10 @@ impl CursorLimits {
 #[derive(Debug)]
 pub(crate) struct SstEntryCursor {
     path: PathBuf,
-    file: Option<File>,
+    file: Option<ManagedFile>,
+    budget: Option<Arc<Budget>>,
+    _index_lease: Option<Lease>,
+    block_lease: Option<Lease>,
     pool: Option<Arc<TableHandlePool>>,
     database_id: DatabaseId,
     metadata: TableMeta,
@@ -70,6 +75,7 @@ pub(crate) struct SstEntryCursor {
 }
 
 impl SstEntryCursor {
+    #[cfg(test)]
     pub(crate) fn open(
         path: &Path,
         expected_database_id: DatabaseId,
@@ -77,6 +83,26 @@ impl SstEntryCursor {
         limits: &Limits,
         max_file_size: u64,
         verify_checksums: bool,
+    ) -> Result<Self> {
+        Self::open_managed(
+            path,
+            expected_database_id,
+            metadata,
+            limits,
+            max_file_size,
+            verify_checksums,
+            &ManagedFs::default(),
+        )
+    }
+
+    fn open_managed(
+        path: &Path,
+        expected_database_id: DatabaseId,
+        metadata: &TableMeta,
+        limits: &Limits,
+        max_file_size: u64,
+        verify_checksums: bool,
+        filesystem: &ManagedFs,
     ) -> Result<Self> {
         metadata.validate(limits)?;
         let physical_size = std::fs::metadata(path)
@@ -104,8 +130,7 @@ impl SstEntryCursor {
             });
         }
 
-        let mut file = File::open(path)
-            .map_err(|source| Error::io("open_sstable_cursor", Some(path.to_path_buf()), source))?;
+        let mut file = filesystem.open_random_access(path)?;
         let header = read_exact_at(&mut file, path, 0, SST_HEADER_SIZE, "read_sstable_header")?;
         decode_header(
             path,
@@ -175,9 +200,22 @@ impl SstEntryCursor {
         all_handles.push(properties_handle);
         ensure_non_overlapping(path, &all_handles)?;
 
+        let budget = filesystem.0.as_ref().map(|r| Arc::clone(&r.iterators));
+        let index_lease = reserve(
+            budget.as_ref(),
+            data_handles
+                .capacity()
+                .saturating_mul(std::mem::size_of::<BlockHandle>())
+                .saturating_add(std::mem::size_of::<Self>())
+                .saturating_add(metadata.smallest_user_key.len())
+                .saturating_add(metadata.largest_user_key.len()),
+        )?;
         let mut cursor = Self {
             path: path.to_path_buf(),
             file: Some(file),
+            budget,
+            _index_lease: index_lease,
+            block_lease: None,
             pool: None,
             database_id: expected_database_id,
             metadata: metadata.clone(),
@@ -207,6 +245,7 @@ impl SstEntryCursor {
     /// File на весь срок жизни iterator. Init по-прежнему валидирует SST
     /// header/index/footer/properties и первый data block, затем закрывает FD.
     /// Следующие data blocks читаются через тот же пул, что и point reads.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_pooled(
         path: &Path,
         expected_database_id: DatabaseId,
@@ -215,14 +254,16 @@ impl SstEntryCursor {
         max_file_size: u64,
         verify_checksums: bool,
         pool: Arc<TableHandlePool>,
+        filesystem: &ManagedFs,
     ) -> Result<Self> {
-        let mut cursor = Self::open(
+        let mut cursor = Self::open_managed(
             path,
             expected_database_id,
             metadata,
             limits,
             max_file_size,
             verify_checksums,
+            filesystem,
         )?;
         // Init File закрывается, прежде чем cursor становится доступен caller.
         cursor.file = None;
@@ -269,6 +310,16 @@ impl SstEntryCursor {
                 )?
             };
             let entries = decode_data_block(&self.path, &payload, self.limits)?;
+            let charge = entries.iter().fold(
+                entries
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<TableEntry>()),
+                |size, entry| {
+                    size.saturating_add(entry.internal_key.user_key().len().saturating_mul(3))
+                        .saturating_add(entry.value.capacity())
+                },
+            );
+            let block_lease = reserve(self.budget.as_ref(), charge)?;
             if entries.is_empty() {
                 return Err(corruption(
                     &self.path,
@@ -291,6 +342,7 @@ impl SstEntryCursor {
             self.observe_block(&entries)?;
             self.previous_block_last = entries.last().map(|entry| entry.internal_key.clone());
             self.block_entries = entries;
+            self.block_lease = block_lease;
             self.position = 0;
             #[cfg(test)]
             {
@@ -307,7 +359,8 @@ impl SstEntryCursor {
             return Ok(());
         }
 
-        self.block_entries.clear();
+        self.block_entries = Vec::new();
+        self.block_lease = None;
         self.position = 0;
         self.validate_complete_metadata()?;
         self.finished = true;
@@ -427,7 +480,7 @@ impl EntryCursor for SstEntryCursor {
 }
 
 fn read_exact_at(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     path: &Path,
     offset: u64,
     length: usize,
@@ -442,7 +495,7 @@ fn read_exact_at(
 }
 
 fn read_block_from_file(
-    file: &mut File,
+    file: &mut (impl Read + Seek),
     path: &Path,
     handle: BlockHandle,
     component: &'static str,

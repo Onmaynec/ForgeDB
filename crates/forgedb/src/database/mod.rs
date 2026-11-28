@@ -3,7 +3,6 @@ mod streaming;
 
 pub use streaming::StreamingDatabase;
 
-use std::fs::File;
 use std::io::ErrorKind;
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
@@ -11,10 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use forgedb_core::{DatabaseId, Error, Limits, Result, SequenceNumber, WriteBatch};
-use forgedb_fs::{
-    FileSystem, IDENTITY_FILE_NAME, NativeFileSystem, NativeLockGuard, load_or_create_identity,
-    read_identity,
-};
+use forgedb_fs::{FileSystem, IDENTITY_FILE_NAME, load_or_create_identity, read_identity};
 use forgedb_manifest::{
     CURRENT_FILE_NAME, ManifestState, ManifestWriter, VersionEdit, create_manifest, open_manifest,
 };
@@ -28,8 +24,10 @@ use forgedb_wal::{
 
 use crate::inventory::FileInventory;
 use crate::iterator::{DbIterator, OwnedRange};
+use crate::managed_fs::{ManagedFile, ManagedFs, ManagedLock};
 use crate::mvcc_memtable::{MemLookup, MvccMemTable};
 use crate::obsolete::{CleanupReport, RetiredSstable};
+use crate::resources::{Lease, ResourceGovernor, reserve};
 use crate::snapshot::SnapshotRegistry;
 use crate::table_scan::{self, TableSnapshotLookup};
 use crate::verify::{VerifyOptions, VerifyReport, verify_version};
@@ -51,19 +49,19 @@ struct DatabaseState {
     mutable: MvccMemTable,
     pending_flush: Option<PendingFlush>,
     flush_in_progress: bool,
-    wal: Option<WalWriter<File>>,
-    manifest_writer: Option<ManifestWriter<File>>,
+    wal: Option<WalWriter<ManagedFile>>,
+    manifest_writer: Option<ManifestWriter<ManagedFile>>,
     manifest: ManifestState,
     version: Arc<VersionSet>,
     retired_sstables: Vec<RetiredSstable>,
     next_sequence: SequenceNumber,
     last_sequence: Option<SequenceNumber>,
     fatal_write_error: Option<String>,
-    lock: Option<Arc<NativeLockGuard>>,
+    lock: Option<Arc<ManagedLock>>,
 }
 
 impl DatabaseState {
-    fn read_lock_lease(&self) -> Result<Arc<NativeLockGuard>> {
+    fn read_lock_lease(&self) -> Result<Arc<ManagedLock>> {
         self.lock
             .as_ref()
             .map(Arc::clone)
@@ -83,6 +81,7 @@ enum FlushWork {
     },
     BuildTable {
         entries: Vec<forgedb_sstable::TableEntry>,
+        _work: Option<Lease>,
         old_log_number: u64,
         table_file_number: u64,
     },
@@ -92,6 +91,7 @@ enum FlushWork {
 #[derive(Debug)]
 pub struct Database {
     directory: PathBuf,
+    filesystem: ManagedFs,
     identity: DatabaseId,
     handle_id: DatabaseId,
     options: Options,
@@ -103,6 +103,14 @@ pub struct Database {
 impl Database {
     /// Открывает базу, восстанавливает immutable VersionSet и оба допустимых WAL-поколения.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self> {
+        Self::open_with_resources(path, options, None)
+    }
+
+    pub(super) fn open_with_resources(
+        path: impl AsRef<Path>,
+        options: Options,
+        resources: Option<Arc<ResourceGovernor>>,
+    ) -> Result<Self> {
         options.validate()?;
         let directory = path.as_ref().to_path_buf();
         let existed = directory.exists();
@@ -128,8 +136,15 @@ impl Database {
             ));
         }
 
-        let filesystem = NativeFileSystem;
+        let filesystem = ManagedFs(resources);
         filesystem.create_dir_all(&directory)?;
+        let directory = if filesystem.0.is_some() {
+            std::fs::canonicalize(&directory).map_err(|source| {
+                Error::io("canonicalize_database", Some(directory.clone()), source)
+            })?
+        } else {
+            directory
+        };
         let lock = filesystem.lock_exclusive(&directory.join(LOCK_FILE_NAME))?;
         let identity = if options.read_only {
             read_identity(&filesystem, &directory)?
@@ -176,7 +191,8 @@ impl Database {
             &mut recovered_last,
         )?;
 
-        let mut mutable = MvccMemTable::default();
+        let mut mutable =
+            MvccMemTable::with_budget(filesystem.0.as_ref().map(|r| Arc::clone(&r.memtables)));
         let (wal, current_summary) = if options.read_only {
             let current_path = directory.join(wal_file_name(manifest.log_number));
             let summary = replay_wal_numbered(
@@ -201,7 +217,7 @@ impl Database {
         };
         recovered_last = maximum_sequence(recovered_last, current_summary.last_sequence);
 
-        let version = Arc::new(VersionSet::open(
+        let version = Arc::new(VersionSet::open_managed(
             &directory,
             identity,
             &manifest,
@@ -209,6 +225,7 @@ impl Database {
             options.level_count,
             options.max_compaction_bytes,
             (options.block_cache_size, options.table_cache_capacity),
+            &filesystem,
         )?);
         let inventory = inventory_for(version.as_ref(), &manifest)?;
         if !inventory.blockers.is_empty() {
@@ -224,6 +241,7 @@ impl Database {
 
         Ok(Self {
             directory,
+            filesystem,
             identity,
             handle_id: DatabaseId::random(),
             options,
@@ -417,6 +435,7 @@ impl Database {
                 &limits,
                 self.options.max_compaction_bytes,
                 read_options.verify_checksums,
+                &self.filesystem,
             )?;
             sources.push((priority, entries));
             priority = priority.checked_add(1).ok_or(Error::ResourceLimit {
@@ -437,7 +456,7 @@ impl Database {
         if self.options.read_only {
             return Err(Error::ReadOnly);
         }
-        let filesystem = NativeFileSystem;
+        let filesystem = self.filesystem.clone();
         let limits = self.options.limits()?;
         let work = self.prepare_flush(&filesystem, &limits)?;
 
@@ -449,15 +468,19 @@ impl Database {
             } => self.finish_empty_pending(old_log_number, table_file_number, &limits),
             FlushWork::BuildTable {
                 entries,
+                _work,
                 old_log_number,
                 table_file_number,
-            } => self.build_and_install_table(
-                &filesystem,
-                &limits,
-                entries,
-                old_log_number,
-                table_file_number,
-            ),
+            } => {
+                let _work_lease = _work;
+                self.build_and_install_table(
+                    &filesystem,
+                    &limits,
+                    entries,
+                    old_log_number,
+                    table_file_number,
+                )
+            }
         }
     }
 
@@ -574,7 +597,7 @@ impl Database {
         }
         state.retired_sstables = pending;
         if !report.removed.is_empty() {
-            NativeFileSystem.sync_directory(&self.directory)?;
+            self.filesystem.sync_directory(&self.directory)?;
         }
         Ok(report)
     }
@@ -587,8 +610,8 @@ impl Database {
     /// Sync callbacks allow deterministic fault injection without altering persisted files.
     fn close_with_sync(
         &self,
-        sync_wal: impl FnOnce(&WalWriter<File>) -> Result<()>,
-        sync_manifest: impl FnOnce(&ManifestWriter<File>) -> Result<()>,
+        sync_wal: impl FnOnce(&WalWriter<ManagedFile>) -> Result<()>,
+        sync_manifest: impl FnOnce(&ManifestWriter<ManagedFile>) -> Result<()>,
     ) -> Result<()> {
         let mut state = self.lock_state_allow_closed()?;
         if self.closed.load(Ordering::SeqCst) {
@@ -609,6 +632,12 @@ impl Database {
         self.closed.store(true, Ordering::SeqCst);
         state.wal.take();
         state.manifest_writer.take();
+        if self.filesystem.0.is_some() {
+            state.mutable = MvccMemTable::default();
+            state.pending_flush = None;
+            state.retired_sstables.clear();
+            state.version = Arc::new(state.version.empty_generation());
+        }
         // Чтения за пределами state mutex могут ещё использовать SST.
         // Последний read lease освобождает LOCK, включая случай drop базы.
         state.lock.take();
@@ -627,7 +656,7 @@ impl Database {
         &self.directory
     }
 
-    fn prepare_flush(&self, filesystem: &NativeFileSystem, limits: &Limits) -> Result<FlushWork> {
+    fn prepare_flush(&self, filesystem: &ManagedFs, limits: &Limits) -> Result<FlushWork> {
         let mut state = self.lock_state()?;
         ensure_writer_healthy(&state)?;
         if state.flush_in_progress {
@@ -636,6 +665,13 @@ impl Database {
             });
         }
 
+        let work = reserve(
+            self.filesystem.0.as_ref().map(|r| &r.maintenance),
+            state
+                .pending_flush
+                .as_ref()
+                .map_or(state.mutable.memory_usage(), |p| p.memtable.memory_usage()),
+        )?;
         if state.pending_flush.is_none() {
             if state.mutable.is_empty() {
                 return Ok(FlushWork::Noop);
@@ -671,7 +707,10 @@ impl Database {
                 ..VersionEdit::default()
             };
             append_manifest_edit(&mut state, &rotation, limits)?;
-            let frozen = std::mem::take(&mut state.mutable);
+            let replacement = MvccMemTable::with_budget(
+                self.filesystem.0.as_ref().map(|r| Arc::clone(&r.memtables)),
+            );
+            let frozen = std::mem::replace(&mut state.mutable, replacement);
             state.pending_flush = Some(PendingFlush {
                 memtable: frozen,
                 old_log_number,
@@ -696,6 +735,7 @@ impl Database {
         }
         Ok(FlushWork::BuildTable {
             entries: pending.memtable.table_entries(),
+            _work: work,
             old_log_number: pending.old_log_number,
             table_file_number: pending.table_file_number,
         })
@@ -729,7 +769,7 @@ impl Database {
 
     fn build_and_install_table(
         &self,
-        filesystem: &NativeFileSystem,
+        filesystem: &ManagedFs,
         limits: &Limits,
         entries: Vec<forgedb_sstable::TableEntry>,
         old_log_number: u64,
@@ -804,7 +844,7 @@ impl Database {
     }
 
     fn remove_obsolete_wal(&self, old_log_number: u64) -> Result<()> {
-        let filesystem = NativeFileSystem;
+        let filesystem = self.filesystem.clone();
         remove_if_exists(
             &filesystem,
             &self.directory.join(wal_file_name(old_log_number)),
@@ -859,7 +899,7 @@ impl Database {
 }
 
 fn recover_previous_wal(
-    filesystem: &NativeFileSystem,
+    filesystem: &ManagedFs,
     directory: &Path,
     identity: DatabaseId,
     manifest: &ManifestState,
@@ -887,7 +927,8 @@ fn recover_previous_wal(
         ));
     }
 
-    let mut immutable = MvccMemTable::default();
+    let mut immutable =
+        MvccMemTable::with_budget(filesystem.0.as_ref().map(|r| Arc::clone(&r.memtables)));
     let previous_path = directory.join(wal_file_name(previous_log_number));
     let summary = replay_wal_numbered(
         filesystem,
@@ -952,7 +993,7 @@ fn validate_pending(
 }
 
 fn require_manifest_wal(
-    filesystem: &NativeFileSystem,
+    filesystem: &ManagedFs,
     directory: &Path,
     file_number: u64,
     role: &'static str,
@@ -983,7 +1024,7 @@ fn ensure_writer_healthy(state: &DatabaseState) -> Result<()> {
     Ok(())
 }
 
-fn remove_if_exists(filesystem: &NativeFileSystem, path: &Path, directory: &Path) -> Result<()> {
+fn remove_if_exists(filesystem: &ManagedFs, path: &Path, directory: &Path) -> Result<()> {
     match filesystem.remove_file(path) {
         Ok(()) => filesystem.sync_directory(directory),
         Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(()),
@@ -1024,7 +1065,7 @@ fn inventory_for(version: &VersionSet, manifest: &ManifestState) -> Result<FileI
         .into_iter()
         .map(|table| table.metadata().file_number)
         .collect::<Vec<_>>();
-    FileInventory::build(version.directory(), manifest, numbers)
+    FileInventory::build_managed(version.directory(), manifest, numbers, version.filesystem())
 }
 
 #[cfg(test)]

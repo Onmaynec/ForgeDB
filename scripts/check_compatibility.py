@@ -1,12 +1,12 @@
 """Проверка файловой совместимости с первым стабильным релизом."""
 import os
+import argparse
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "v1.0.0"
 EXE = "forgedb.exe" if os.name == "nt" else "forgedb"
 
 
@@ -31,16 +31,19 @@ def verify(exe, db, expected):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1"])
+    base = parser.parse_args().baseline
     current_target = ROOT / "target" / "release" / EXE
     run("cargo", "build", "--locked", "--release", "-p", "forgedb-cli")
     with tempfile.TemporaryDirectory(prefix="forgedb-compat-") as temporary:
         root = Path(temporary)
         old = root / "old"
-        run("git", "worktree", "add", "--detach", old, BASE)
+        run("git", "worktree", "add", "--detach", old, base)
         try:
             run("cargo", "build", "--locked", "--release", "-p", "forgedb-cli", cwd=old)
             previous = old / "target" / "release" / EXE
-            if output(previous, "version") != b"ForgeDB 1.0.0":
+            if output(previous, "version") != f"ForgeDB {base[1:]}".encode():
                 raise RuntimeError("Некорректный baseline")
             db = root / "data"
             run(previous, "put", db, "sst", "old-sst")
@@ -68,7 +71,7 @@ def main():
             restored_old = root / "restored-old"
             run(previous, "restore", archive_new, restored_old)
             verify(previous, restored_old, expected)
-            print("Совместимость 1.0.0 ↔ текущая версия подтверждена: WAL, SST, CF и LOGICAL_ARCHIVE.")
+            print(f"Совместимость {base} ↔ текущая версия подтверждена: WAL, SST, CF и LOGICAL_ARCHIVE.")
         finally:
             # Worktree создан только этим тестом во временном каталоге.
             run("git", "worktree", "remove", "--force", old)
