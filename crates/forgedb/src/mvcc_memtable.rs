@@ -1,5 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::resources::{Budget, Lease, reserve};
 
 use forgedb_core::{
     BatchOperation, Error, InternalKey, Limits, Result, SequenceNumber, ValueType, WriteBatch,
@@ -20,16 +23,26 @@ pub(crate) enum MemLookup {
 pub(crate) struct PreparedBatch {
     changes: Vec<TableEntry>,
     memory_usage: usize,
+    charge: Option<Lease>,
 }
 
 /// MVCC memtable: user key по возрастанию, sequence и value type по убыванию.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct MvccMemTable {
     entries: BTreeMap<InternalKey, Vec<u8>>,
     memory_usage: usize,
+    budget: Option<Arc<Budget>>,
+    charge: Option<Lease>,
 }
 
 impl MvccMemTable {
+    pub(crate) fn with_budget(budget: Option<Arc<Budget>>) -> Self {
+        Self {
+            budget,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn get_at(&self, user_key: &[u8], snapshot: Option<SequenceNumber>) -> MemLookup {
         let Some(snapshot) = snapshot else {
             return MemLookup::Missing;
@@ -114,6 +127,7 @@ impl MvccMemTable {
         Ok(PreparedBatch {
             changes,
             memory_usage: projected,
+            charge: reserve(self.budget.as_ref(), projected - self.memory_usage)?,
         })
     }
 
@@ -122,6 +136,13 @@ impl MvccMemTable {
             self.entries.insert(entry.internal_key, entry.value);
         }
         self.memory_usage = prepared.memory_usage;
+        if let Some(charge) = prepared.charge {
+            if let Some(existing) = &mut self.charge {
+                existing.absorb(charge);
+            } else {
+                self.charge = Some(charge);
+            }
+        }
     }
 
     #[must_use]
@@ -129,7 +150,6 @@ impl MvccMemTable {
         self.entries.is_empty()
     }
 
-    #[cfg(test)]
     #[must_use]
     pub(crate) fn memory_usage(&self) -> usize {
         self.memory_usage

@@ -4,6 +4,17 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
+## [1.1.0] — 2026-11-29
+
+### Resource Governor
+
+- Новый совместимый API `ResourceGovernor`, `ResourceLimits`, `ResourceStats`, `Database::open_with_resources` и `ColumnFamilies::open_with_resources`.
+- Общий FD budget с отдельным SST LRU и резервом для directory sync/truncate; RAII leases охватывают WAL/MANIFEST/LOCK, SST validation/read/write, deep verify и CF registry.
+- Безопасные общие LRU с path isolation и очисткой перед освобождением LOCK, в том числе при завершении pinned iterator. Отдельные gauges active/waiting и счётчики отказов.
+- Shared memtable charge до append WAL; recovery, flush и close освобождают leases. Memory budgets для index/filter, resident scan state и admission maintenance.
+- Регрессии конкурентного доступа, отказов и release ресурсов; 2048 SST stress с двумя resident handles и OS FD limit 32 в Linux CI.
+- Persisted layouts и существующие сигнатуры без изменения. Общий бюджет opt-in; не ограничивает RSS или сторонние дескрипторы.
+
 ## [1.0.1] — 2026-11-29
 
 ### Обслуживание и надёжность

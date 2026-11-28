@@ -70,6 +70,10 @@ pub(crate) fn verify_version(
     let mut entries_checked = 0_u64;
     if options.deep {
         for table in &files {
+            let _work = crate::resources::reserve(
+                version.filesystem().0.as_ref().map(|r| &r.maintenance),
+                usize::try_from(max_file_size).unwrap_or(usize::MAX),
+            )?;
             let entries = table_scan::read_entries(
                 table.path(),
                 identity,
@@ -77,6 +81,7 @@ pub(crate) fn verify_version(
                 limits,
                 max_file_size,
                 options.verify_checksums,
+                version.filesystem(),
             )?;
             entries_checked = entries_checked
                 .checked_add(

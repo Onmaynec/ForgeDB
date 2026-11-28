@@ -15,6 +15,10 @@ pub(crate) struct BloomFilter {
 }
 
 impl BloomFilter {
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        self.bits.capacity()
+    }
+
     pub(crate) fn build<'a, I>(keys: I, bits_per_key: u16) -> Result<Self>
     where
         I: IntoIterator<Item = &'a [u8]>,

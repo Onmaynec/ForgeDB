@@ -1,10 +1,13 @@
+use forgedb_fs::FileSystem;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
 use forgedb_sstable::TableHandlePool;
 
 use crate::entry_cursor::EntryCursor;
+use crate::managed_fs::ManagedFs;
 use crate::sst_entry_cursor::SstEntryCursor;
 
 use forgedb_core::{DatabaseId, Error, InternalKey, InternalKeyCodec, Limits, Result, ValueType};
@@ -35,6 +38,7 @@ struct BlockHandle {
 /// Compaction input: тот же bounded SST FD pool, что и GET/scan.
 /// Текущий merge всё ещё материализует entries в RAM в рамках
 /// max_compaction_bytes; это не streaming compaction output.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn read_entries_pooled(
     path: &Path,
     expected_database_id: DatabaseId,
@@ -43,6 +47,7 @@ pub(crate) fn read_entries_pooled(
     max_file_size: u64,
     verify_checksums: bool,
     pool: Arc<TableHandlePool>,
+    filesystem: &ManagedFs,
 ) -> Result<Vec<TableEntry>> {
     let mut cursor = SstEntryCursor::open_pooled(
         path,
@@ -52,6 +57,7 @@ pub(crate) fn read_entries_pooled(
         max_file_size,
         verify_checksums,
         pool,
+        filesystem,
     )?;
     let capacity = usize::try_from(metadata.entry_count).map_err(|_| Error::ResourceLimit {
         resource: "sstable_entry_count",
@@ -73,6 +79,7 @@ pub(crate) fn read_entries(
     limits: &Limits,
     max_file_size: u64,
     verify_checksums: bool,
+    filesystem: &ManagedFs,
 ) -> Result<Vec<TableEntry>> {
     metadata.validate(limits)?;
     let physical_size = fs::metadata(path)
@@ -104,7 +111,11 @@ pub(crate) fn read_entries(
         limit: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
         observed: physical_size,
     })?;
-    let bytes = fs::read(path)
+    let mut bytes = Vec::new();
+    filesystem
+        .open_sequential(path)?
+        .take(physical_size.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|source| Error::io("read_sstable", Some(path.to_path_buf()), source))?;
     if bytes.len() != expected_len {
         return Err(corruption(

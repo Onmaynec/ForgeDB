@@ -79,6 +79,10 @@ impl Database {
         oldest_snapshot: Option<SequenceNumber>,
         limits: &Limits,
     ) -> Result<()> {
+        let _work = reserve(
+            self.filesystem.0.as_ref().map(|r| &r.maintenance),
+            usize::try_from(self.options.max_compaction_bytes).unwrap_or(usize::MAX),
+        )?;
         let mut entries = Vec::<forgedb_sstable::TableEntry>::new();
         let mut resident_bytes = 0_u64;
         for (_, table) in &plan.inputs {
@@ -91,6 +95,7 @@ impl Database {
                 self.options.max_compaction_bytes,
                 self.options.verify_checksums,
                 pool,
+                &self.filesystem,
             )?;
             for entry in table_entries {
                 resident_bytes = resident_bytes
@@ -158,7 +163,7 @@ impl Database {
             first
         };
 
-        let filesystem = NativeFileSystem;
+        let filesystem = self.filesystem.clone();
         let temporary_directory = self.directory.join(TEMP_DIRECTORY_NAME);
         let mut outputs = Vec::<(forgedb_sstable::TableMeta, TableReader)>::new();
         for (index, chunk) in chunks.iter().enumerate() {
@@ -199,7 +204,8 @@ impl Database {
                 limits,
                 self.options.max_compaction_bytes,
             )?;
-            outputs.push((metadata, reader));
+            let pool = self.lock_state()?.version.handle_pool();
+            outputs.push((metadata, reader.with_native_pool(pool)?));
         }
 
         let mut state = self.lock_state()?;

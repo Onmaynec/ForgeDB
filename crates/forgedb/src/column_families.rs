@@ -4,14 +4,16 @@
 //! глобальных транзакций между families нет. Старые default файлы не мигрируются.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use forgedb_fs::{FileSystem, NativeFileSystem};
+use crate::ResourceGovernor;
+use crate::managed_fs::ManagedFs;
+use forgedb_fs::{FileSystem, WritableFile};
 
 use crate::{
     ColumnFamilyId, Database, DbIterator, Error, Options, ReadOptions, Result, Snapshot,
@@ -71,9 +73,29 @@ pub struct ColumnFamilies {
 impl ColumnFamilies {
     /// Открывает default базу без миграции и загружает реестр именованных families.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self> {
-        let default = Arc::new(Database::open(path, options.clone())?);
+        Self::open_internal(path, options, None)
+    }
+
+    /// Open default and future named families with one shared budget.
+    pub fn open_with_resources(
+        path: impl AsRef<Path>,
+        options: Options,
+        resources: Arc<ResourceGovernor>,
+    ) -> Result<Self> {
+        Self::open_internal(path, options, Some(resources))
+    }
+
+    fn open_internal(
+        path: impl AsRef<Path>,
+        options: Options,
+        resources: Option<Arc<ResourceGovernor>>,
+    ) -> Result<Self> {
+        let default = Arc::new(match &resources {
+            Some(r) => Database::open_with_resources(path, options.clone(), Arc::clone(r))?,
+            None => Database::open(path, options.clone())?,
+        });
         let root = default.path().to_path_buf();
-        let data = load_registry(&root)?;
+        let data = load_registry(&root, &ManagedFs(resources))?;
         Ok(Self {
             root,
             default,
@@ -150,10 +172,14 @@ impl ColumnFamilies {
                 child_options.read_only = false;
                 child_options.error_if_exists = false;
                 child_options.create_if_missing = true;
-                let child = Database::open(family_path(&self.root, candidate), child_options)?;
+                let child = self.open_child(&family_path(&self.root, candidate), child_options)?;
                 child.close()?;
                 drop(child);
-                persist_registry(&self.root, &proposed)?;
+                persist_registry(
+                    &self.root,
+                    &proposed,
+                    &ManagedFs(self.default.resource_governor()),
+                )?;
                 state.data = proposed;
                 return Ok(ColumnFamilyId::new(candidate));
             }
@@ -184,7 +210,11 @@ impl ColumnFamilies {
         state.opened.remove(&id.get());
         let mut proposed = state.data.clone();
         proposed.names.remove(&id.get());
-        persist_registry(&self.root, &proposed)?;
+        persist_registry(
+            &self.root,
+            &proposed,
+            &ManagedFs(self.default.resource_governor()),
+        )?;
         state.data = proposed;
         Ok(())
     }
@@ -322,9 +352,16 @@ impl ColumnFamilies {
         let mut options = self.options.clone();
         options.create_if_missing = false;
         options.error_if_exists = false;
-        let database = Arc::new(Database::open(&path, options)?);
+        let database = Arc::new(self.open_child(&path, options)?);
         state.opened.insert(id.get(), Arc::clone(&database));
         Ok(database)
+    }
+
+    fn open_child(&self, path: &Path, options: Options) -> Result<Database> {
+        match self.default.resource_governor() {
+            Some(resources) => Database::open_with_resources(path, options, resources),
+            None => Database::open(path, options),
+        }
     }
 
     fn ensure_open(&self) -> Result<()> {
@@ -406,7 +443,7 @@ fn reject_symlink(path: &Path) -> Result<()> {
     }
 }
 
-fn load_registry(root: &Path) -> Result<RegistryData> {
+fn load_registry(root: &Path, filesystem: &ManagedFs) -> Result<RegistryData> {
     reject_symlink(&registry_dir(root))?;
     let path = registry_dir(root).join(REGISTRY_NAME);
     reject_symlink(&path)?;
@@ -424,31 +461,27 @@ fn load_registry(root: &Path) -> Result<RegistryData> {
             observed: metadata.len(),
         });
     }
-    let mut file = File::open(&path)
-        .map_err(|source| Error::io("open_cf_registry", Some(path.clone()), source))?;
+    let mut file = filesystem.open_sequential(&path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|source| Error::io("read_cf_registry", Some(path), source))?;
     decode_registry(&bytes)
 }
 
-fn persist_registry(root: &Path, data: &RegistryData) -> Result<()> {
+fn persist_registry(root: &Path, data: &RegistryData, fs: &ManagedFs) -> Result<()> {
     let directory = registry_dir(root);
     reject_symlink(&directory)?;
-    fs::create_dir_all(&directory)
-        .map_err(|source| Error::io("create_cf_directory", Some(directory.clone()), source))?;
+    fs.create_dir_all(&directory)?;
     let path = directory.join(REGISTRY_TEMP);
     reject_symlink(&path)?;
     reject_symlink(&directory.join(REGISTRY_NAME))?;
     let bytes = encode_registry(data)?;
-    let mut file = File::create(&path)
-        .map_err(|source| Error::io("create_cf_registry", Some(path.clone()), source))?;
+    let mut file = fs.create_writable(&path)?;
     file.write_all(&bytes)
         .map_err(|source| Error::io("write_cf_registry", Some(path.clone()), source))?;
     file.sync_all()
         .map_err(|source| Error::io("sync_cf_registry", Some(path.clone()), source))?;
     drop(file);
-    let fs = NativeFileSystem;
     fs.rename_atomic(&path, &directory.join(REGISTRY_NAME))?;
     fs.sync_directory(&directory)?;
     fs.sync_directory(root)

@@ -1,8 +1,9 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use crate::managed_fs::ManagedFs;
 use forgedb_core::Result;
-use forgedb_fs::{FileSystem, IDENTITY_FILE_NAME, NativeFileSystem};
+use forgedb_fs::{FileSystem, IDENTITY_FILE_NAME};
 use forgedb_manifest::{
     CURRENT_FILE_NAME, ManifestState, manifest_file_name, parse_manifest_file_name,
 };
@@ -35,7 +36,15 @@ impl FileInventory {
         manifest: &ManifestState,
         live_sst_numbers: impl IntoIterator<Item = u64>,
     ) -> Result<Self> {
-        let filesystem = NativeFileSystem;
+        Self::build_managed(directory, manifest, live_sst_numbers, &ManagedFs::default())
+    }
+
+    pub(crate) fn build_managed(
+        directory: &Path,
+        manifest: &ManifestState,
+        live_sst_numbers: impl IntoIterator<Item = u64>,
+        filesystem: &ManagedFs,
+    ) -> Result<Self> {
         let mut inventory = Self::default();
         let live_sst_numbers = live_sst_numbers.into_iter().collect::<BTreeSet<_>>();
         let active_manifest = manifest_file_name(manifest.manifest_number);

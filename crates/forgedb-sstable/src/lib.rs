@@ -332,8 +332,8 @@ pub struct TableReader {
     identity: DatabaseId,
     file_size: u64,
     meta: TableMeta,
-    index: Vec<IndexEntry>,
-    filter: BloomFilter,
+    index: Arc<Vec<IndexEntry>>,
+    filter: Arc<BloomFilter>,
     limits: Limits,
 }
 
@@ -468,10 +468,26 @@ impl TableReader {
             identity: expected_database_id,
             file_size: physical_size,
             meta: expected_meta.clone(),
-            index,
-            filter,
+            index: Arc::new(index),
+            filter: Arc::new(filter),
             limits: *limits,
         })
+    }
+
+    /// Estimated retained index/filter charge (excluding transient decode buffers).
+    #[must_use]
+    pub fn estimated_metadata_bytes(&self) -> usize {
+        self.index
+            .capacity()
+            .saturating_mul(std::mem::size_of::<IndexEntry>())
+            .saturating_add(
+                self.index
+                    .iter()
+                    .map(|entry| entry.separator.user_key().len())
+                    .fold(0_usize, usize::saturating_add),
+            )
+            .saturating_add(self.filter.estimated_bytes())
+            .saturating_add(std::mem::size_of::<Self>())
     }
 
     /// Переводит reader в native pooled режим после полной SST metadata validation.
@@ -607,7 +623,7 @@ impl TableReader {
                 reason: "позиция блока вне проверенного SSTable index".to_owned(),
             })?
             .handle;
-        cache.get_or_decode(self.meta.file_number, index, || {
+        cache.get_or_decode(&self.path, self.meta.file_number, index, || {
             let payload = self.read_checked_block(handle, "SSTable data block")?;
             decode_data_block(&payload, &self.limits)
         })

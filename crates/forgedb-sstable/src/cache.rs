@@ -1,17 +1,18 @@
 //! Ограниченный LRU-кэш декодированных SSTable data blocks.
 //!
-//! Ключ — неизменяемый номер SSTable и позиция блока в его проверенном индексе.
-//! Кэш относится к одному открытому экземпляру базы: между базами не разделяется.
+//! Ключ — путь immutable SSTable, номер и позиция блока в проверенном индексе.
+//! В opt-in governor кэш разделяется между базами; очистка каталога предшествует unlock.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use forgedb_core::{Error, Result};
 
 use crate::TableEntry;
 
-type BlockKey = (u64, usize);
+type BlockKey = (PathBuf, u64, usize);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CacheStats {
@@ -84,6 +85,7 @@ impl BlockCache {
 
     pub(crate) fn get_or_decode<F>(
         &self,
+        path: &Path,
         file_number: u64,
         block_index: usize,
         decode: F,
@@ -91,18 +93,18 @@ impl BlockCache {
     where
         F: FnOnce() -> Result<Vec<TableEntry>>,
     {
-        let key = (file_number, block_index);
+        let key = (path.to_path_buf(), file_number, block_index);
         {
             let mut state = self.lock_state()?;
             if let Some(block) = state.blocks.get(&key) {
                 let entries = Arc::clone(&block.entries);
                 let previous = block.access;
-                state.lru.remove(&(previous, key));
+                state.lru.remove(&(previous, key.clone()));
                 let current = state.next_access();
                 if let Some(block) = state.blocks.get_mut(&key) {
                     block.access = current;
                 }
-                state.lru.insert((current, key));
+                state.lru.insert((current, key.clone()));
                 state.hits = state.hits.saturating_add(1);
                 return Ok(entries);
             }
@@ -123,13 +125,13 @@ impl BlockCache {
             return Ok(Arc::clone(&existing.entries));
         }
         while state.bytes > self.capacity_bytes.saturating_sub(charge) {
-            let Some((access, oldest)) = state.lru.iter().next().copied() else {
+            let Some((access, oldest)) = state.lru.iter().next().cloned() else {
                 return Err(Error::InternalInvariant {
                     invariant: "I-CACHE-LRU-NONEMPTY",
                     reason: "занятые bytes без записей в LRU".to_owned(),
                 });
             };
-            state.lru.remove(&(access, oldest));
+            state.lru.remove(&(access, oldest.clone()));
             if let Some(discarded) = state.blocks.remove(&oldest) {
                 state.bytes = state.bytes.saturating_sub(discarded.charge);
                 state.evictions = state.evictions.saturating_add(1);
@@ -145,7 +147,7 @@ impl BlockCache {
                 observed: u64::MAX,
             })?;
         state.blocks.insert(
-            key,
+            key.clone(),
             CachedBlock {
                 entries: Arc::clone(&decoded),
                 charge,
@@ -159,12 +161,26 @@ impl BlockCache {
     /// Выбрасывает кэшированные blocks физически удалённого SSTable.
     /// File numbers никогда не переиспользуются, но это освобождает RAM после cleanup.
     pub fn evict_table(&self, file_number: u64) -> Result<()> {
+        self.evict_matching(|key| key.1 == file_number)
+    }
+
+    /// Evict blocks of one physical SST in a shared cache.
+    pub fn evict_path(&self, path: &Path) -> Result<()> {
+        self.evict_matching(|key| key.0 == path)
+    }
+
+    /// Release cached blocks belonging to one database.
+    pub fn evict_directory(&self, directory: &Path) -> Result<()> {
+        self.evict_matching(|key| key.0.parent() == Some(directory))
+    }
+
+    fn evict_matching(&self, matches: impl Fn(&BlockKey) -> bool) -> Result<()> {
         let mut state = self.lock_state()?;
         let keys = state
             .blocks
             .keys()
-            .filter(|(number, _)| *number == file_number)
-            .copied()
+            .filter(|key| matches(key))
+            .cloned()
             .collect::<Vec<_>>();
         for key in keys {
             if let Some(discarded) = state.blocks.remove(&key) {
@@ -227,9 +243,9 @@ mod tests {
     #[test]
     fn warm_block_hits_and_bounded_eviction() -> Result<()> {
         let cache = BlockCache::new(310);
-        let first = cache.get_or_decode(1, 0, || block(b"a"))?;
+        let first = cache.get_or_decode(Path::new("test"), 1, 0, || block(b"a"))?;
         assert_eq!(first.len(), 1);
-        let second = cache.get_or_decode(1, 0, || {
+        let second = cache.get_or_decode(Path::new("test"), 1, 0, || {
             Err(Error::corruption(
                 "test",
                 "попытка повторно декодировать cached block",
@@ -237,7 +253,7 @@ mod tests {
         })?;
         assert_eq!(second.len(), 1);
         for index in 1..8 {
-            cache.get_or_decode(1, index, || block(b"b"))?;
+            cache.get_or_decode(Path::new("test"), 1, index, || block(b"b"))?;
         }
         let stats = cache.stats()?;
         assert_eq!(stats.hits, 1);
@@ -249,8 +265,8 @@ mod tests {
     #[test]
     fn disabled_and_oversized_cache_never_retain_blocks() -> Result<()> {
         let cache = BlockCache::new(0);
-        cache.get_or_decode(2, 0, || block(b"c"))?;
-        cache.get_or_decode(2, 0, || block(b"c"))?;
+        cache.get_or_decode(Path::new("test"), 2, 0, || block(b"c"))?;
+        cache.get_or_decode(Path::new("test"), 2, 0, || block(b"c"))?;
         let stats = cache.stats()?;
         assert_eq!(stats.resident_blocks, 0);
         assert_eq!(stats.hits, 0);
@@ -263,12 +279,12 @@ mod tests {
         let cache = BlockCache::new(4096);
         assert!(
             cache
-                .get_or_decode(3, 0, || {
+                .get_or_decode(Path::new("test"), 3, 0, || {
                     Err(Error::corruption("test", "corrupted data block"))
                 })
                 .is_err()
         );
-        cache.get_or_decode(3, 0, || block(b"d"))?;
+        cache.get_or_decode(Path::new("test"), 3, 0, || block(b"d"))?;
         let stats = cache.stats()?;
         assert_eq!(stats.misses, 2);
         assert_eq!(stats.hits, 0);

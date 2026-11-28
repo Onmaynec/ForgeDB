@@ -1,16 +1,14 @@
-# ForgeDB v1.0.1 — обслуживание и надёжность
+# ForgeDB v1.1.0 — Resource Governor
 
-Стабилизирующее обновление встраиваемого LSM key-value движка и CLI для Windows/Linux x86-64.
+Minor-релиз со совместимым opt-in API общих бюджетов ресурсов для нескольких открытых баз и Column Families.
 
-- Commit транзакции при заполнении memtable выполняет один синхронный flush/retry без освобождения write gate. Слишком большой batch остаётся атомарным отказом.
-- Закрытие базы синхронизируется с записью. Активные SST-читатели и итераторы удерживают LOCK до окончания, исключая преждевременное повторное открытие и удаление файлов.
-- Storage runtime разделён на обычные Rust-модули без `include!`.
-- Универсальный workflow релизов проверяет Cargo/CLI/tag, полный CI и SHA-256 загруженных архивов.
-- Проверка совместимости исходной базы v1.0.0 и переносимых архивов в обе стороны.
-- Подготовлена отдельная схема registry package names — `onmaynec-forgedb*`. Git-зависимости и Rust API сохраняются; публикация на crates.io не выполнялась.
+- Общий FD budget: RAII permits для WAL, MANIFEST, LOCK, validation, SST outputs, deep verify, directory I/O и registry; отдельная bounded partition для SST handles и резерв для critical sync/truncate.
+- Shared LRU SST handles и decoded blocks без коллизий одинаковых file numbers в разных базах.
+- Общий учёт mutable/immutable memtable, index/filter, streaming iterator charges и admission синхронного maintenance.
+- Fail-fast `Error::ResourceLimit` до WAL append при нехватке memtable budget; leases освобождаются после ошибок, flush, close и завершения pinned reads.
+- Метрики used/peak/rejected, resident handles, hits/misses/evictions/reopens, active/waiting SST reads.
+- Регрессии Linux/Windows/MSRV, 2048 SST stress в Linux CI с OS FD limit 32.
 
-**Совместимость:** базы v1.0.0 открываются без миграции; persisted-форматы прежние. Перед обновлением сохраните offline backup. Если после close оставлен активный scan, завершите или удалите iterator перед повторным open.
+**Совместимость:** существующий API и persisted layouts сохранены. Общий governor применяется только к открытым с ним базам; `Database::open` остаётся независимым. Memory budgets не являются ограничением общего RSS.
 
-**Ограничения:** нет глобального process-wide FD budget (#31), mixed-family atomic transactions (#35), новых режимов durability и сетевого сервера.
-
-Подробнее: [описание релиза](docs/releases/V1.0.1.md), [аудит](docs/MAINTENANCE_AUDIT.md), [публикация пакетов](docs/REGISTRY.md).
+Подробнее: [документация governor](docs/RESOURCE_GOVERNOR.md), [релиз](docs/releases/V1.1.0.md), [ADR 0022](docs/adr/0022-shared-resource-governor.md).
