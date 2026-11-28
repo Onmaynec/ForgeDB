@@ -10,13 +10,20 @@ use forgedb_fs::{FileSystem, NativeFileSystem, NativeLockGuard, WritableFile};
 use crate::resources::{Lease, ResourceGovernor};
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ManagedFs(pub(crate) Option<Arc<ResourceGovernor>>);
+pub(crate) struct ManagedFs(
+    pub(crate) Option<Arc<ResourceGovernor>>,
+    #[cfg(test)] pub(crate) Option<Arc<crate::fault::Faults>>,
+);
 
 #[derive(Debug)]
 pub(crate) struct ManagedFile {
     // Drop the underlying handle before returning the permit.
     file: File,
     _permit: Option<Lease>,
+    #[cfg(test)]
+    faults: Option<Arc<crate::fault::Faults>>,
+    #[cfg(test)]
+    path: PathBuf,
 }
 
 impl Read for ManagedFile {
@@ -26,6 +33,10 @@ impl Read for ManagedFile {
 }
 impl Write for ManagedFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        #[cfg(test)]
+        if let Some(faults) = &self.faults {
+            return faults.write(&self.path, &mut self.file, buf);
+        }
         self.file.write(buf)
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -39,9 +50,17 @@ impl Seek for ManagedFile {
 }
 impl WritableFile for ManagedFile {
     fn sync_all(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(faults) = &self.faults {
+            return faults.io(crate::fault::Op::Sync, &self.path, || self.file.sync_all());
+        }
         self.file.sync_all()
     }
     fn sync_data(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        if let Some(faults) = &self.faults {
+            return faults.io(crate::fault::Op::Sync, &self.path, || self.file.sync_data());
+        }
         self.file.sync_data()
     }
 }
@@ -65,6 +84,14 @@ impl Drop for ManagedLock {
 }
 
 impl ManagedFs {
+    pub(crate) fn new(resources: Option<Arc<ResourceGovernor>>) -> Self {
+        Self(
+            resources,
+            #[cfg(test)]
+            None,
+        )
+    }
+
     fn permit(&self, critical: bool) -> Result<Option<Lease>> {
         self.0
             .as_ref()
@@ -72,11 +99,15 @@ impl ManagedFs {
             .transpose()
     }
 
-    fn open(&self, operation: impl FnOnce() -> Result<File>) -> Result<ManagedFile> {
+    fn open(&self, _path: &Path, operation: impl FnOnce() -> Result<File>) -> Result<ManagedFile> {
         let permit = self.permit(false)?;
         Ok(ManagedFile {
             file: operation()?,
             _permit: permit,
+            #[cfg(test)]
+            faults: self.1.clone(),
+            #[cfg(test)]
+            path: _path.to_path_buf(),
         })
     }
 }
@@ -91,24 +122,36 @@ impl FileSystem for ManagedFs {
         NativeFileSystem.create_dir_all(path)
     }
     fn open_sequential(&self, path: &Path) -> Result<ManagedFile> {
-        self.open(|| NativeFileSystem.open_sequential(path))
+        self.open(path, || NativeFileSystem.open_sequential(path))
     }
     fn open_random_access(&self, path: &Path) -> Result<ManagedFile> {
-        self.open(|| NativeFileSystem.open_random_access(path))
+        self.open(path, || NativeFileSystem.open_random_access(path))
     }
     fn create_writable(&self, path: &Path) -> Result<ManagedFile> {
-        self.open(|| NativeFileSystem.create_writable(path))
+        self.open(path, || NativeFileSystem.create_writable(path))
     }
     fn create_new_writable(&self, path: &Path) -> Result<ManagedFile> {
-        self.open(|| NativeFileSystem.create_new_writable(path))
+        self.open(path, || NativeFileSystem.create_new_writable(path))
     }
     fn open_appendable(&self, path: &Path) -> Result<ManagedFile> {
-        self.open(|| NativeFileSystem.open_appendable(path))
+        self.open(path, || NativeFileSystem.open_appendable(path))
     }
     fn rename_atomic(&self, from: &Path, to: &Path) -> Result<()> {
+        #[cfg(test)]
+        if let Some(faults) = &self.1 {
+            return faults.fs(crate::fault::Op::Rename, to, || {
+                NativeFileSystem.rename_atomic(from, to)
+            });
+        }
         NativeFileSystem.rename_atomic(from, to)
     }
     fn remove_file(&self, path: &Path) -> Result<()> {
+        #[cfg(test)]
+        if let Some(faults) = &self.1 {
+            return faults.fs(crate::fault::Op::Remove, path, || {
+                NativeFileSystem.remove_file(path)
+            });
+        }
         NativeFileSystem.remove_file(path)
     }
     fn list_dir(&self, path: &Path) -> Result<Vec<PathBuf>> {
@@ -121,11 +164,23 @@ impl FileSystem for ManagedFs {
     fn truncate_file(&self, path: &Path, length: u64) -> Result<()> {
         let _critical = self.0.as_ref().map(|r| r.lock_critical());
         let _permit = self.permit(true)?;
+        #[cfg(test)]
+        if let Some(faults) = &self.1 {
+            return faults.fs(crate::fault::Op::Truncate, path, || {
+                NativeFileSystem.truncate_file(path, length)
+            });
+        }
         NativeFileSystem.truncate_file(path, length)
     }
     fn sync_directory(&self, path: &Path) -> Result<()> {
         let _critical = self.0.as_ref().map(|r| r.lock_critical());
         let _permit = self.permit(true)?;
+        #[cfg(test)]
+        if let Some(faults) = &self.1 {
+            return faults.fs(crate::fault::Op::DirectorySync, path, || {
+                NativeFileSystem.sync_directory(path)
+            });
+        }
         NativeFileSystem.sync_directory(path)
     }
     fn lock_exclusive(&self, path: &Path) -> Result<ManagedLock> {

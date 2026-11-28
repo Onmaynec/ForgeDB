@@ -42,21 +42,17 @@ fn create_identity<F: FileSystem>(
 ) -> Result<DatabaseId> {
     let identity = DatabaseId::random();
     let contents = format!("{IDENTITY_PREFIX}{identity}\n");
-    match filesystem.create_new_writable(path) {
-        Ok(mut file) => {
-            file.write_all(contents.as_bytes())
-                .map_err(|source| Error::io("write_identity", Some(path.into()), source))?;
-            file.sync_all()
-                .map_err(|source| Error::io("sync_identity", Some(path.into()), source))?;
-            drop(file);
-            filesystem.sync_directory(directory)?;
-            Ok(identity)
-        }
-        Err(Error::Io { source, .. }) if source.kind() == ErrorKind::AlreadyExists => {
-            read_identity(filesystem, directory)
-        }
-        Err(error) => Err(error),
-    }
+    let temporary = directory.join(format!("IDENTITY-{identity}.tmp"));
+    let mut file = filesystem.create_new_writable(&temporary)?;
+    file.write_all(contents.as_bytes())
+        .map_err(|source| Error::io("write_identity", Some(temporary.clone()), source))?;
+    file.sync_all()
+        .map_err(|source| Error::io("sync_identity", Some(temporary.clone()), source))?;
+    drop(file);
+    // The caller owns LOCK. Only a complete synced IDENTITY is published.
+    filesystem.rename_atomic(&temporary, path)?;
+    filesystem.sync_directory(directory)?;
+    Ok(identity)
 }
 
 fn read_identity_from_reader<R: Read>(reader: R) -> Result<DatabaseId> {

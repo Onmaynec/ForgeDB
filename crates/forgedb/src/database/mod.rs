@@ -1,4 +1,6 @@
 mod compaction;
+#[cfg(test)]
+mod fault_tests;
 mod streaming;
 
 pub use streaming::StreamingDatabase;
@@ -12,7 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use forgedb_core::{DatabaseId, Error, Limits, Result, SequenceNumber, WriteBatch};
 use forgedb_fs::{FileSystem, IDENTITY_FILE_NAME, load_or_create_identity, read_identity};
 use forgedb_manifest::{
-    CURRENT_FILE_NAME, ManifestState, ManifestWriter, VersionEdit, create_manifest, open_manifest,
+    CURRENT_FILE_NAME, ManifestState, ManifestWriter, VersionEdit, checkpoint_manifest,
+    create_manifest, open_manifest,
 };
 use forgedb_sstable::{
     CacheStats, TableBuildOptions, TableBuildRequest, TableHandleStats, TableReader, build_table,
@@ -26,8 +29,9 @@ use crate::inventory::FileInventory;
 use crate::iterator::{DbIterator, OwnedRange};
 use crate::managed_fs::{ManagedFile, ManagedFs, ManagedLock};
 use crate::mvcc_memtable::{MemLookup, MvccMemTable};
-use crate::obsolete::{CleanupReport, RetiredSstable};
+use crate::obsolete::{CleanupReport, GcPlan, RetiredSstable};
 use crate::resources::{Lease, ResourceGovernor, reserve};
+use crate::retirement_journal::{fingerprint, read_journal, write_journal};
 use crate::snapshot::SnapshotRegistry;
 use crate::table_scan::{self, TableSnapshotLookup};
 use crate::verify::{VerifyOptions, VerifyReport, verify_version};
@@ -111,6 +115,14 @@ impl Database {
         options: Options,
         resources: Option<Arc<ResourceGovernor>>,
     ) -> Result<Self> {
+        Self::open_with_filesystem(path, options, ManagedFs::new(resources))
+    }
+
+    fn open_with_filesystem(
+        path: impl AsRef<Path>,
+        options: Options,
+        filesystem: ManagedFs,
+    ) -> Result<Self> {
         options.validate()?;
         let directory = path.as_ref().to_path_buf();
         let existed = directory.exists();
@@ -136,7 +148,6 @@ impl Database {
             ));
         }
 
-        let filesystem = ManagedFs(resources);
         filesystem.create_dir_all(&directory)?;
         let directory = if filesystem.0.is_some() {
             std::fs::canonicalize(&directory).map_err(|source| {
@@ -146,12 +157,31 @@ impl Database {
             directory
         };
         let lock = filesystem.lock_exclusive(&directory.join(LOCK_FILE_NAME))?;
+        if !directory.join(IDENTITY_FILE_NAME).exists() {
+            for path in filesystem.list_dir(&directory)? {
+                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if name == CURRENT_FILE_NAME
+                    || name == crate::retirement_journal::JOURNAL_NAME
+                    || forgedb_manifest::parse_manifest_file_name(name).is_some()
+                    || forgedb_wal::parse_wal_file_name(name).is_some()
+                    || forgedb_sstable::parse_sst_file_name(name).is_some()
+                {
+                    return Err(Error::corruption(
+                        "IDENTITY",
+                        "IDENTITY отсутствует при существующем persisted storage",
+                    ));
+                }
+            }
+        }
         let identity = if options.read_only {
             read_identity(&filesystem, &directory)?
         } else {
             load_or_create_identity(&filesystem, &directory)?
         };
         let limits = options.limits()?;
+        let journal = read_journal(&filesystem, &directory, identity)?;
 
         let current_exists = directory.join(CURRENT_FILE_NAME).exists();
         let (manifest_writer, manifest, _) = if current_exists {
@@ -175,12 +205,22 @@ impl Database {
             (Some(writer), state, Default::default())
         };
 
+        if journal
+            .keys()
+            .any(|number| *number >= manifest.next_file_number)
+        {
+            return Err(Error::corruption(
+                "retirement journal",
+                "record exceeds MANIFEST allocation frontier",
+            ));
+        }
         require_manifest_wal(&filesystem, &directory, manifest.log_number, "current WAL")?;
         if let Some(previous_log_number) = manifest.previous_log_number {
             require_manifest_wal(&filesystem, &directory, previous_log_number, "previous WAL")?;
         }
 
         let mut recovered_last = manifest.last_sequence;
+        let mut wal_floor = crate::recovery_plan::sst_sequence_floor(&manifest);
         let pending_flush = recover_previous_wal(
             &filesystem,
             &directory,
@@ -188,8 +228,9 @@ impl Database {
             &manifest,
             &limits,
             options.memtable_size,
-            &mut recovered_last,
+            &mut wal_floor,
         )?;
+        recovered_last = maximum_sequence(recovered_last, wal_floor);
 
         let mut mutable =
             MvccMemTable::with_budget(filesystem.0.as_ref().map(|r| Arc::clone(&r.memtables)));
@@ -201,7 +242,10 @@ impl Database {
                 identity,
                 manifest.log_number,
                 &limits,
-                |batch| apply_replayed_batch(&mut mutable, batch, &limits, options.memtable_size),
+                |batch| {
+                    crate::recovery_plan::check_wal_sequence(&batch, wal_floor)?;
+                    apply_replayed_batch(&mut mutable, batch, &limits, options.memtable_size)
+                },
             )?;
             (None, summary)
         } else {
@@ -211,7 +255,10 @@ impl Database {
                 identity,
                 manifest.log_number,
                 &limits,
-                |batch| apply_replayed_batch(&mut mutable, batch, &limits, options.memtable_size),
+                |batch| {
+                    crate::recovery_plan::check_wal_sequence(&batch, wal_floor)?;
+                    apply_replayed_batch(&mut mutable, batch, &limits, options.memtable_size)
+                },
             )?;
             (Some(writer), summary)
         };
@@ -537,67 +584,154 @@ impl Database {
         version.table_handle_stats()
     }
 
-    /// Удаляет только SSTable inputs, выведенные из live MANIFEST в этом open handle.
-    ///
-    /// Старое VersionSet поколение и его streaming cursors должны полностью освободиться.
-    /// При restart непроверенные orphan SST не попадают в очередь удаления.
+    /// Synchronously checkpoint MANIFEST V2 without changing WAL or SST layouts.
+    pub fn checkpoint_manifest(&self) -> Result<u64> {
+        if self.options.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let limits = self.options.limits()?;
+        let mut state = self.lock_state()?;
+        ensure_writer_healthy(&state)?;
+        if state.flush_in_progress {
+            return Err(Error::Busy {
+                reason: "checkpoint during flush/compaction".into(),
+            });
+        }
+        let number = state.manifest.next_file_number;
+        let next = number.checked_add(1).ok_or(Error::ResourceLimit {
+            resource: "manifest_number",
+            limit: u64::MAX,
+            observed: u64::MAX,
+        })?;
+        // A failure after the CURRENT rename is ambiguous. Reserve first,
+        // then fail closed on any error; never append to the old writer again.
+        let reservation = VersionEdit {
+            next_file_number: Some(next),
+            last_sequence: Some(state.last_sequence),
+            ..VersionEdit::default()
+        };
+        append_manifest_edit(&mut state, &reservation, &limits)?;
+        let installed = checkpoint_manifest(
+            &self.filesystem,
+            &self.directory,
+            &state.manifest,
+            number,
+            &limits,
+        );
+        match installed {
+            Ok((writer, manifest)) => {
+                state.manifest_writer = Some(writer);
+                state.manifest = manifest;
+                Ok(number)
+            }
+            Err(error) => {
+                state.fatal_write_error = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Inspect journal-proven SST candidates without deletion.
+    pub fn gc_plan(&self) -> Result<GcPlan> {
+        let state = self.lock_state()?;
+        if state.flush_in_progress {
+            return Err(Error::Busy {
+                reason: "GC запрещён во время flush/compaction".to_owned(),
+            });
+        }
+        let journal = read_journal(&self.filesystem, &self.directory, self.identity)?;
+        self.classify_gc(&state, &journal)
+    }
+
+    fn classify_gc(
+        &self,
+        state: &DatabaseState,
+        journal: &crate::retirement_journal::RetirementJournal,
+    ) -> Result<GcPlan> {
+        let mut plan = GcPlan::default();
+        for (&number, expected) in journal {
+            let name = sst_file_name(number);
+            if number >= state.manifest.next_file_number {
+                return Err(Error::corruption(
+                    "retirement journal",
+                    "record exceeds allocation frontier",
+                ));
+            }
+            if state.version.is_live_file(number) {
+                plan.still_live.push(name);
+                continue;
+            }
+            if state
+                .retired_sstables
+                .iter()
+                .any(|entry| entry.file_number == number && entry.reader.upgrade().is_some())
+            {
+                plan.deferred.push(name);
+                continue;
+            }
+            match fingerprint(&self.filesystem, &self.directory.join(&name), expected.size) {
+                Ok(Some(actual)) if actual == *expected => plan.eligible.push(name),
+                Ok(None) => plan.absent.push(name),
+                Ok(Some(_)) => plan.blocked.push(format!("{name}: fingerprint mismatch")),
+                Err(error) => plan.blocked.push(format!("{name}: {error}")),
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Reclaim only journal-proven non-live SSTs with no pinned reader.
+    /// The journal survives restart; unknown or substituted files are preserved.
     pub fn cleanup_obsolete_sstables(&self) -> Result<CleanupReport> {
         self.ensure_open()?;
         if self.options.read_only {
             return Err(Error::ReadOnly);
         }
         let mut state = self.lock_state()?;
+        ensure_writer_healthy(&state)?;
         if state.flush_in_progress {
             return Err(Error::Busy {
                 reason: "cleanup запрещён во время flush/compaction".to_owned(),
             });
         }
-
-        let current = Arc::clone(&state.version);
-        let mut report = CleanupReport::default();
-        let mut pending = Vec::<RetiredSstable>::new();
-        for retired in std::mem::take(&mut state.retired_sstables) {
-            let number = retired.file_number;
-            let name = sst_file_name(number);
-            if current.is_live_file(number) {
-                report.failed.push(format!(
-                    "{name}: номер всё ещё присутствует в live VersionSet"
-                ));
-                pending.push(retired);
-                continue;
-            }
-            if retired.reader.upgrade().is_some() {
-                report.deferred.push(name);
-                pending.push(retired);
-                continue;
-            }
-
-            // В отличие от block cache, pooled File удерживает OS handle.
-            // Сначала закрываем его, только потом вызываем Windows remove_file.
-            if let Err(error) = current.evict_cached_table(number) {
+        let mut journal = read_journal(&self.filesystem, &self.directory, self.identity)?;
+        let plan = self.classify_gc(&state, &journal)?;
+        let mut report = CleanupReport {
+            deferred: plan.deferred,
+            failed: plan.blocked,
+            absent: plan.absent,
+            ..CleanupReport::default()
+        };
+        for name in plan.eligible {
+            let number = forgedb_sstable::parse_sst_file_name(&name).ok_or_else(|| {
+                Error::corruption("retirement journal", "invalid canonical SST name")
+            })?;
+            if let Err(error) = state.version.evict_cached_table(number) {
                 report
                     .failed
                     .push(format!("{name}: cache eviction: {error}"));
-                pending.push(retired);
                 continue;
             }
-            let path = self.directory.join(&name);
-            match std::fs::remove_file(&path) {
-                Ok(()) => {
-                    report.removed.push(name);
+            match self.filesystem.remove_file(&self.directory.join(&name)) {
+                Ok(()) => report.removed.push(name),
+                Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                    report.absent.push(name)
                 }
-                Err(source) if source.kind() == ErrorKind::NotFound => {
-                    report.absent.push(name);
-                }
-                Err(source) => {
-                    report.failed.push(format!("{name}: {source}"));
-                    pending.push(retired);
-                }
+                Err(error) => report.failed.push(format!("{name}: {error}")),
             }
         }
-        state.retired_sstables = pending;
-        if !report.removed.is_empty() {
+        // Durably persist absence BEFORE removing evidence. If sync or the
+        // journal replacement fails, the old intent can be safely retried.
+        if !report.removed.is_empty() || !report.absent.is_empty() {
             self.filesystem.sync_directory(&self.directory)?;
+            for name in report.removed.iter().chain(&report.absent) {
+                if let Some(number) = forgedb_sstable::parse_sst_file_name(name) {
+                    journal.remove(&number);
+                    state
+                        .retired_sstables
+                        .retain(|entry| entry.file_number != number);
+                }
+            }
+            write_journal(&self.filesystem, &self.directory, self.identity, &journal)?;
         }
         Ok(report)
     }
@@ -905,7 +1039,7 @@ fn recover_previous_wal(
     manifest: &ManifestState,
     limits: &Limits,
     memory_limit: usize,
-    recovered_last: &mut Option<SequenceNumber>,
+    wal_floor: &mut Option<SequenceNumber>,
 ) -> Result<Option<PendingFlush>> {
     let Some(previous_log_number) = manifest.previous_log_number else {
         return Ok(None);
@@ -936,9 +1070,12 @@ fn recover_previous_wal(
         identity,
         previous_log_number,
         limits,
-        |batch| apply_replayed_batch(&mut immutable, batch, limits, memory_limit),
+        |batch| {
+            crate::recovery_plan::check_wal_sequence(&batch, *wal_floor)?;
+            apply_replayed_batch(&mut immutable, batch, limits, memory_limit)
+        },
     )?;
-    *recovered_last = maximum_sequence(*recovered_last, summary.last_sequence);
+    *wal_floor = maximum_sequence(*wal_floor, summary.last_sequence);
     Ok(Some(PendingFlush {
         memtable: immutable,
         old_log_number: previous_log_number,

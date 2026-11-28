@@ -9,6 +9,8 @@
 mod column_families;
 mod database;
 mod entry_cursor;
+#[cfg(test)]
+mod fault;
 mod inventory;
 mod iterator;
 mod managed_fs;
@@ -18,6 +20,7 @@ mod options;
 mod read_options;
 mod recovery_plan;
 mod resources;
+mod retirement_journal;
 mod snapshot;
 mod sst_entry_cursor;
 mod table_scan;
@@ -35,10 +38,10 @@ pub use forgedb_core::{
 pub use forgedb_sstable::{CacheStats, TableHandleStats};
 pub use inventory::FileInventory;
 pub use iterator::DbIterator;
-pub use obsolete::CleanupReport;
+pub use obsolete::{CleanupReport, GcPlan};
 pub use options::Options;
 pub use read_options::ReadOptions;
-pub use recovery_plan::RecoveryPlan;
+pub use recovery_plan::{RecoveryDiagnostics, RecoveryPlan, WalDiagnostics};
 pub use resources::{BudgetStats, ResourceGovernor, ResourceLimits, ResourceStats};
 pub use snapshot::Snapshot;
 pub use transaction::{Transaction, TransactionState};

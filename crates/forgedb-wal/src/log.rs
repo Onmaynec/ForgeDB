@@ -124,6 +124,36 @@ pub fn create_wal<F: FileSystem>(
     })
 }
 
+/// Stage a new header before publishing it. Caller holds the exclusive DB LOCK
+/// and has verified that the final numbered path does not exist.
+pub(crate) fn create_staged_wal<F: FileSystem>(
+    filesystem: &F,
+    directory: &Path,
+    database_id: DatabaseId,
+    file_number: u64,
+) -> Result<WalWriter<F::WritableFile>> {
+    let path = directory.join(wal_file_name(file_number));
+    let temporary = directory.join(format!(
+        "{}-{}.tmp",
+        wal_file_name(file_number),
+        DatabaseId::random()
+    ));
+    let mut file = filesystem.create_new_writable(&temporary)?;
+    file.write_all(&WalHeader::new(database_id, file_number).encode())
+        .map_err(|source| Error::io("write_wal_header", Some(temporary.clone()), source))?;
+    file.sync_all()
+        .map_err(|source| Error::io("sync_wal_header", Some(temporary.clone()), source))?;
+    drop(file);
+    filesystem.rename_atomic(&temporary, &path)?;
+    filesystem.sync_directory(directory)?;
+    Ok(WalWriter {
+        file: filesystem.open_appendable(&path)?,
+        path,
+        file_number,
+        bytes_written: WAL_HEADER_SIZE as u64,
+    })
+}
+
 /// Открывает или создаёт numbered WAL, предварительно выполнив replay.
 pub fn open_wal_numbered<F, A>(
     filesystem: &F,

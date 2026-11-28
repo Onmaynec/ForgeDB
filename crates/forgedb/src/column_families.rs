@@ -95,7 +95,7 @@ impl ColumnFamilies {
             None => Database::open(path, options.clone())?,
         });
         let root = default.path().to_path_buf();
-        let data = load_registry(&root, &ManagedFs(resources))?;
+        let data = load_registry(&root, &ManagedFs::new(resources))?;
         Ok(Self {
             root,
             default,
@@ -178,7 +178,7 @@ impl ColumnFamilies {
                 persist_registry(
                     &self.root,
                     &proposed,
-                    &ManagedFs(self.default.resource_governor()),
+                    &ManagedFs::new(self.default.resource_governor()),
                 )?;
                 state.data = proposed;
                 return Ok(ColumnFamilyId::new(candidate));
@@ -213,7 +213,7 @@ impl ColumnFamilies {
         persist_registry(
             &self.root,
             &proposed,
-            &ManagedFs(self.default.resource_governor()),
+            &ManagedFs::new(self.default.resource_governor()),
         )?;
         state.data = proposed;
         Ok(())

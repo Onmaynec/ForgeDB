@@ -1,16 +1,15 @@
 use std::path::{Path, PathBuf};
 
-use forgedb_core::{Error, Result};
+use forgedb_core::{Error, Result, SequenceNumber};
 use forgedb_fs::{FileSystem, NativeFileSystem, read_identity};
-use forgedb_manifest::{manifest_file_name, open_manifest};
-use forgedb_wal::wal_file_name;
+use forgedb_manifest::{ManifestState, manifest_file_name, open_manifest};
+use forgedb_wal::{WalBatch, replay_wal_numbered, wal_file_name};
 
 use crate::Options;
 use crate::inventory::FileInventory;
 use crate::version_set::VersionSet;
 
 const LOCK_FILE_NAME: &str = "LOCK";
-const ORPHAN_DIRECTORY_NAME: &str = ".forgedb-orphans";
 
 /// Неразрушающий план normal recovery и безопасной уборки каталога.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -30,9 +29,63 @@ pub struct RecoveryPlan {
     pub blockers: Vec<String>,
 }
 
+/// Strict offline diagnostics; physical bytes can exceed valid bytes only on
+/// an accepted trailing partial frame. No truncation is performed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WalDiagnostics {
+    pub name: String,
+    pub previous: bool,
+    pub physical_bytes: u64,
+    pub valid_bytes: u64,
+    pub frames: u64,
+    pub operations: u64,
+    pub first_sequence: Option<SequenceNumber>,
+    pub last_sequence: Option<SequenceNumber>,
+    pub truncated_tail: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryDiagnostics {
+    pub plan: RecoveryPlan,
+    pub manifest_bytes: u64,
+    pub manifest_valid_bytes: u64,
+    pub manifest_edits: u64,
+    pub manifest_truncated_tail: bool,
+    pub wals: Vec<WalDiagnostics>,
+    pub retirement_records: usize,
+}
+
+pub(crate) fn sst_sequence_floor(manifest: &ManifestState) -> Option<SequenceNumber> {
+    manifest
+        .l0_files
+        .iter()
+        .map(|table| table.largest_sequence)
+        .chain(
+            manifest
+                .level_files
+                .iter()
+                .map(|level| level.table.largest_sequence),
+        )
+        .max()
+}
+
+pub(crate) fn check_wal_sequence(batch: &WalBatch, floor: Option<SequenceNumber>) -> Result<()> {
+    if floor.is_some_and(|floor| batch.sequence_start <= floor) {
+        return Err(Error::corruption(
+            "WAL generations",
+            "WAL sequence overlaps earlier WAL or live SST",
+        ));
+    }
+    Ok(())
+}
+
 impl RecoveryPlan {
     /// Анализирует authoritative metadata под process lock, не изменяя файлы базы.
     pub fn inspect(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self::inspect_diagnostics(path)?.plan)
+    }
+
+    pub fn inspect_diagnostics(path: impl AsRef<Path>) -> Result<RecoveryDiagnostics> {
         let database_path = path.as_ref().to_path_buf();
         if !database_path.exists() {
             return Err(Error::invalid_argument(
@@ -47,7 +100,19 @@ impl RecoveryPlan {
         let options = Options::default();
         let limits = options.limits()?;
         let opened = open_manifest(&filesystem, &database_path, identity, &limits, true)?;
+        let manifest_replay = opened.replay;
         let manifest = opened.state;
+        let journal =
+            crate::retirement_journal::read_journal(&filesystem, &database_path, identity)?;
+        if journal
+            .keys()
+            .any(|number| *number >= manifest.next_file_number)
+        {
+            return Err(Error::corruption(
+                "retirement journal",
+                "record exceeds allocation frontier",
+            ));
+        }
         let version = VersionSet::open(
             &database_path,
             identity,
@@ -70,12 +135,85 @@ impl RecoveryPlan {
         }
         replay_wals.push(wal_file_name(manifest.log_number));
 
-        Ok(Self::from_inventory(
-            database_path,
-            manifest_file_name(manifest.manifest_number),
+        let selected_manifest = manifest_file_name(manifest.manifest_number);
+        let mut plan = Self::from_inventory(
+            database_path.clone(),
+            selected_manifest.clone(),
             replay_wals,
             inventory,
-        ))
+        );
+        // Missing referenced files are reported as blockers (rather than
+        // silently pretending the inventory alone proves recovery).
+        let mut wals = Vec::new();
+        let mut floor = sst_sequence_floor(&manifest);
+        if plan.blockers.is_empty() {
+            for (number, previous) in manifest
+                .previous_log_number
+                .map(|n| (n, true))
+                .into_iter()
+                .chain(std::iter::once((manifest.log_number, false)))
+            {
+                let name = wal_file_name(number);
+                let path = database_path.join(&name);
+                let mut first = None;
+                let replay =
+                    replay_wal_numbered(&filesystem, &path, identity, number, &limits, |batch| {
+                        check_wal_sequence(&batch, floor)?;
+                        first.get_or_insert(batch.sequence_start);
+                        Ok(())
+                    })?;
+                floor = floor.max(replay.last_sequence);
+                if replay.truncated_tail {
+                    plan.warnings.push(format!(
+                        "{name}: trailing partial frame; writable open may truncate"
+                    ));
+                }
+                wals.push(WalDiagnostics {
+                    name,
+                    previous,
+                    physical_bytes: filesystem.file_size(&path)?,
+                    valid_bytes: replay.valid_bytes,
+                    frames: replay.frame_count,
+                    operations: replay.operation_count,
+                    first_sequence: first,
+                    last_sequence: replay.last_sequence,
+                    truncated_tail: replay.truncated_tail,
+                });
+            }
+        }
+        if manifest_replay.truncated_tail {
+            plan.warnings.push("MANIFEST: trailing partial edit".into());
+        }
+        // Inventory-based guesses are NOT deletion authority. Only the journal
+        // and an exact fingerprint can authorize SST cleanup.
+        plan.planned_safe_cleanup.clear();
+        for (&number, proof) in &journal {
+            if !plan.blockers.is_empty() || version.is_live_file(number) {
+                continue;
+            }
+            let name = forgedb_sstable::sst_file_name(number);
+            match crate::retirement_journal::fingerprint(
+                &filesystem,
+                &database_path.join(&name),
+                proof.size,
+            ) {
+                Ok(Some(actual)) if actual == *proof => plan.planned_safe_cleanup.push(name),
+                Ok(None) => {}
+                Ok(Some(_)) => plan
+                    .warnings
+                    .push(format!("{name}: retirement fingerprint mismatch")),
+                Err(error) => plan.warnings.push(format!("{name}: {error}")),
+            }
+        }
+        Ok(RecoveryDiagnostics {
+            plan,
+            manifest_bytes: filesystem.file_size(&database_path.join(selected_manifest))?,
+            manifest_valid_bytes: manifest_replay.valid_bytes,
+            manifest_edits: manifest_replay.edit_count,
+            manifest_truncated_tail: manifest_replay.truncated_tail,
+            wals,
+            retirement_records: journal.len(),
+        })
     }
 
     fn from_inventory(
@@ -84,22 +222,7 @@ impl RecoveryPlan {
         replay_wals: Vec<String>,
         inventory: FileInventory,
     ) -> Self {
-        let mut planned_safe_cleanup =
-            inventory
-                .obsolete
-                .iter()
-                .map(|name| format!("удалить obsolete file после повторной проверки: {name}"))
-                .chain(
-                    inventory
-                        .temporary
-                        .iter()
-                        .map(|name| format!("удалить temporary artifact после проверки: {name}")),
-                )
-                .chain(inventory.orphan_sst.iter().map(|name| {
-                    format!("переместить orphan SST в {ORPHAN_DIRECTORY_NAME}/: {name}")
-                }))
-                .collect::<Vec<_>>();
-        planned_safe_cleanup.sort();
+        let planned_safe_cleanup = Vec::new();
 
         let mut warnings = Vec::new();
         if !inventory.orphan_sst.is_empty() {

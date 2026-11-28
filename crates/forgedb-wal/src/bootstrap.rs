@@ -5,9 +5,10 @@ use forgedb_core::{DatabaseId, Error, Limits, Result};
 use forgedb_fs::FileSystem;
 
 use crate::log::{
-    WalWriter, create_wal as create_new_wal, open_wal_numbered, replay_wal_numbered, wal_file_name,
+    WalWriter, create_staged_wal, open_wal_numbered, replay_wal_numbered, wal_file_name,
 };
 
+/// Caller удерживает эксклюзивный DB LOCK.
 /// Создаёт новое WAL-поколение или повторно открывает только строго проверенный пустой файл.
 ///
 /// Идемпотентность нужна после crash между созданием нового WAL и публикацией
@@ -67,10 +68,13 @@ pub fn create_wal<F: FileSystem>(
                     "WAL изменился между двумя проверками",
                 ));
             }
+            // A previous attempt may have failed the directory sync after rename.
+            writer.sync()?;
+            filesystem.sync_directory(directory)?;
             Ok(writer)
         }
         Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-            create_new_wal(filesystem, directory, database_id, file_number)
+            create_staged_wal(filesystem, directory, database_id, file_number)
         }
         Err(error) => Err(error),
     }

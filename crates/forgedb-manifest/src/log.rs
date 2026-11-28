@@ -297,6 +297,44 @@ pub fn replay_manifest<F: FileSystem>(
     }
 }
 
+/// Publish a V2 snapshot MANIFEST under a durably reserved fresh number.
+/// Caller must hold DB LOCK, reserve the number in the old log, and stop
+/// writing if publication fails (CURRENT may already have changed).
+pub fn checkpoint_manifest<F: FileSystem>(
+    filesystem: &F,
+    directory: &Path,
+    state: &ManifestState,
+    number: u64,
+    limits: &Limits,
+) -> Result<(ManifestWriter<F::WritableFile>, ManifestState)> {
+    if number <= state.manifest_number || number >= state.next_file_number {
+        return Err(Error::invalid_argument(
+            "manifest_number",
+            "checkpoint requires a fresh reserved number",
+        ));
+    }
+    let output = directory.join(manifest_file_name(number));
+    match filesystem.open_sequential(&output) {
+        Ok(_) => {
+            return Err(Error::corruption(
+                "MANIFEST checkpoint",
+                "reserved output already exists; refusing overwrite",
+            ));
+        }
+        Err(Error::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let mut checkpoint = state.clone();
+    checkpoint.manifest_number = number;
+    install_snapshot_manifest(
+        filesystem,
+        directory,
+        &checkpoint,
+        limits,
+        MANIFEST_FORMAT_VERSION,
+    )
+}
+
 fn install_snapshot_manifest<F: FileSystem>(
     filesystem: &F,
     directory: &Path,
@@ -306,10 +344,10 @@ fn install_snapshot_manifest<F: FileSystem>(
 ) -> Result<(ManifestWriter<F::WritableFile>, ManifestState)> {
     state.validate(limits)?;
     let name = manifest_file_name(state.manifest_number);
-    let temporary = directory.join(format!("{name}.tmp"));
+    let temporary = directory.join(format!("{name}-{}.tmp", DatabaseId::random()));
     let final_path = directory.join(&name);
     let snapshot = encode_edit_frame(&state.snapshot_edit(), limits, format_version)?;
-    let mut file = filesystem.create_writable(&temporary)?;
+    let mut file = filesystem.create_new_writable(&temporary)?;
     file.write_all(&encode_header(
         state.database_id,
         state.manifest_number,
@@ -347,9 +385,9 @@ fn write_current<F: FileSystem>(filesystem: &F, directory: &Path, name: &str) ->
             "CURRENT принимает только canonical MANIFEST name",
         ));
     }
-    let temporary = directory.join("CURRENT.tmp");
+    let temporary = directory.join(format!("CURRENT-{}.tmp", DatabaseId::random()));
     let current = directory.join(CURRENT_FILE_NAME);
-    let mut file = filesystem.create_writable(&temporary)?;
+    let mut file = filesystem.create_new_writable(&temporary)?;
     file.write_all(name.as_bytes())
         .and_then(|_| file.write_all(b"\n"))
         .map_err(|source| Error::io("write_current", Some(temporary.clone()), source))?;
