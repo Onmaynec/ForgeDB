@@ -1,10 +1,10 @@
-# Состояние параметров Options в ForgeDB v1.0.0
+# Состояние параметров Options в ForgeDB 1.x
 
 Значение по умолчанию — не доказательство того, что параметр управляет указанным ресурсом. При `ColumnFamilies` каждый child DB получает собственный экземпляр ресурсов и cache (включая `block_cache_size`): это не общий лимит RAM/FD для группы families. Ниже приведена текущая граница реализации.
 
 | Параметр | Состояние | Фактическое действие |
 |---|---|---|
-| `memtable_size` | используется | Ограничивает projected mutable memtable; публичные записи при его достижении делают один synchronous flush/retry |
+| `memtable_size` | используется | Ограничивает projected mutable memtable; публичные записи и transaction commit при его достижении делают один synchronous flush/retry |
 | `block_cache_size` | используется | Лимит decoded-block LRU point-read cache, `0` отключает хранение |
 | `table_cache_capacity` | используется частично | LRU лимит resident SST File handles для GET, последующих data blocks streaming scan и compaction inputs одного Database (default 512). Initial metadata validation, SST writers, WAL/MANIFEST/LOCK, deep verify и sibling Column Families — вне pool |
 | `max_background_flushes` | зарезервирован | Фоновые flush workers отсутствуют |

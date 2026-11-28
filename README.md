@@ -4,11 +4,12 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 
 ## Статус версий
 
-- текущий стабильный выпуск: **v1.0.0 — Stable General Availability**, GitHub Release;
-- предыдущая версия: **v0.9.0 — Performance Engine**, GitHub Pre-release;
+- текущая версия исходников: **v1.0.1 — Maintenance & Reliability**;
+- первый стабильный выпуск: **[v1.0.0](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.0.0)**;
+- опубликованные бинарники: [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases);
 - оставшиеся задачи: **#31 — глобальные FD limits, #35 — mixed-family transactions, #27 — crates.io package name**.
 
-## Возможности v1.0.0
+## Возможности ForgeDB 1.x
 
 - WAL V1, atomic WriteBatch и durability modes;
 - SSTable V1 с checksums, blocks, index и Bloom filter;
@@ -37,10 +38,20 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 - public `compact_range`, file inventory, recovery plan и quick/deep verify;
 - CLI transaction/scan/compact/inventory/verify/inspect;
 - повторяемый `close()`: writer handles и LOCK удерживаются до успешного sync WAL/MANIFEST;
-- однократный synchronous flush/retry для `put/delete/write` при переполнении mutable memtable;
+- однократный synchronous flush/retry для `put/delete/write` и transaction commit при переполнении mutable memtable;
 - best-effort reference-aware SST cleanup после успешной compaction (в рамках текущего open handle).
 - lazy random-access SST reader: header/footer и служебные blocks проверяются при открытии, data blocks читаются при запросе с CRC32C;
 - measurement throughput и read latency p50/p95/p99 в `point_lookup_bench`.
+
+## v1.0.1 — Maintenance & Reliability
+
+- storage runtime разделён на обычные Rust-модули, без `include!`;
+- при переполнении mutable memtable commit повторяет запись один раз после flush, не отпуская write gate;
+- `close()` идемпотентен: активные чтения и незавершённые scan сохраняют LOCK до окончания, поэтому новая база не может удалить их SSTables;
+- проверка версий и универсальный release workflow; регрессионная проверка физических баз и архивов v1.0.0;
+- подготовлена схема публикации пакетов с namespace `onmaynec-` без переименования Git crates. Публикация на crates.io не выполнялась.
+
+[Изменения v1.0.1](docs/releases/V1.0.1.md) · [Публикация пакетов](docs/REGISTRY.md).
 
 ## Stable GA v1.0.0 — перенос данных, диагностика и гарантии
 
@@ -60,7 +71,7 @@ forgedb doctor ./restored-data --deep
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.0.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.0.1" }
 ```
 
 Статус, приемочные критерии и риски: [GA_READINESS](docs/GA_READINESS.md), [релиз v1.0.0](docs/releases/V1.0.0.md), [архив V1](docs/formats/LOGICAL_ARCHIVE_V1.md), [ADR 0020](docs/adr/0020-stable-ga-portable-archive.md).
@@ -105,7 +116,7 @@ FQL — строгий командный язык над key-value базой (
 
 ## CLI без компиляции
 
-Для Windows x86-64 и Linux x86-64 опубликованы архивы с готовым CLI и SHA-256 checksum в [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases). Скачать и распаковать `forgedb-v1.0.0-windows-x86_64.zip` или `forgedb-v1.0.0-linux-x86_64.tar.gz`.
+Для Windows x86-64 и Linux x86-64 опубликованы архивы с готовым CLI и SHA-256 checksum в [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases). Выберите опубликованный стабильный тег и соответствующие `forgedb-v<версия>-windows-x86_64.zip` или `forgedb-v<версия>-linux-x86_64.tar.gz`.
 
 Пример первого запуска после распаковки (Linux; в PowerShell используйте `./forgedb.exe`):
 
@@ -190,7 +201,7 @@ cargo run --locked --release -p forgedb --example performance_bench -- 8192 3276
 
 `Database::cleanup_obsolete_sstables()` консервативно удаляет только файлы, исключённые из MANIFEST успешной compaction в текущем открытом процессе, и ждёт освобождения их reader handles. В v0.6.1 вызывается также best-effort очистка после успешной compaction. Ошибка удаления не превращает уже завершённую compaction в неуспешную запись; для диагностики и повторной очистки остаётся явный метод. После restart непроверенные orphan-файлы не удаляются.
 
-**Граница v0.6.2:** `TableReader::open` больше не загружает весь физический SST; reader сохраняет открытый random-access file handle и индекс/фильтр/свойства, а data blocks читает только при необходимости. `block_cache_size` ограничивает лишь учтённые декодированные blocks, а не общий RSS (временные blocks, index/filter, memtables и scan cursors остаются вне бюджета). `table_cache_capacity` пока не ограничивает количество открытых файловых handles. Range iterator использует независимый streaming scan.
+**Текущая граница:** `TableReader::open` не загружает весь физический SST. После начальной проверки reader хранит метаданные, а data blocks GET, scan и compaction читаются через общий ограниченный SST handle pool. `block_cache_size` ограничивает лишь учтённые декодированные blocks (не общий RSS); `table_cache_capacity` ограничивает resident SST handles одной базы, не все дескрипторы процесса.
 
 Измерение без внешних зависимостей:
 
@@ -249,6 +260,8 @@ Transaction conflict использует exit code `9`. `--disable-wal` для 
 | SSTable | 1 | 1 |
 | MANIFEST | 1, 2 | 2 |
 | CURRENT | 1 | 1 |
+| CF_REGISTRY | 1 | 1 |
+| LOGICAL_ARCHIVE | 1 | 1 |
 
 v0.5.0 не добавляет новый persisted transaction format. Atomic commit кодируется существующим WAL V1 frame для одного `WriteBatch`.
 
@@ -310,18 +323,18 @@ cargo build --locked --workspace --release
 
 Основная CI matrix: Ubuntu stable, Windows stable и Rust 1.89.
 
-## Ограничения v1.0.0
+## Ограничения v1.0.1
 
 - isolation — snapshot isolation, не serializable;
 - обязательна write-write conflict detection, но full read-write validation пока отсутствует;
 - predicate/range locks, phantom protection, nested transactions и savepoints отсутствуют;
-- full FQL parser/shell остаётся milestone v0.8.0;
+- FQL V1 и shell реализованы; FQL не является SQL и не поддерживает единый атомарный скрипт;
 - compaction synchronous; background worker pool появится позже;
 - compaction merge bounded `max_compaction_bytes`, но materialized внутри этого budget;
 - retired SST очищаются автоматически после compaction и вручную по вызову при освобождении reader handles; кросс-рестартная GC отсутствует;
-- auto-flush при заполнении memtable синхронен, однократен и применяется только к публичным `put/delete/write`; транзакционный commit пока использует прежний путь;
-- `table_cache_capacity` и `max_background_flushes/max_background_compactions` пока зарезервированы и не управляют рабочими worker pools/reader eviction;
-- `TableReader` хранит открытый file handle каждого live SST; `table_cache_capacity` пока не ограничивает число FD, общий RSS и временную память запросов не ограничивает `block_cache_size`;
+- auto-flush при заполнении memtable синхронен, однократен и применяется к публичным `put/delete/write` и transaction commit;
+- `max_background_flushes/max_background_compactions` и `wal_file_size` пока зарезервированы; фоновых worker pools нет;
+- общий per-DB SST read pool ограничен `table_cache_capacity`; временные validation handles, writers, LOCK и другие families вне бюджета. Общий RSS и временную память запросов не ограничивает `block_cache_size`;
 - data blocks проверяются при обращении; индекс, фильтр, свойства и footer — при открытии; deep verify независимо проверяет полное содержимое;
 - benchmark не задаёт фиксированных performance thresholds: результаты зависят от среды;
 - reverse iterator и range tombstones отсутствуют;
@@ -329,6 +342,10 @@ cargo build --locked --workspace --release
 
 ## Документация
 
+- [`docs/releases/V1.0.1.md`](docs/releases/V1.0.1.md);
+- [`docs/REGISTRY.md`](docs/REGISTRY.md);
+- [`docs/MAINTENANCE_AUDIT.md`](docs/MAINTENANCE_AUDIT.md);
+- [`docs/adr/0021-read-leases-and-patch-maintenance.md`](docs/adr/0021-read-leases-and-patch-maintenance.md);
 - [`docs/GA_READINESS.md`](docs/GA_READINESS.md);
 - [`docs/MIGRATION_TO_V1.md`](docs/MIGRATION_TO_V1.md);
 - [`docs/releases/V1.0.0.md`](docs/releases/V1.0.0.md);

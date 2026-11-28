@@ -1,4 +1,4 @@
-# Путь записи ForgeDB v0.6.0
+# Путь записи ForgeDB 1.x
 
 ## Публичные операции
 
@@ -24,7 +24,7 @@ Validation/preflight ошибки до WAL не изменяют состоян�
 
 Public write path при переполнении L0 пытается снизить pressure через synchronous compaction; если stop threshold по-прежнему превышен, возвращается `Busy`. Читатели продолжают работать с выбранным immutable `VersionSet`.
 
-Если preflight mutable memtable возвращает `ResourceLimit { resource: "memtable_memory", .. }`, публичные `put/delete/write` v0.6.1 выполняют один синхронный flush/retry под write gate. При повторной ошибке batch остаётся неопубликованным; WAL append до успешного preflight не происходит. Это не background flush и не применяется к транзакционному commit.
+Если preflight mutable memtable возвращает `ResourceLimit { resource: "memtable_memory", .. }`, публичные `put/delete/write` v0.6.1 выполняют один синхронный flush/retry под write gate. При повторной ошибке batch остаётся неопубликованным; WAL append до успешного preflight не происходит. С v1.0.1 тот же ограниченный retry применяется к transaction commit после проверки конфликтов, под непрерывно удерживаемым write gate. Это не background flush и не retry при WAL/I/O ошибке.
 
 ## Flush
 
@@ -49,7 +49,7 @@ Compaction резервирует output file numbers durable edit, строит
 
 ## Close
 
-`close()` синхронизирует WAL/MANIFEST writers и освобождает LOCK только после успешной операции. Закрытие во время активного maintenance job возвращает `Busy`.
+`close()` синхронизирует WAL/MANIFEST writers и закрывает API только после успешной операции. LOCK остаётся удержанным при активном read lease до окончания чтения или освобождения итератора. Закрытие во время активного maintenance job возвращает `Busy`.
 
 ## Отсутствует в v0.6.0
 

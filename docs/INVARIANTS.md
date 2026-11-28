@@ -9,7 +9,7 @@
 
 | ID | Инвариант | Статус | Доказательство |
 |---|---|---|---|
-| I-001 | Один каталог базы одновременно открыт не более чем одним процессом ForgeDB. | обеспечен | native lock tests; lock удерживается до close/drop/process exit |
+| I-001 | Один каталог базы одновременно открыт не более чем одним процессом ForgeDB. | обеспечен | native lock tests; lock удерживается до close/drop и окончания всех активных read leases, либо process exit |
 | I-002 | Номер persisted-файла не переиспользуется. | draft v0.4.0 | `next_file_number`; MANIFEST validation; flush reservation; compaction reservation edit до output creation |
 | I-003 | Sequence number никогда не уменьшается и не повторяется. | обеспечен | primitive tests; WAL replay; MANIFEST last-sequence validation |
 | I-004 | Подтверждённый WAL WriteBatch при recovery либо применяется полностью, либо отсутствует полностью. | обеспечен | один frame на batch; full decode before apply; crash tests |
@@ -89,6 +89,9 @@
 | I-078 | Логический архив включает видимые бинарные key/value из действующих families; restore сохраняет имена и отвергает CRC, truncated/future format без публикации partial target. | обеспечен v1.0.0 | `export_restore_roundtrip_all_families_binary_and_large_values`; `restore_rejects_corruption_truncation_and_future_format_without_publishing`; CRC32C vector |
 | I-079 | Existing backup/target не перезаписывается; export временный файл синхронизируется до публикации, restore закрывается до rename. | обеспечен v1.0.0 | `stable_ga_cli`; ADR 0020 |
 | I-080 | Stable GitHub Release публикуется только после Linux/Windows CLI smoke и проверки обоих архивов + SHA256; tag immutable и совпадает с main SHA. | проверяется при выпуске v1.0.0 | `.github/workflows/release.yml`; release workflow и GitHub API assets |
+
+| I-081 | Закрытие API не освобождает native LOCK, пока активное SST-чтение или iterator используют старую VersionSet. | v1.0.1 | `maintenance_v101` — concurrent close, reopen exclusion, drop lease |
+| I-082 | Transaction commit выполняет не более одного flush/retry только при memtable preflight limit, сохраняя write gate. | v1.0.1 | `maintenance_v101` — success/reopen, oversized atomic failure, conflict |
 
 ## Правило изменения
 

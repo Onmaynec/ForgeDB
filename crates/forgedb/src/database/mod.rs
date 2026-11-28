@@ -1,3 +1,8 @@
+mod compaction;
+mod streaming;
+
+pub use streaming::StreamingDatabase;
+
 use std::fs::File;
 use std::io::ErrorKind;
 use std::ops::RangeBounds;
@@ -54,7 +59,19 @@ struct DatabaseState {
     next_sequence: SequenceNumber,
     last_sequence: Option<SequenceNumber>,
     fatal_write_error: Option<String>,
-    lock: Option<NativeLockGuard>,
+    lock: Option<Arc<NativeLockGuard>>,
+}
+
+impl DatabaseState {
+    fn read_lock_lease(&self) -> Result<Arc<NativeLockGuard>> {
+        self.lock
+            .as_ref()
+            .map(Arc::clone)
+            .ok_or(Error::InternalInvariant {
+                invariant: "I-DATABASE-LOCK-PRESENT",
+                reason: "открытая база не содержит LOCK".to_owned(),
+            })
+    }
 }
 
 #[derive(Debug)]
@@ -123,8 +140,13 @@ impl Database {
 
         let current_exists = directory.join(CURRENT_FILE_NAME).exists();
         let (manifest_writer, manifest, _) = if current_exists {
-            let opened =
-                open_manifest(&filesystem, &directory, identity, &limits, options.read_only)?;
+            let opened = open_manifest(
+                &filesystem,
+                &directory,
+                identity,
+                &limits,
+                options.read_only,
+            )?;
             (opened.writer, opened.state, opened.replay)
         } else if options.read_only {
             return Err(Error::UnsupportedFormat {
@@ -138,19 +160,9 @@ impl Database {
             (Some(writer), state, Default::default())
         };
 
-        require_manifest_wal(
-            &filesystem,
-            &directory,
-            manifest.log_number,
-            "current WAL",
-        )?;
+        require_manifest_wal(&filesystem, &directory, manifest.log_number, "current WAL")?;
         if let Some(previous_log_number) = manifest.previous_log_number {
-            require_manifest_wal(
-                &filesystem,
-                &directory,
-                previous_log_number,
-                "previous WAL",
-            )?;
+            require_manifest_wal(&filesystem, &directory, previous_log_number, "previous WAL")?;
         }
 
         let mut recovered_last = manifest.last_sequence;
@@ -173,14 +185,7 @@ impl Database {
                 identity,
                 manifest.log_number,
                 &limits,
-                |batch| {
-                    apply_replayed_batch(
-                        &mut mutable,
-                        batch,
-                        &limits,
-                        options.memtable_size,
-                    )
-                },
+                |batch| apply_replayed_batch(&mut mutable, batch, &limits, options.memtable_size),
             )?;
             (None, summary)
         } else {
@@ -190,14 +195,7 @@ impl Database {
                 identity,
                 manifest.log_number,
                 &limits,
-                |batch| {
-                    apply_replayed_batch(
-                        &mut mutable,
-                        batch,
-                        &limits,
-                        options.memtable_size,
-                    )
-                },
+                |batch| apply_replayed_batch(&mut mutable, batch, &limits, options.memtable_size),
             )?;
             (Some(writer), summary)
         };
@@ -241,7 +239,7 @@ impl Database {
                 next_sequence,
                 last_sequence: recovered_last,
                 fatal_write_error: None,
-                lock: Some(lock),
+                lock: Some(Arc::new(lock)),
             }),
             snapshots: Arc::new(SnapshotRegistry::default()),
             closed: AtomicBool::new(false),
@@ -292,12 +290,10 @@ impl Database {
         let sequence_start = state.next_sequence;
         let sequence_end = sequence_start.inclusive_end(batch.len())?;
         let next_sequence = sequence_end.checked_next()?;
-        let prepared = state.mutable.prepare(
-            sequence_start,
-            batch,
-            &limits,
-            self.options.memtable_size,
-        )?;
+        let prepared =
+            state
+                .mutable
+                .prepare(sequence_start, batch, &limits, self.options.memtable_size)?;
 
         let append_result = match write_options.durability() {
             Durability::Sync => state
@@ -347,7 +343,7 @@ impl Database {
         let limits = self.options.limits()?;
         limits.validate_key(key)?;
 
-        let (snapshot, version) = {
+        let (_lock_lease, snapshot, version) = {
             let state = self.lock_state()?;
             let snapshot = self.resolve_read_sequence(&state, &read_options)?;
             match state.mutable.get_at(key, snapshot) {
@@ -362,15 +358,14 @@ impl Database {
                     MemLookup::Missing => {}
                 }
             }
-            (snapshot, Arc::clone(&state.version))
+            (
+                state.read_lock_lease()?,
+                snapshot,
+                Arc::clone(&state.version),
+            )
         };
 
-        match version.get_at(
-            key,
-            snapshot,
-            &limits,
-            read_options.verify_checksums,
-        )? {
+        match version.get_at(key, snapshot, &limits, read_options.verify_checksums)? {
             TableSnapshotLookup::Missing | TableSnapshotLookup::Tombstone => Ok(None),
             TableSnapshotLookup::Value(value) => Ok(Some(value)),
         }
@@ -392,14 +387,19 @@ impl Database {
         self.ensure_open()?;
         let owned_range = OwnedRange::from_range(&range)?;
         let limits = self.options.limits()?;
-        let (snapshot, version, mut sources) = {
+        let (lock_lease, snapshot, version, mut sources) = {
             let state = self.lock_state()?;
             let snapshot = self.resolve_read_sequence(&state, &read_options)?;
             let mut sources = vec![(0_usize, state.mutable.table_entries())];
             if let Some(pending) = &state.pending_flush {
                 sources.push((1, pending.memtable.table_entries()));
             }
-            (snapshot, Arc::clone(&state.version), sources)
+            (
+                state.read_lock_lease()?,
+                snapshot,
+                Arc::clone(&state.version),
+                sources,
+            )
         };
         if snapshot.is_none() {
             return Ok(DbIterator::empty(snapshot, read_options.limit));
@@ -425,8 +425,10 @@ impl Database {
                 observed: u64::MAX,
             })?;
         }
-        Ok(DbIterator::new(sources, snapshot, owned_range, read_options.limit)?
-            .with_version_lease(version))
+        Ok(
+            DbIterator::new(sources, snapshot, owned_range, read_options.limit)?
+                .with_leases(version, lock_lease),
+        )
     }
 
     /// Синхронно переводит immutable memtable в установленный L0 SSTable.
@@ -462,9 +464,13 @@ impl Database {
     /// Возвращает неразрушающий file inventory текущего VersionSet.
     pub fn file_inventory(&self) -> Result<FileInventory> {
         self.ensure_open()?;
-        let (manifest, version) = {
+        let (_lock_lease, manifest, version) = {
             let state = self.lock_state()?;
-            (state.manifest.clone(), Arc::clone(&state.version))
+            (
+                state.read_lock_lease()?,
+                state.manifest.clone(),
+                Arc::clone(&state.version),
+            )
         };
         inventory_for(version.as_ref(), &manifest)
     }
@@ -473,9 +479,13 @@ impl Database {
     pub fn verify(&self, verify_options: VerifyOptions) -> Result<VerifyReport> {
         self.ensure_open()?;
         let limits = self.options.limits()?;
-        let (manifest, version) = {
+        let (_lock_lease, manifest, version) = {
             let state = self.lock_state()?;
-            (state.manifest.clone(), Arc::clone(&state.version))
+            (
+                state.read_lock_lease()?,
+                state.manifest.clone(),
+                Arc::clone(&state.version),
+            )
         };
         let inventory = inventory_for(version.as_ref(), &manifest)?;
         verify_version(
@@ -496,8 +506,8 @@ impl Database {
         version.cache_stats()
     }
 
-    /// Метрики resident point-read SST descriptors; cursor/compaction/WAL
-    /// handles в budget не входят.
+    /// Метрики общего resident SST read pool; WAL/MANIFEST/LOCK,
+    /// temporary validation и output handles в budget не входят.
     pub fn table_handle_stats(&self) -> Result<TableHandleStats> {
         self.ensure_open()?;
         let version = Arc::clone(&self.lock_state()?.version);
@@ -527,9 +537,9 @@ impl Database {
             let number = retired.file_number;
             let name = sst_file_name(number);
             if current.is_live_file(number) {
-                report
-                    .failed
-                    .push(format!("{name}: номер всё ещё присутствует в live VersionSet"));
+                report.failed.push(format!(
+                    "{name}: номер всё ещё присутствует в live VersionSet"
+                ));
                 pending.push(retired);
                 continue;
             }
@@ -542,7 +552,9 @@ impl Database {
             // В отличие от block cache, pooled File удерживает OS handle.
             // Сначала закрываем его, только потом вызываем Windows remove_file.
             if let Err(error) = current.evict_cached_table(number) {
-                report.failed.push(format!("{name}: cache eviction: {error}"));
+                report
+                    .failed
+                    .push(format!("{name}: cache eviction: {error}"));
                 pending.push(retired);
                 continue;
             }
@@ -597,6 +609,8 @@ impl Database {
         self.closed.store(true, Ordering::SeqCst);
         state.wal.take();
         state.manifest_writer.take();
+        // Чтения за пределами state mutex могут ещё использовать SST.
+        // Последний read lease освобождает LOCK, включая случай drop базы.
         state.lock.take();
         Ok(())
     }
@@ -635,27 +649,20 @@ impl Database {
                 })?
                 .sync()?;
             let table_file_number = state.manifest.next_file_number;
-            let new_log_number = table_file_number.checked_add(1).ok_or(
-                Error::ResourceLimit {
+            let new_log_number = table_file_number
+                .checked_add(1)
+                .ok_or(Error::ResourceLimit {
                     resource: "file_number",
                     limit: u64::MAX,
                     observed: u64::MAX,
-                },
-            )?;
-            let next_file_number = new_log_number.checked_add(1).ok_or(
-                Error::ResourceLimit {
-                    resource: "file_number",
-                    limit: u64::MAX,
-                    observed: u64::MAX,
-                },
-            )?;
+                })?;
+            let next_file_number = new_log_number.checked_add(1).ok_or(Error::ResourceLimit {
+                resource: "file_number",
+                limit: u64::MAX,
+                observed: u64::MAX,
+            })?;
             let old_log_number = state.manifest.log_number;
-            let new_wal = create_wal(
-                filesystem,
-                &self.directory,
-                self.identity,
-                new_log_number,
-            )?;
+            let new_wal = create_wal(filesystem, &self.directory, self.identity, new_log_number)?;
             let rotation = VersionEdit {
                 log_number: Some(new_log_number),
                 previous_log_number: Some(Some(old_log_number)),
@@ -776,9 +783,7 @@ impl Database {
         let installation_result = (|| -> Result<()> {
             let mut state = self.lock_state()?;
             validate_pending(&state, old_log_number, table_file_number)?;
-            let next_version = state
-                .version
-                .with_l0(metadata.clone(), reader, limits)?;
+            let next_version = state.version.with_l0(metadata.clone(), reader, limits)?;
             let installation = VersionEdit {
                 previous_log_number: Some(None),
                 last_sequence: Some(state.last_sequence),
@@ -937,9 +942,7 @@ fn validate_pending(
             invariant: "I-PENDING-FLUSH-PRESENT",
             reason: "immutable memtable исчезла до installation".to_owned(),
         })?;
-    if pending.old_log_number != old_log_number
-        || pending.table_file_number != table_file_number
-    {
+    if pending.old_log_number != old_log_number || pending.table_file_number != table_file_number {
         return Err(Error::InternalInvariant {
             invariant: "I-FLUSH-GENERATION-STABLE",
             reason: "поколение flush изменилось во время построения SSTable".to_owned(),
@@ -963,10 +966,7 @@ fn require_manifest_wal(
         Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
             Err(Error::corruption(
                 role,
-                format!(
-                    "MANIFEST ссылается на отсутствующий WAL {}",
-                    path.display()
-                ),
+                format!("MANIFEST ссылается на отсутствующий WAL {}", path.display()),
             ))
         }
         Err(error) => Err(error),
@@ -983,11 +983,7 @@ fn ensure_writer_healthy(state: &DatabaseState) -> Result<()> {
     Ok(())
 }
 
-fn remove_if_exists(
-    filesystem: &NativeFileSystem,
-    path: &Path,
-    directory: &Path,
-) -> Result<()> {
+fn remove_if_exists(filesystem: &NativeFileSystem, path: &Path, directory: &Path) -> Result<()> {
     match filesystem.remove_file(path) {
         Ok(()) => filesystem.sync_directory(directory),
         Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => Ok(()),
@@ -1113,17 +1109,17 @@ mod tests {
         let first = Database::open(&first_directory, Options::default())?;
         let second = Database::open(&second_directory, Options::default())?;
         let snapshot = first.snapshot()?;
-        assert!(second
-            .get_with_options(b"key", ReadOptions::from_snapshot(&snapshot))
-            .is_err());
+        assert!(
+            second
+                .get_with_options(b"key", ReadOptions::from_snapshot(&snapshot))
+                .is_err()
+        );
         first.close()?;
         second.close()?;
-        fs::remove_dir_all(&first_directory).map_err(|source| {
-            Error::io("remove_test_directory", Some(first_directory), source)
-        })?;
-        fs::remove_dir_all(&second_directory).map_err(|source| {
-            Error::io("remove_test_directory", Some(second_directory), source)
-        })?;
+        fs::remove_dir_all(&first_directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(first_directory), source))?;
+        fs::remove_dir_all(&second_directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(second_directory), source))?;
         Ok(())
     }
 
@@ -1156,7 +1152,12 @@ mod tests {
 
         let manifest_failure = db.close_with_sync(
             |_| Ok(()),
-            |_| Err(Error::invalid_argument("injected_manifest_sync", "test failure")),
+            |_| {
+                Err(Error::invalid_argument(
+                    "injected_manifest_sync",
+                    "test failure",
+                ))
+            },
         );
         assert!(manifest_failure.is_err());
         assert!(!db.closed.load(Ordering::SeqCst));
@@ -1181,5 +1182,4 @@ mod tests {
             .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
         Ok(())
     }
-
 }

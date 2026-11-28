@@ -43,7 +43,10 @@ fn version_readonly_doctor_and_missing_get_never_create_database()
     let missing = root.join("nonexistent");
     let version = cli(&["version"])?;
     assert!(version.status.success(), "{}", message(&version));
-    assert_eq!(version.stdout, b"ForgeDB 1.0.0\n");
+    assert_eq!(
+        version.stdout,
+        format!("ForgeDB {}\n", env!("CARGO_PKG_VERSION")).as_bytes()
+    );
 
     let nonexistent_get = cli(&["get", as_text(&missing), "key"])?;
     assert!(!nonexistent_get.status.success());

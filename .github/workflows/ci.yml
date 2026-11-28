@@ -4,9 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
+
+env:
+  PYTHONUTF8: "1"
 
 jobs:
   test:
@@ -18,15 +22,28 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - run: python scripts/release_check.py
+      - run: python scripts/test_release_tools.py
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features
       - run: cargo test --locked --workspace --doc
       - run: cargo doc --locked --workspace --no-deps
       - run: cargo build --locked --workspace --release
+      - name: Проверка совместимости v1.0.0
+        run: python scripts/check_compatibility.py
+      - name: Проверка registry workspace
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python3 scripts/prepare_registry.py --out "$RUNNER_TEMP/forgedb-registry"
+          cd "$RUNNER_TEMP/forgedb-registry"
+          cargo test --locked --offline --workspace --all-features
       - run: cargo run --locked --release -p forgedb --example point_lookup_bench -- 256 1024
       - run: cargo run --locked --release -p forgedb --example performance_bench -- 256 1024
       - name: Full SST eviction benchmark (Linux, metrics only)
@@ -41,5 +58,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89.0
         with:
           components: clippy
-      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --workspace --all-features
+      - run: cargo +1.89.0 clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo +1.89.0 test --locked --workspace --all-features

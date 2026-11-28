@@ -4,10 +4,10 @@ CLI нужен для работы с локальной key-value базой ч
 
 ## Windows (PowerShell)
 
-Скачайте `forgedb-v1.0.0-windows-x86_64.zip` и одноимённый `.zip.sha256` из Assets релиза. Откройте PowerShell в каталоге загрузок.
+Скачайте `forgedb-v1.0.1-windows-x86_64.zip` и одноимённый `.zip.sha256` из Assets релиза. Откройте PowerShell в каталоге загрузок.
 
 ```powershell
-$archive = "forgedb-v1.0.0-windows-x86_64.zip"
+$archive = "forgedb-v1.0.1-windows-x86_64.zip"
 $expected = (Get-Content "$archive.sha256").Split(" ")[0]
 $actual = (Get-FileHash $archive -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw "SHA256 checksum mismatch" }
@@ -24,11 +24,11 @@ CLI создаёт каталог `data`, сохраняет ключ `hello` с
 
 ## Linux (x86-64)
 
-Скачайте `forgedb-v1.0.0-linux-x86_64.tar.gz` и `.tar.gz.sha256` из Assets релиза.
+Скачайте `forgedb-v1.0.1-linux-x86_64.tar.gz` и `.tar.gz.sha256` из Assets релиза.
 
 ```bash
-sha256sum -c forgedb-v1.0.0-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.0.0-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.0.1-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.0.1-linux-x86_64.tar.gz
 ./forgedb put ./data hello world
 ./forgedb get ./data hello
 ./forgedb scan ./data
@@ -55,11 +55,13 @@ forgedb cf list ./restored-data
 
 ## Подключение в Rust-проекте
 
+Для публикации в crates.io подготовлена отдельная схема; см. [REGISTRY.md](REGISTRY.md). Она не требует изменения существующих Git-зависимостей.
+
 Пакет с именем `forgedb` в crates.io принадлежит **другому проекту**; данный движок доступен как Git-зависимость по конкретному стабильному tag:
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.0.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.0.1" }
 ```
 
 Пример:

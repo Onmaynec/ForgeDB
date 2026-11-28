@@ -1,4 +1,4 @@
-# Транзакции ForgeDB v0.5.0
+# Транзакции ForgeDB 1.x
 
 ## Область гарантий
 
@@ -80,7 +80,7 @@ Error::Conflict { keys }
 
 Сравниваются sequence numbers, а не bytes значения. Поэтому изменение ключа после `BEGIN` считается конфликтом даже если другой writer затем вернул значение к тем же bytes, которые видел snapshot.
 
-Validation и последующий WAL append защищены единым public write gate. Другой public writer не может вклиниться между успешной validation и передачей batch в основной write path.
+Validation и последующий WAL append защищены единым public write gate. Другой public writer не может вклиниться между успешной validation и передачей batch в основной write path. С v1.0.1 ошибка preflight `memtable_memory` вызывает один synchronous flush/retry под тем же gate. При повторном отказе transaction переходит в Failed; WAL batch частично не применяется. Конфликты и I/O ошибки не повторяются автоматически.
 
 ## Read set
 

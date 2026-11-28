@@ -2,6 +2,7 @@
 name = "forgedb-cli"
 description = "Командная строка ForgeDB"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -11,6 +12,7 @@ repository.workspace = true
 [[bin]]
 name = "forgedb"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
 forgedb = { path = "../forgedb" }

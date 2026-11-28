@@ -396,7 +396,10 @@ fn execute_fql_repl(session: &mut fql::Session) -> Result<()> {
     let mut input = stdin.lock();
     let mut stdout = io::stdout().lock();
     if interactive {
-        eprintln!("ForgeDB FQL v1.0.0. HELP — список команд, EXIT — выход.");
+        eprintln!(
+            "ForgeDB FQL v{}. HELP — список команд, EXIT — выход.",
+            env!("CARGO_PKG_VERSION")
+        );
     }
     loop {
         if interactive {
@@ -673,7 +676,7 @@ fn usage() -> String {
         "  forgedb inspect recovery-plan <каталог>",
         "  forgedb verify <каталог> [--deep]",
         "",
-        "CLI v1.0.0: doctor проверяет состояние read-only, без очистки/исправлений.",
+        "CLI: doctor проверяет состояние read-only, без очистки/исправлений.",
         "FQL поддерживает binary literals, транзакции и отдельные Column Families.",
         "Transaction commit запрещает --disable-wal и использует optimistic snapshot isolation.",
     ]

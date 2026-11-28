@@ -2,12 +2,12 @@
 name = "forgedb-manifest"
 description = "Версионируемый MANIFEST и VersionSet ForgeDB"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [dependencies]
 forgedb-core = { path = "../forgedb-core" }

@@ -1,3 +1,5 @@
+use super::*;
+
 #[derive(Clone, Debug)]
 struct CompactionPlan {
     target_level: usize,
@@ -19,12 +21,7 @@ impl CompactionPlan {
 }
 
 impl Database {
-    fn compact_once(
-        &self,
-        start: Option<&[u8]>,
-        end: Option<&[u8]>,
-        force: bool,
-    ) -> Result<bool> {
+    fn compact_once(&self, start: Option<&[u8]>, end: Option<&[u8]>, force: bool) -> Result<bool> {
         self.ensure_open()?;
         if self.options.read_only {
             return Err(Error::ReadOnly);
@@ -52,13 +49,9 @@ impl Database {
                     reason: "перед compaction требуется завершить pending flush".to_owned(),
                 });
             }
-            let Some(plan) = pick_compaction(
-                state.version.as_ref(),
-                &self.options,
-                start,
-                end,
-                force,
-            )? else {
+            let Some(plan) =
+                pick_compaction(state.version.as_ref(), &self.options, start, end, force)?
+            else {
                 return Ok(false);
             };
             let input_bytes = plan.input_bytes()?;
@@ -174,13 +167,14 @@ impl Database {
                 limit: u64::MAX,
                 observed: u64::MAX,
             })?;
-            let file_number = first_file_number
-                .checked_add(offset)
-                .ok_or(Error::ResourceLimit {
-                    resource: "file_number",
-                    limit: u64::MAX,
-                    observed: u64::MAX,
-                })?;
+            let file_number =
+                first_file_number
+                    .checked_add(offset)
+                    .ok_or(Error::ResourceLimit {
+                        resource: "file_number",
+                        limit: u64::MAX,
+                        observed: u64::MAX,
+                    })?;
             let metadata = build_table(
                 &filesystem,
                 TableBuildRequest::new(
@@ -232,26 +226,28 @@ impl Database {
             if *level == 0 {
                 edit.deleted_files.push(table.metadata().file_number);
             } else {
-                edit.deleted_level_files.push(forgedb_manifest::LevelFileRef::new(
-                    u32::try_from(*level).map_err(|_| Error::ResourceLimit {
+                edit.deleted_level_files
+                    .push(forgedb_manifest::LevelFileRef::new(
+                        u32::try_from(*level).map_err(|_| Error::ResourceLimit {
+                            resource: "lsm_level",
+                            limit: u64::from(u32::MAX),
+                            observed: u64::MAX,
+                        })?,
+                        table.metadata().file_number,
+                    )?);
+            }
+        }
+        for (metadata, _) in &outputs {
+            edit.added_level_files
+                .push(forgedb_manifest::LevelFileMeta::new(
+                    u32::try_from(plan.target_level).map_err(|_| Error::ResourceLimit {
                         resource: "lsm_level",
                         limit: u64::from(u32::MAX),
                         observed: u64::MAX,
                     })?,
-                    table.metadata().file_number,
+                    metadata.clone(),
+                    limits,
                 )?);
-            }
-        }
-        for (metadata, _) in &outputs {
-            edit.added_level_files.push(forgedb_manifest::LevelFileMeta::new(
-                u32::try_from(plan.target_level).map_err(|_| Error::ResourceLimit {
-                    resource: "lsm_level",
-                    limit: u64::from(u32::MAX),
-                    observed: u64::MAX,
-                })?,
-                metadata.clone(),
-                limits,
-            )?);
         }
 
         append_manifest_edit(&mut state, &edit, limits)?;
@@ -259,12 +255,16 @@ impl Database {
         // Только synced MANIFEST deletions ставим в очередь cleanup.
         // Пинним lifetime конкретного TableReader: он может разделяться несколькими
         // поколениями VersionSet, включая давно созданный streaming iterator.
-        state.retired_sstables.extend(plan.inputs.iter().map(|(_, table)| {
-            crate::obsolete::RetiredSstable {
-                file_number: table.metadata().file_number,
-                reader: table.reader_weak(),
-            }
-        }));
+        state
+            .retired_sstables
+            .extend(
+                plan.inputs
+                    .iter()
+                    .map(|(_, table)| crate::obsolete::RetiredSstable {
+                        file_number: table.metadata().file_number,
+                        reader: table.reader_weak(),
+                    }),
+            );
         state.version = Arc::new(next_version);
         state.flush_in_progress = false;
         Ok(())
@@ -288,7 +288,7 @@ impl StreamingDatabase {
         Ok(())
     }
 
-    fn compact_if_needed(&self) -> Result<()> {
+    pub(super) fn compact_if_needed(&self) -> Result<()> {
         while self.inner.compact_once(None, None, false)? {}
         self.try_cleanup_retired();
         Ok(())
@@ -301,7 +301,7 @@ impl StreamingDatabase {
         let _ = self.inner.cleanup_obsolete_sstables();
     }
 
-    fn apply_write_stall(&self) -> Result<()> {
+    pub(super) fn apply_write_stall(&self) -> Result<()> {
         let l0_files = self.inner.l0_file_count()?;
         if l0_files >= self.inner.options.l0_stop_trigger {
             self.compact_if_needed()?;
@@ -342,7 +342,10 @@ fn pick_compaction(
     }
 
     let l0 = version.level_files(0)?;
-    if (force && l0.iter().any(|file| table_intersects(file.metadata(), start, end)))
+    if (force
+        && l0
+            .iter()
+            .any(|file| table_intersects(file.metadata(), start, end)))
         || (!force && l0.len() >= options.l0_compaction_trigger)
     {
         let seed = l0
@@ -452,7 +455,10 @@ fn is_bottommost(
     largest: &[u8],
 ) -> Result<bool> {
     for level in target_level.saturating_add(1)..version.level_count() {
-        if !version.overlapping_files(level, smallest, largest)?.is_empty() {
+        if !version
+            .overlapping_files(level, smallest, largest)?
+            .is_empty()
+        {
             return Ok(false);
         }
     }
@@ -573,11 +579,12 @@ fn retain_versions(
 }
 
 fn estimated_entry_bytes(entry: &forgedb_sstable::TableEntry) -> Result<u64> {
-    let key = u64::try_from(entry.internal_key.user_key().len()).map_err(|_| Error::ResourceLimit {
-        resource: "compaction_key_bytes",
-        limit: u64::MAX,
-        observed: u64::MAX,
-    })?;
+    let key =
+        u64::try_from(entry.internal_key.user_key().len()).map_err(|_| Error::ResourceLimit {
+            resource: "compaction_key_bytes",
+            limit: u64::MAX,
+            observed: u64::MAX,
+        })?;
     let value = u64::try_from(entry.value.len()).map_err(|_| Error::ResourceLimit {
         resource: "compaction_value_bytes",
         limit: u64::MAX,
@@ -673,9 +680,11 @@ mod compaction_tests {
         let chunks = build_compaction_chunks(entries, Some(SequenceNumber::FIRST), false, 1)?;
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].len(), 2);
-        assert!(chunks[0]
-            .iter()
-            .all(|entry| entry.internal_key.user_key() == b"a"));
+        assert!(
+            chunks[0]
+                .iter()
+                .all(|entry| entry.internal_key.user_key() == b"a")
+        );
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 name = "forgedb-fs"
 description = "Файловая абстракция и native I/O для ForgeDB"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
