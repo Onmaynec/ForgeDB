@@ -4,6 +4,19 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
+## [1.2.0] — 2026-11-29
+
+### Durability & Recovery
+
+- Strict bootstrap и staged IDENTITY/WAL header publication; отсутствие CURRENT/IDENTITY в существующем хранилище не приводит к пустой базе.
+- Strict WAL sequence validation между поколениями и live SST, расширенные read-only recovery diagnostics.
+- Durable retirement journal (optional V1 sidecar), restart-safe GC с проверкой provenance, fingerprints и reader leases.
+- Explicit MANIFEST V2 checkpoint с durable number reservation и atomic CURRENT publication; старые MANIFEST сохраняются.
+- CLI recovery-plan, stats, gc --dry-run/--apply, checkpoint и расширенный doctor.
+- Fault injection, семь subprocess crash boundaries, seeded recovery model, deterministic WAL/SST/MANIFEST/archive mutation tests и совместимость с предыдущими stable tags.
+
+Существующие layouts и API сохранены; новая optional metadata документирована отдельно. Реальные power-loss guarantees не выводятся из программных тестов.
+
 ## [1.1.0] — 2026-11-29
 
 ### Resource Governor

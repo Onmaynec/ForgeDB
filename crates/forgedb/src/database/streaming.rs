@@ -8,6 +8,14 @@ pub struct StreamingDatabase {
 }
 
 impl StreamingDatabase {
+    #[cfg(test)]
+    pub(super) fn from_test_inner(inner: Database) -> Self {
+        Self {
+            inner: Arc::new(inner),
+            write_gate: Arc::new(Mutex::new(())),
+        }
+    }
+
     /// Открывает базу и восстанавливает WAL/MANIFEST/VersionSet через основной storage core.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self> {
         Database::open(path, options).map(|inner| Self {
@@ -214,6 +222,17 @@ impl StreamingDatabase {
     /// Для opted-in handle это общий pool; остальные FD учитывает ResourceGovernor.
     pub fn table_handle_stats(&self) -> Result<forgedb_sstable::TableHandleStats> {
         self.inner.table_handle_stats()
+    }
+
+    /// Explicit synchronous MANIFEST V2 checkpoint, preserving old WAL/SST files.
+    pub fn checkpoint_manifest(&self) -> Result<u64> {
+        let _write_guard = self.lock_write_gate()?;
+        self.inner.checkpoint_manifest()
+    }
+
+    /// Non-destructive plan for restart-safe journal-proven GC.
+    pub fn gc_plan(&self) -> Result<crate::GcPlan> {
+        self.inner.gc_plan()
     }
 
     /// Безопасно убирает выведенные из MANIFEST SST после освобождения readers.

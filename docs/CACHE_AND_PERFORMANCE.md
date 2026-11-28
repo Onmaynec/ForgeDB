@@ -102,7 +102,7 @@ Compaction input reader тоже использует этот pool, поэто�
 
 В v0.6.1 после завершения leveled compaction запускается best-effort cleanup. Ошибка unlink не превращает уже установленную compaction в неуспешную операцию; явный `Database::cleanup_obsolete_sstables()` по-прежнему возвращает отчёт и позволяет повторять удаление после освобождения readers. Cleanup не запускается при каждом чтении или при открытии базы. После restart неопознанные orphan-файлы сохраняются.
 
-**Важная граница:** очередь retirement находится в памяти. После нового открытия ForgeDB не делает выводы из произвольного orphan SST и не удаляет его, даже если файл выглядит ненужным. Backups, unknown и user files не затрагиваются. Этот процесс-lifetime reaper не является полной cross-restart garbage collection и не должен выдаваться за неё.
+**Важная граница:** reader lifetime остаётся process-local, но с v1.2.0 durable retirement journal позволяет безопасно повторять GC после restart. Произвольные orphan SST без journal evidence, backups, unknown и user files сохраняются. Подробности: [RECOVERY.md](RECOVERY.md).
 
 ## Воспроизводимые измерения
 

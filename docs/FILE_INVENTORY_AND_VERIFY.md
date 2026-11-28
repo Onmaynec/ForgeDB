@@ -1,4 +1,4 @@
-# File inventory, recovery plan и verify ForgeDB v0.3
+# File inventory, recovery plan и verify ForgeDB v1.2.0
 
 ## Назначение
 
@@ -6,7 +6,7 @@ Recovery и диагностика не должны удалять файлы �
 
 ## Категории
 
-- `live_metadata`: `IDENTITY`, `CURRENT`, `LOCK`, active MANIFEST и служебные каталоги;
+- `live_metadata`: `IDENTITY`, `CURRENT`, `LOCK`, active MANIFEST, optional `.forgedb-retired` и служебные каталоги;
 - `live_wal`: current и optional previous WAL из MANIFEST;
 - `live_sst`: SSTables, на которые ссылается текущий VersionSet;
 - `obsolete`: старые canonical WAL или MANIFEST;
@@ -36,9 +36,9 @@ forgedb inspect recovery-plan ./database
 3. выбирает MANIFEST через `CURRENT`;
 4. восстанавливает immutable `VersionSet`;
 5. определяет WAL replay order: optional previous, затем current;
-6. строит file inventory;
+6. проверяет WAL frame CRC/sequence и retirement journal, строит file inventory;
 7. формирует warnings, blockers и предложения safe cleanup;
-8. освобождает lock без изменения базы.
+8. освобождает lock без изменения persisted data (LOCK может быть создан).
 
 Отчёт содержит:
 
@@ -52,7 +52,7 @@ forgedb inspect recovery-plan ./database
 - blockers;
 - признак возможности normal open.
 
-`planned_safe_cleanup` является только планом. Команда не выполняет rename, quarantine или delete.
+`planned_safe_cleanup` содержит только совпадающие non-live SST из durable retirement journal при отсутствии blockers. Это только план. Команда не выполняет rename, quarantine или delete.
 
 ## Recovery policy
 

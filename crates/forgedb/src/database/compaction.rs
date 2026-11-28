@@ -256,6 +256,25 @@ impl Database {
                 )?);
         }
 
+        // Persist provenance before the installation edit. A crash before
+        // installation leaves these inputs live and therefore ineligible for GC.
+        let mut journal = read_journal(&filesystem, &self.directory, self.identity)?;
+        for (_, table) in &plan.inputs {
+            let metadata = table.metadata();
+            let proof = fingerprint(&filesystem, table.path(), metadata.file_size)?
+                .ok_or_else(|| Error::corruption("compaction retirement", "live input missing"))?;
+            if journal
+                .get(&metadata.file_number)
+                .is_some_and(|old| *old != proof)
+            {
+                return Err(Error::corruption(
+                    "compaction retirement",
+                    "input fingerprint changed",
+                ));
+            }
+            journal.insert(metadata.file_number, proof);
+        }
+        write_journal(&filesystem, &self.directory, self.identity, &journal)?;
         append_manifest_edit(&mut state, &edit, limits)?;
 
         // Только synced MANIFEST deletions ставим в очередь cleanup.

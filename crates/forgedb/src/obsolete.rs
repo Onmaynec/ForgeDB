@@ -23,3 +23,14 @@ pub(crate) struct RetiredSstable {
     pub(crate) file_number: u64,
     pub(crate) reader: Weak<TableReader>,
 }
+
+/// Non-destructive classification of journal-proven candidates. Unrecorded
+/// orphan files are never candidates; see FileInventory for those paths.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GcPlan {
+    pub eligible: Vec<String>,
+    pub deferred: Vec<String>,
+    pub still_live: Vec<String>,
+    pub absent: Vec<String>,
+    pub blocked: Vec<String>,
+}

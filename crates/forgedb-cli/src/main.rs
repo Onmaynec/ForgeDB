@@ -146,6 +146,75 @@ fn run() -> Result<()> {
             }
             database.close()
         }
+        "stats" | "recovery-plan" => {
+            let path = PathBuf::from(required(&mut arguments, "path")?);
+            ensure_no_extra(arguments)?;
+            let diagnostics = RecoveryPlan::inspect_diagnostics(path)?;
+            print_recovery_plan(&diagnostics.plan);
+            print_recovery_diagnostics(&diagnostics);
+            if !diagnostics.plan.can_open_normally() {
+                return Err(Error::corruption("recovery plan", "database has blockers"));
+            }
+            Ok(())
+        }
+        "gc" => {
+            let path = PathBuf::from(required(&mut arguments, "path")?);
+            let apply = match required(&mut arguments, "gc_mode")?.as_str() {
+                "--dry-run" => false,
+                "--apply" => true,
+                _ => {
+                    return Err(Error::invalid_argument(
+                        "gc_mode",
+                        "explicit --dry-run or --apply required",
+                    ));
+                }
+            };
+            ensure_no_extra(arguments)?;
+            let database = Database::open(
+                path,
+                Options {
+                    read_only: !apply,
+                    create_if_missing: false,
+                    ..Options::default()
+                },
+            )?;
+            let plan = database.gc_plan()?;
+            print_group("eligible SST", &plan.eligible);
+            print_group("deferred SST", &plan.deferred);
+            print_group("still live SST", &plan.still_live);
+            print_group("absent SST", &plan.absent);
+            print_group("blocked SST", &plan.blocked);
+            if apply {
+                let report = database.cleanup_obsolete_sstables()?;
+                print_group("removed SST", &report.removed);
+                print_group("failed SST", &report.failed);
+                database.close()?;
+                if !report.failed.is_empty() {
+                    return Err(Error::corruption(
+                        "gc",
+                        "some candidates were blocked or could not be removed",
+                    ));
+                }
+            } else {
+                println!("dry-run: no files removed");
+                database.close()?;
+            }
+            Ok(())
+        }
+        "checkpoint" => {
+            let path = PathBuf::from(required(&mut arguments, "path")?);
+            ensure_no_extra(arguments)?;
+            let database = Database::open(
+                path,
+                Options {
+                    create_if_missing: false,
+                    ..Options::default()
+                },
+            )?;
+            let number = database.checkpoint_manifest()?;
+            println!("MANIFEST checkpoint: {number}");
+            database.close()
+        }
         "inventory" => {
             let path = required(&mut arguments, "path")?;
             ensure_no_extra(arguments)?;
@@ -164,7 +233,9 @@ fn run() -> Result<()> {
             }
             let path = required(&mut arguments, "path")?;
             ensure_no_extra(arguments)?;
-            print_recovery_plan(&RecoveryPlan::inspect(PathBuf::from(path))?);
+            let diagnostics = RecoveryPlan::inspect_diagnostics(PathBuf::from(path))?;
+            print_recovery_plan(&diagnostics.plan);
+            print_recovery_diagnostics(&diagnostics);
             Ok(())
         }
         "verify" => {
@@ -206,12 +277,14 @@ fn run() -> Result<()> {
 /// Read-only health check: отдельный RecoveryPlan lock освобождается до
 /// открытия Database в read-only режиме. Никаких cleanup/migration/flush.
 fn run_doctor(path: PathBuf, deep: bool) -> Result<()> {
-    let plan = RecoveryPlan::inspect(&path)?;
+    let diagnostics = RecoveryPlan::inspect_diagnostics(&path)?;
+    let plan = &diagnostics.plan;
     println!("ForgeDB {}", env!("CARGO_PKG_VERSION"));
     println!("database: {}", path.display());
     println!("manifest: {}", plan.selected_manifest);
     println!("WAL replay files: {}", plan.replay_wals.len());
     println!("live SST: {}", plan.live_sstables.len());
+    print_recovery_diagnostics(&diagnostics);
     for warning in &plan.warnings {
         eprintln!("warning: {warning}");
     }
@@ -612,6 +685,31 @@ fn write_bytes_line(bytes: &[u8]) -> Result<()> {
         .map_err(|source| Error::io("write_stdout", None, source))
 }
 
+fn print_recovery_diagnostics(report: &forgedb::RecoveryDiagnostics) {
+    println!(
+        "manifest bytes: {} valid: {} edits: {} trailing partial: {}",
+        report.manifest_bytes,
+        report.manifest_valid_bytes,
+        report.manifest_edits,
+        report.manifest_truncated_tail
+    );
+    for wal in &report.wals {
+        println!(
+            "WAL {} previous={} bytes={} valid={} frames={} operations={} first={:?} last={:?} trailing partial={}",
+            wal.name,
+            wal.previous,
+            wal.physical_bytes,
+            wal.valid_bytes,
+            wal.frames,
+            wal.operations,
+            wal.first_sequence,
+            wal.last_sequence,
+            wal.truncated_tail
+        );
+    }
+    println!("retirement records: {}", report.retirement_records);
+}
+
 fn print_recovery_plan(plan: &RecoveryPlan) {
     println!("database: {}", plan.database_path.display());
     println!("selected MANIFEST: {}", plan.selected_manifest);
@@ -673,6 +771,10 @@ fn usage() -> String {
         "  forgedb scan <каталог> [start] [end-exclusive]",
         "  forgedb compact <каталог> [start] [end-exclusive]",
         "  forgedb inventory <каталог>",
+        "  forgedb stats <каталог>",
+        "  forgedb recovery-plan <каталог>",
+        "  forgedb gc <каталог> --dry-run|--apply",
+        "  forgedb checkpoint <каталог>",
         "  forgedb inspect recovery-plan <каталог>",
         "  forgedb verify <каталог> [--deep]",
         "",

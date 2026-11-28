@@ -63,6 +63,7 @@ impl FileInventory {
             let is_live_metadata = name == IDENTITY_FILE_NAME
                 || name == CURRENT_FILE_NAME
                 || name == LOCK_FILE_NAME
+                || name == crate::retirement_journal::JOURNAL_NAME
                 || name == ORPHAN_DIRECTORY_NAME
                 || name == active_manifest;
             if is_live_metadata {

@@ -1,4 +1,4 @@
-# Гарантии durability v0.1.0
+# Гарантии durability v1.2.0
 
 Этот документ является нормативным описанием того, что означает успешный возврат операции записи.
 
@@ -49,17 +49,17 @@
 → возврат успеха
 ```
 
-WAL не изменяется. Запись существует только в памяти процесса и не восстанавливается после повторного открытия.
+WAL не изменяется. До successful durable flush запись существует только в памяти процесса и не гарантируется после повторного открытия.
 Этот режим предназначен для данных, которые caller способен полностью пересоздать.
 
 ## Database::close
 
 `close()`:
 
-1. помечает объект закрытым для новых операций;
-2. синхронизирует оставшийся WAL writer;
-3. закрывает writer;
-4. освобождает системную блокировку `LOCK`.
+1. под state mutex проверяет отсутствие активного flush;
+2. синхронизирует WAL и MANIFEST writers; при ошибке оставляет их и LOCK для retry;
+3. только после успеха помечает объект закрытым и закрывает writers;
+4. освобождает системную блокировку `LOCK` после завершения последнего read lease.
 
 Повторный `close()` идемпотентен. После закрытия новые методы чтения и записи возвращают `Closed`. Активные read leases сохраняют LOCK и исходную VersionSet; новый open вернёт Busy до завершения чтения или drop iterator.
 
@@ -68,10 +68,11 @@ WAL не изменяется. Запись существует только в
 Создание `IDENTITY` и нового WAL использует:
 
 ```text
-create new file
+create unique staging file
 → write complete contents
 → file sync
 → close handle
+→ atomic rename
 → directory sync
 ```
 
@@ -90,14 +91,17 @@ Checksum mismatch полного кадра не считается допуст
 |---|---|---|---|
 | `Sync` | Да | Должен восстановиться после успешного sync | Зависит от ОС, ФС и оборудования |
 | `NoSync` | Да | Не гарантируется | Не гарантируется |
-| `DisableWal` | Да, только текущему процессу | Теряется | Теряется |
+| `DisableWal` | Да | Не гарантируется до durable flush | Не гарантируется до durable flush |
 
-## Что пока не покрывается
+## Flush, compaction и checkpoint
 
-- durability SSTable и MANIFEST;
-- атомарная публикация flush;
-- WAL rotation;
-- group commit;
-- multi-file recovery;
-- резервное копирование и restore;
-- защита от silent corruption вне WAL.
+WAL rotation, flush SST installation, compaction MANIFEST installation и checkpoint описаны в [RECOVERY.md](RECOVERY.md). При ошибке write или sync после WAL append результат durability может быть неопределённым: после повторного открытия допустим весь валидный frame или отсутствие batch, но не часть batch. Продолжение записи через writer с неопределённым состоянием запрещено.
+
+Sync SST и directory sync предшествуют MANIFEST installation. GC требует persisted retirement intent, отсутствие live reference/pinned reader и совпадение fingerprint; directory sync предшествует удалению intent.
+
+## Что пока не гарантируется
+
+- реальный power loss на произвольном оборудовании; программные fault/exit tests не равнозначны физическому отключению питания;
+- group commit, cross-family atomic commit, автоматический salvage;
+- криптографическая защита от подмены данных;
+- единый атомарный snapshot всех families в logical archive.

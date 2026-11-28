@@ -210,3 +210,91 @@ fn restore_rejects_corruption_truncation_and_future_format_without_publishing()
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn archive_seeded_mutations_never_publish_partial_database()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = root("archive-mutations")?;
+    let source = root.join("source");
+    let archive = root.join("original.fdbk");
+    let database = Database::open(&source, Options::default())?;
+    database.put(b"alpha", b"value", WriteOptions::sync())?;
+    database.put(b"beta", b"another", WriteOptions::sync())?;
+    database.close()?;
+    drop(database);
+    let exported = cli(&["export", as_text(&source), as_text(&archive)])?;
+    assert!(exported.status.success(), "{}", message(&exported));
+    let bytes = fs::read(&archive)?;
+    let mut seed = 0x2910_2026_u64;
+    for n in 0..48 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let index = (seed % bytes.len() as u64) as usize;
+        let mut mutated = bytes.clone();
+        if n % 2 == 0 {
+            mutated[index] ^= 1 << ((seed >> 32) % 8);
+        } else {
+            mutated.truncate(index);
+        }
+        let input = root.join(format!("mutated-{n}.fdbk"));
+        let target = root.join(format!("restored-{n}"));
+        fs::write(&input, mutated)?;
+        let output = cli(&["restore", as_text(&input), as_text(&target)])?;
+        assert!(
+            !output.status.success(),
+            "mutation {n}: {}",
+            message(&output)
+        );
+        assert!(
+            !target.exists(),
+            "mutation {n} published a partial database"
+        );
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn durable_gc_dry_run_apply_checkpoint_and_stats() -> Result<(), Box<dyn std::error::Error>> {
+    let root = root("durable-gc")?;
+    let path = root.join("database");
+    let database = Database::open(&path, Options::default())?;
+    database.put(b"key", b"old", WriteOptions::sync())?;
+    database.flush()?;
+    let pinned = database.scan(.., forgedb::ReadOptions::default())?;
+    database.put(b"key", b"new", WriteOptions::sync())?;
+    database.flush()?;
+    database.compact_range(None, None)?;
+    let retired = database.gc_plan()?.deferred;
+    assert!(!retired.is_empty());
+    database.close()?;
+    drop(pinned);
+    drop(database);
+    let sentinel = path.join("SST-999999.sst");
+    fs::write(&sentinel, b"not a database-owned retired SST")?;
+    for command in ["stats", "recovery-plan"] {
+        let output = cli(&[command, as_text(&path)])?;
+        assert!(output.status.success(), "{}", message(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("manifest bytes:"));
+        assert!(stdout.contains("retirement records:"));
+        assert!(stdout.contains("normal open possible: true"));
+        assert!(stdout.contains(&retired[0]));
+    }
+    let dry = cli(&["gc", as_text(&path), "--dry-run"])?;
+    assert!(dry.status.success(), "{}", message(&dry));
+    assert!(String::from_utf8_lossy(&dry.stdout).contains(&retired[0]));
+    assert!(path.join(&retired[0]).exists());
+    let applied = cli(&["gc", as_text(&path), "--apply"])?;
+    assert!(applied.status.success(), "{}", message(&applied));
+    assert!(!path.join(&retired[0]).exists());
+    assert_eq!(fs::read(&sentinel)?, b"not a database-owned retired SST");
+    let before = fs::read(path.join("CURRENT"))?;
+    let checkpoint = cli(&["checkpoint", as_text(&path)])?;
+    assert!(checkpoint.status.success(), "{}", message(&checkpoint));
+    assert_ne!(fs::read(path.join("CURRENT"))?, before);
+    let doctor = cli(&["doctor", as_text(&path), "--deep"])?;
+    assert!(doctor.status.success(), "{}", message(&doctor));
+    assert_eq!(cli(&["get", as_text(&path), "key"])?.stdout, b"new\n");
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

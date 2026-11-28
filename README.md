@@ -4,7 +4,7 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 
 ## Статус версий
 
-- текущая версия исходников: **v1.1.0 — Resource Governor**;
+- текущая версия исходников: **v1.2.0 — Durability & Recovery**;
 - первый стабильный выпуск: **[v1.0.0](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.0.0)**;
 - опубликованные бинарники: [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases);
 - оставшиеся задачи: **#35 — mixed-family transactions, #27 — crates.io package name**; #31 — общий FD budget доступен opt-in; независимые opens остаются вне него..
@@ -34,7 +34,7 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 - индексный SSTable point lookup с Bloom filter, поддерживающий MVCC-версии между blocks;
 - bounded LRU для декодированных data blocks, counters через `cache_stats()`;
 - бинарный поиск по non-overlapping L1+ ranges;
-- reference-aware manual cleanup доказанных retired SSTables после compaction;
+- reference-aware restart-safe cleanup доказанных retired SSTables после compaction;
 - public `compact_range`, file inventory, recovery plan и quick/deep verify;
 - CLI transaction/scan/compact/inventory/verify/inspect;
 - повторяемый `close()`: writer handles и LOCK удерживаются до успешного sync WAL/MANIFEST;
@@ -42,6 +42,24 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 - best-effort reference-aware SST cleanup после успешной compaction (в рамках текущего open handle).
 - lazy random-access SST reader: header/footer и служебные blocks проверяются при открытии, data blocks читаются при запросе с CRC32C;
 - measurement throughput и read latency p50/p95/p99 в `point_lookup_bench`.
+
+## v1.2.0 — Durability & Recovery
+
+- Безопасное открытие: отсутствующий CURRENT/IDENTITY не приводит к повторной инициализации существующей базы; WAL sequence ranges проверяются также между поколениями и относительно live SST.
+- Persisted retirement journal позволяет повторить GC после restart, не удаляя неизвестные или подменённые SST и файлы, занятые читателями.
+- Явный MANIFEST checkpoint создаёт компактный V2 snapshot и атомарно переключает CURRENT; старые MANIFEST сохраняются.
+- Read-only диагностика WAL, MANIFEST и retirement record; воспроизводимые fault-injection, process-exit и mutation tests.
+
+```bash
+forgedb doctor ./db --deep
+forgedb recovery-plan ./db
+forgedb stats ./db
+forgedb gc ./db --dry-run
+forgedb gc ./db --apply
+forgedb checkpoint ./db
+```
+
+Существующие layouts не меняются. Новый optional sidecar `.forgedb-retired` описан отдельно; старые версии не используют его. Реальные power-loss гарантии не выводятся из программных тестов. См. [восстановление](docs/RECOVERY.md), [формат retirement journal](docs/formats/RETIREMENT_JOURNAL_V1.md) и [релиз v1.2.0](docs/releases/V1.2.0.md).
 
 ## v1.1.0 — Resource Governor
 
@@ -96,7 +114,7 @@ forgedb doctor ./restored-data --deep
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.1.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.2.0" }
 ```
 
 Статус, приемочные критерии и риски: [GA_READINESS](docs/GA_READINESS.md), [релиз v1.0.0](docs/releases/V1.0.0.md), [архив V1](docs/formats/LOGICAL_ARCHIVE_V1.md), [ADR 0020](docs/adr/0020-stable-ga-portable-archive.md).
@@ -224,7 +242,7 @@ cargo run --locked --release -p forgedb --example performance_bench -- 8192 3276
 
 `Options::block_cache_size` ограничивает суммарный учитываемый объём **декодированных SST data blocks**; `0` отключает кеширование. `Database::cache_stats()` показывает hits, misses, evictions, bypasses и текущую residency кэша. SST reader использует Bloom filter и индекс, не материализуя всю таблицу при каждом point read или проверке конфликта транзакции.
 
-`Database::cleanup_obsolete_sstables()` консервативно удаляет только файлы, исключённые из MANIFEST успешной compaction в текущем открытом процессе, и ждёт освобождения их reader handles. В v0.6.1 вызывается также best-effort очистка после успешной compaction. Ошибка удаления не превращает уже завершённую compaction в неуспешную запись; для диагностики и повторной очистки остаётся явный метод. После restart непроверенные orphan-файлы не удаляются.
+`Database::cleanup_obsolete_sstables()` удаляет только SST с durable retirement intent из успешной compaction, отсутствующие в live topology, без pinned reader и с совпадающими size/CRC32C. Best-effort cleanup после compaction дополнен явным restart-safe retry. Произвольные orphan/unknown files не удаляются. Старые MANIFEST и служебные временные файлы автоматически не удаляются.
 
 **Текущая граница:** `TableReader::open` не загружает весь физический SST. После начальной проверки reader хранит метаданные, а data blocks GET, scan и compaction читаются через общий ограниченный SST handle pool. `block_cache_size` ограничивает лишь учтённые декодированные blocks (не общий RSS); `table_cache_capacity` ограничивает resident SST handles одной базы, не все дескрипторы процесса.
 
@@ -348,7 +366,7 @@ cargo build --locked --workspace --release
 
 Основная CI matrix: Ubuntu stable, Windows stable и Rust 1.89.
 
-## Ограничения v1.1.0
+## Ограничения v1.2.0
 
 - isolation — snapshot isolation, не serializable;
 - обязательна write-write conflict detection, но full read-write validation пока отсутствует;
@@ -356,7 +374,7 @@ cargo build --locked --workspace --release
 - FQL V1 и shell реализованы; FQL не является SQL и не поддерживает единый атомарный скрипт;
 - compaction synchronous; background worker pool появится позже;
 - compaction merge bounded `max_compaction_bytes`, но materialized внутри этого budget;
-- retired SST очищаются автоматически после compaction и вручную по вызову при освобождении reader handles; кросс-рестартная GC отсутствует;
+- retired SST очищаются после compaction и при явном restart-safe GC; orphan SST без journal evidence не удаляются; checkpoint MANIFEST только явный, старые MANIFEST остаются на диске;
 - auto-flush при заполнении memtable синхронен, однократен и применяется к публичным `put/delete/write` и transaction commit;
 - `max_background_flushes/max_background_compactions` и `wal_file_size` пока зарезервированы; фоновых worker pools нет;
 - при обычном open per-DB SST read pool ограничен `table_cache_capacity`; общий opt-in governor дополнительно учитывает validation, writers, LOCK и participating families. Независимые opens, сторонние дескрипторы, RSS и произвольные буферы caller вне этого контракта;
@@ -367,6 +385,9 @@ cargo build --locked --workspace --release
 
 ## Документация
 
+- [`docs/releases/V1.2.0.md`](docs/releases/V1.2.0.md);
+- [`docs/formats/RETIREMENT_JOURNAL_V1.md`](docs/formats/RETIREMENT_JOURNAL_V1.md);
+- [`docs/adr/0023-durable-retirement-and-checkpoints.md`](docs/adr/0023-durable-retirement-and-checkpoints.md);
 - [`docs/releases/V1.1.0.md`](docs/releases/V1.1.0.md);
 - [`docs/RESOURCE_GOVERNOR.md`](docs/RESOURCE_GOVERNOR.md);
 - [`docs/releases/V1.0.1.md`](docs/releases/V1.0.1.md);

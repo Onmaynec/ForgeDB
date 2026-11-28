@@ -105,7 +105,7 @@ Transaction conflict detection `VersionSet::latest_sequence_after` исполь�
 
 ## Cache and indexed point lookup
 
-`VersionSet` использует проверенный SSTable index/Bloom filter для snapshot-aware point reads и optimistic conflict validation. `BlockCache` держит bounded декодированные data blocks; физический `TableReader` хранит проверенные header/footer/index/filter/properties, не загружая весь SST; native handles выдаются из общего read pool. Data blocks читаются по offsets с проверкой CRC32C. File identity и lifetime reader защищены отдельно от resident handle, поэтому process-local reaper ждёт всех readers (в том числе старых snapshot iterators). Публичный `cache_stats()` показывает hits/misses/evictions для декодированных blocks. Range scan использует block-at-a-time cursor через общий SST handle pool.
+`VersionSet` использует проверенный SSTable index/Bloom filter для snapshot-aware point reads и optimistic conflict validation. `BlockCache` держит bounded декодированные data blocks; физический `TableReader` хранит проверенные header/footer/index/filter/properties, не загружая весь SST; native handles выдаются из общего read pool. Data blocks читаются по offsets с проверкой CRC32C. File identity и lifetime reader защищены отдельно от resident handle, поэтому GC ждёт всех readers (в том числе старых snapshot iterators). Публичный `cache_stats()` показывает hits/misses/evictions для декодированных blocks. Range scan использует block-at-a-time cursor через общий SST handle pool.
 
 Подробности: [CACHE_AND_PERFORMANCE.md](CACHE_AND_PERFORMANCE.md).
 
@@ -136,6 +136,6 @@ Reader отклоняет неизвестные future versions. Writable open 
 - compaction synchronous, её merge ограничен memory budget, но ещё не fully streaming;
 - synchronous auto-flush/retry не заменяет фоновые flush workers;
 - reverse iterator и range tombstones отсутствуют;
-- process-local retired SST cleanup выполняется best-effort после compaction, restart-aware GC отсутствует;
+- best-effort retired SST cleanup после compaction и restart-aware GC через durable retirement journal; unproven orphan SST не удаляются;
 - `table_cache_capacity` ограничивает resident SST read pool; общая FD квота не реализована, параметры background jobs зарезервированы;
 - backup, unknown и user files normal recovery не удаляет.

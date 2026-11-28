@@ -16,6 +16,14 @@ pub struct NativeLockGuard {
     path: PathBuf,
 }
 
+impl Drop for NativeLockGuard {
+    fn drop(&mut self) {
+        // Explicit unlock avoids a transient inherited descriptor during
+        // concurrent process spawn retaining flock after the owning guard drops.
+        let _ = self.file.unlock();
+    }
+}
+
 impl NativeLockGuard {
     /// Возвращает путь lock-файла.
     #[must_use]
