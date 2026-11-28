@@ -1,7 +1,9 @@
+use super::*;
+
 /// Публичный Database wrapper с block-at-a-time SSTable scan и единым public write gate.
 #[derive(Debug)]
 pub struct StreamingDatabase {
-    inner: Arc<Database>,
+    pub(super) inner: Arc<Database>,
     write_gate: Arc<Mutex<()>>,
 }
 
@@ -90,13 +92,10 @@ impl StreamingDatabase {
         self.inner.ensure_open()?;
         let owned_range = OwnedRange::from_range(&range)?;
         let limits = self.inner.options.limits()?;
-        let (snapshot, version, mut sources) = {
+        let (lock_lease, snapshot, version, mut sources) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
-            let mut sources: Vec<(
-                usize,
-                Box<dyn crate::entry_cursor::EntryCursor>,
-            )> = vec![(
+            let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = vec![(
                 0,
                 Box::new(crate::entry_cursor::VecEntryCursor::new(
                     state.mutable.table_entries(),
@@ -110,7 +109,12 @@ impl StreamingDatabase {
                     )),
                 ));
             }
-            (snapshot, Arc::clone(&state.version), sources)
+            (
+                state.read_lock_lease()?,
+                snapshot,
+                Arc::clone(&state.version),
+                sources,
+            )
         };
         if snapshot.is_none() {
             return Ok(DbIterator::empty(snapshot, read_options.limit));
@@ -138,18 +142,16 @@ impl StreamingDatabase {
                 observed: u64::MAX,
             })?;
         }
-        Ok(DbIterator::new_cursors(sources, snapshot, owned_range, read_options.limit)?
-            .with_version_lease(version))
+        Ok(
+            DbIterator::new_cursors(sources, snapshot, owned_range, read_options.limit)?
+                .with_leases(version, lock_lease),
+        )
     }
 
     /// Transitional materialized iterator remains available for internal tests.
     /// Public reads use the block-at-a-time streaming implementation above.
     #[allow(dead_code)]
-    fn legacy_materialized_scan<R>(
-        &self,
-        range: R,
-        read_options: ReadOptions,
-    ) -> Result<DbIterator>
+    fn legacy_materialized_scan<R>(&self, range: R, read_options: ReadOptions) -> Result<DbIterator>
     where
         R: RangeBounds<Vec<u8>>,
     {
@@ -189,8 +191,9 @@ impl StreamingDatabase {
         self.inner.cleanup_obsolete_sstables()
     }
 
-    /// Синхронизирует writers и освобождает process lock.
+    /// Синхронизирует writers и закрывает API; активные чтения сохраняют LOCK.
     pub fn close(&self) -> Result<()> {
+        let _write_guard = self.lock_write_gate()?;
         self.inner.close()
     }
 
@@ -302,14 +305,16 @@ impl StreamingDatabase {
             return Err(Error::Conflict { keys: conflicts });
         }
 
-        self.inner.write(batch, write_options)
+        self.retry_after_memtable_full(|| self.inner.write_ref(&batch, write_options))
     }
 
     fn lock_write_gate(&self) -> Result<MutexGuard<'_, ()>> {
-        self.write_gate.lock().map_err(|_| Error::InternalInvariant {
-            invariant: "I-PUBLIC-WRITE-GATE",
-            reason: "public write gate mutex poisoned".to_owned(),
-        })
+        self.write_gate
+            .lock()
+            .map_err(|_| Error::InternalInvariant {
+                invariant: "I-PUBLIC-WRITE-GATE",
+                reason: "public write gate mutex poisoned".to_owned(),
+            })
     }
 }
 

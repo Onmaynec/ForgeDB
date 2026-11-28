@@ -4,6 +4,7 @@ use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
 use forgedb_core::{Error, InternalKey, Result, SequenceNumber, ValueType};
+use forgedb_fs::NativeLockGuard;
 use forgedb_sstable::{TableEntry, TableMeta};
 
 use crate::entry_cursor::{EntryCursor, VecEntryCursor};
@@ -160,7 +161,8 @@ pub struct DbIterator {
     emitted: usize,
     failed: bool,
     // Пинним поколение файлов для Windows-safe lifetime SST cursors.
-    _version_lease: Option<Arc<VersionSet>>,
+    version_lease: Option<Arc<VersionSet>>,
+    lock_lease: Option<Arc<NativeLockGuard>>,
 }
 
 impl DbIterator {
@@ -206,7 +208,8 @@ impl DbIterator {
             limit,
             emitted: 0,
             failed: false,
-            _version_lease: None,
+            version_lease: None,
+            lock_lease: None,
         };
         for source_index in 0..iterator.sources.len() {
             iterator.queue_current(source_index)?;
@@ -223,13 +226,28 @@ impl DbIterator {
             limit,
             emitted: 0,
             failed: false,
-            _version_lease: None,
+            version_lease: None,
+            lock_lease: None,
         }
     }
 
-    pub(crate) fn with_version_lease(mut self, version: Arc<VersionSet>) -> Self {
-        self._version_lease = Some(version);
+    pub(crate) fn with_leases(
+        mut self,
+        version: Arc<VersionSet>,
+        lock: Arc<NativeLockGuard>,
+    ) -> Self {
+        if !self.heap.is_empty() {
+            self.version_lease = Some(version);
+            self.lock_lease = Some(lock);
+        }
         self
+    }
+
+    fn release_leases(&mut self) {
+        self.sources.clear();
+        self.heap.clear();
+        self.version_lease.take();
+        self.lock_lease.take();
     }
 
     fn queue_current(&mut self, source_index: usize) -> Result<()> {
@@ -322,10 +340,8 @@ impl DbIterator {
     }
 }
 
-impl Iterator for DbIterator {
-    type Item = Result<(Vec<u8>, Vec<u8>)>;
-
-    fn next(&mut self) -> Option<Self::Item> {
+impl DbIterator {
+    fn next_entry(&mut self) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
         if self.failed || self.limit.is_some_and(|limit| self.emitted >= limit) {
             return None;
         }
@@ -389,6 +405,21 @@ impl Iterator for DbIterator {
                 }
             }
         }
+    }
+}
+
+impl Iterator for DbIterator {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let result = self.next_entry();
+        if result.as_ref().is_none_or(Result::is_err)
+            || self.heap.is_empty()
+            || self.limit.is_some_and(|limit| self.emitted >= limit)
+        {
+            self.release_leases();
+        }
+        result
     }
 }
 

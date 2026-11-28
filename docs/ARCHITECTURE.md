@@ -1,4 +1,4 @@
-# Архитектура ForgeDB v1.0.0
+# Архитектура ForgeDB 1.x
 
 ## Назначение
 
@@ -28,7 +28,7 @@ Default API `Database::open` по-прежнему читает/пишет то�
 
 Reference-aware deletion использует `Weak<TableReader>` для старых поколений, а не OS handles. Когда reader больше не жив, перед `remove_file` cached FD закрывается; это необходимая последовательность для Windows. Неизвестные orphan SST после restart не удаляются.
 
-**Граница:** streaming cursors, compaction files, WAL/MANIFEST/LOCK и другие Column Families не входят в указанный per-DB point pool. См. [ADR 0017](adr/0017-bounded-sst-handle-cache.md) и Issue #31.
+**Историческая граница v0.8.1:** до v0.8.2 потоковые cursor и compaction inputs не входили в point pool; актуальный контракт ниже. См. [ADR 0017](adr/0017-bounded-sst-handle-cache.md) и Issue #31.
 
 ## Streaming cursor и compaction input FD pooling (v0.8.2)
 
@@ -78,7 +78,7 @@ Transaction conflict detection `VersionSet::latest_sequence_after` исполь�
 
 ## Runtime
 
-Публичный `Database` экспортирует `StreamingDatabase`. Пока используется композиция исходников `database_v3_fixed.rs`, `database_streaming_wrapper.rs` и `compaction.rs` через `include!`. Это действующая реализация v0.6.2; объединение модулей — отдельный рефакторинг, не условие чтения persisted-форматов.
+Публичный `Database` экспортирует `StreamingDatabase`. С v1.0.1 runtime разделён на `database/mod.rs` (состояние, запись, recovery, flush), `database/streaming.rs` (публичный API, scan, транзакции) и `database/compaction.rs` (планирование и установка compaction). Обычные дочерние Rust-модули заменяют прежний `include!`, не меняя публичных типов или persisted-форматов.
 
 Внутреннее состояние хранит:
 
@@ -89,11 +89,11 @@ Transaction conflict detection `VersionSet::latest_sequence_after` исполь�
 - признак fatal write failure и `flush_in_progress`;
 - нативную эксклюзивную блокировку каталога.
 
-`SnapshotRegistry` отслеживает живые snapshot handles и oldest active sequence. Закрытие удерживает mutex состояния, синхронизирует оба writer-а и только после успеха публикует `closed`. Ошибка sync не удаляет writer handles и не освобождает LOCK; после получения mutex выполняется дополнительная проверка `closed`.
+`SnapshotRegistry` отслеживает живые snapshot handles и oldest active sequence. Закрытие удерживает mutex состояния, синхронизирует оба writer-а и только после успеха публикует `closed`. Ошибка sync не удаляет writer handles и не освобождает LOCK; после получения mutex выполняется дополнительная проверка `closed`. Read-side I/O и активные итераторы удерживают отдельную ссылку на LOCK, чтобы новый open не мог удалить используемые файлы. Ссылки освобождаются после чтения, окончания scan или drop iterator.
 
 ## Путь записи
 
-Операции `put`, `delete` и `write` направляются в единый borrowed-batch write path. Под mutex выполняются validation, резервирование sequence range, preflight mutable memtable, WAL append и, для `Sync`, синхронизация. Только после успешной WAL boundary изменения публикуются в memtable. Если preflight отклоняет batch из-за `memtable_memory`, публичный wrapper делает один synchronous flush/retry; oversized batch будет отклонён повторно без частичной публикации.
+Операции `put`, `delete` и `write` направляются в единый borrowed-batch write path. Под mutex выполняются validation, резервирование sequence range, preflight mutable memtable, WAL append и, для `Sync`, синхронизация. Только после успешной WAL boundary изменения публикуются в memtable. Если preflight отклоняет batch из-за `memtable_memory`, публичный wrapper (включая commit после conflict validation) делает один synchronous flush/retry под write gate; oversized batch будет отклонён повторно без частичной публикации.
 
 `DisableWal` допускает потерю неподтверждённого на диске состояния при аварийном завершении. Полный контракт: [WRITE_PATH.md](WRITE_PATH.md) и [DURABILITY.md](DURABILITY.md).
 
@@ -105,7 +105,7 @@ Transaction conflict detection `VersionSet::latest_sequence_after` исполь�
 
 ## Cache and indexed point lookup
 
-`VersionSet` использует проверенный SSTable index/Bloom filter для snapshot-aware point reads и optimistic conflict validation. `BlockCache` держит bounded декодированные data blocks; физический `TableReader` в v0.6.2 хранит открытый random-access file handle и проверенные header/footer/index/filter/properties, не загружая весь SST. Data blocks читаются по offsets с проверкой CRC32C. Файл остаётся закреплённым на lifetime reader, поэтому process-local reaper ждёт всех readers (в том числе старых snapshot iterators). Публичный `cache_stats()` показывает hits/misses/evictions для декодированных blocks. Range scan использует отдельный block-at-a-time cursor.
+`VersionSet` использует проверенный SSTable index/Bloom filter для snapshot-aware point reads и optimistic conflict validation. `BlockCache` держит bounded декодированные data blocks; физический `TableReader` хранит проверенные header/footer/index/filter/properties, не загружая весь SST; native handles выдаются из общего read pool. Data blocks читаются по offsets с проверкой CRC32C. File identity и lifetime reader защищены отдельно от resident handle, поэтому process-local reaper ждёт всех readers (в том числе старых snapshot iterators). Публичный `cache_stats()` показывает hits/misses/evictions для декодированных blocks. Range scan использует block-at-a-time cursor через общий SST handle pool.
 
 Подробности: [CACHE_AND_PERFORMANCE.md](CACHE_AND_PERFORMANCE.md).
 
@@ -129,7 +129,7 @@ TEMP/                 временные файлы сборки
 
 Reader отклоняет неизвестные future versions. Writable open старого MANIFEST V1 публикует новый V2 через crash-safe замену CURRENT, без изменения V1 in-place. Подробности: [COMPATIBILITY.md](COMPATIBILITY.md).
 
-## Границы v0.6.2
+## Текущие границы 1.x
 
 - один public write gate и эксклюзивный process lock; shared read-only opens не поддерживаются;
 - optimistic transactions предоставляют snapshot isolation, но не serializable isolation;
@@ -137,5 +137,5 @@ Reader отклоняет неизвестные future versions. Writable open 
 - synchronous auto-flush/retry не заменяет фоновые flush workers;
 - reverse iterator и range tombstones отсутствуют;
 - process-local retired SST cleanup выполняется best-effort после compaction, restart-aware GC отсутствует;
-- `table_cache_capacity` и параметры background jobs зарезервированы, полноценное lazy reader eviction/worker pool отсутствует;
+- `table_cache_capacity` ограничивает resident SST read pool; общая FD квота не реализована, параметры background jobs зарезервированы;
 - backup, unknown и user files normal recovery не удаляет.

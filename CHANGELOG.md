@@ -4,6 +4,17 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
+## [1.0.1] — 2026-11-29
+
+### Обслуживание и надёжность
+
+- Runtime перенесён в обычные Rust-модули `database/mod.rs`, `database/streaming.rs`, `database/compaction.rs`, без изменения public API и persisted layout.
+- Transaction commit после write-write validation делает один ограниченный flush/retry при переполнении memtable под тем же write gate. Oversized batch и конфликт остаются атомарным отказом.
+- Concurrent close синхронизирован с public writes. Активный scan, point-read и verify сохраняют native LOCK до окончания чтения; новый open не может удалить файлы старого iterator. Исчерпание, limit, ошибка или drop освобождают lease.
+- Универсальный stable workflow проверяет Cargo/lockfile/CLI/tag, все платформы и скачанные архивы перед публикацией. Ранее выпущенные теги не перемещаются.
+- Проверка совместимости реальных баз и архивов v1.0.0; исправления документации table-cache, FQL, flush/retry.
+- Подготовлен отдельный namespace `onmaynec-forgedb*` для crates.io; имена Git packages и Rust imports сохранены. Публикация registry не выполнялась.
+
 ## [1.0.0] — 2026-11-14
 
 ### Stable General Availability

@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use forgedb_core::{BatchOperation, Error, Result, WriteBatch};
 
-use crate::database_v3_fixed::StreamingDatabase;
+use crate::database::StreamingDatabase;
 use crate::{Durability, ReadOptions, Snapshot, WriteOptions};
 
 /// Состояние optimistic transaction.

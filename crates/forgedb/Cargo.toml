@@ -2,6 +2,7 @@
 name = "forgedb"
 description = "Публичный API встраиваемого storage engine ForgeDB"
 version.workspace = true
+publish = false
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true

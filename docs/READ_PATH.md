@@ -45,3 +45,7 @@ Range scan не загружает все SSTables целиком, но memtable
 Read-only open получает эксклюзивный LOCK, выполняет recovery без изменения файлов и отклоняет write/flush/compaction. Несколько процессов не открывают один каталог одновременно.
 
 Подробности физического размещения: [COMPACTION.md](COMPACTION.md) и [FILE_INVENTORY_AND_VERIFY.md](FILE_INVENTORY_AND_VERIFY.md).
+
+## Жизненный цикл чтения (v1.0.1)
+
+Чтение SST за пределами state mutex удерживает ссылку на native LOCK. Scan владеет VersionSet и LOCK до исчерпания результата, достижения limit, ошибки или drop. Успешный `Database::close()` закрывает API для новых операций и синхронизирует writers, но повторное открытие того же каталога вернёт Busy, если активный читатель ещё не завершён. Такой reader может закончить работу со своим исходным snapshot.

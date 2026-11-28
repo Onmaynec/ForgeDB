@@ -1,101 +1,107 @@
-name: ForgeDB v1.0.0 Stable Release
+name: ForgeDB Stable Release
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Версия workspace без v (например, 1.0.1)'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: stable-release-v1.0.0
+  group: forgedb-stable-release
   cancel-in-progress: false
 
 jobs:
-  validate:
-    name: Stable release validation
-    # GitHub merge commits prefix the PR title; match the full message, not its first line.
+  metadata:
     if: >-
       github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'push' && contains(github.event.head_commit.message, 'release: v1.0.0')))
+       (github.event_name == 'push' && contains(github.event.head_commit.message, 'release: v')))
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Проверка версии и release notes
+        id: version
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python3 scripts/release_check.py --expected "$REQUESTED_VERSION" --github-output "$GITHUB_OUTPUT"
+          else
+            python3 scripts/release_check.py --push --github-output "$GITHUB_OUTPUT"
+          fi
+
+  validate:
+    needs: metadata
+    uses: ./.github/workflows/ci.yml
+
+  tag:
+    needs: [metadata, validate]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.metadata.outputs.tag }}
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - name: Verify stable metadata
+      - name: Создание неизменяемого аннотированного тега
         shell: bash
         run: |
-          grep -Fqx 'version = "1.0.0"' Cargo.toml
-          test -s RELEASE_NOTES.md
-          test -s docs/releases/V1.0.0.md
-          test -s docs/formats/LOGICAL_ARCHIVE_V1.md
-          test -s docs/GA_READINESS.md
-      - name: Check formatting
-        run: cargo fmt --all --check
-      - name: Strict Clippy
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - name: Test workspace
-        run: cargo test --locked --workspace --all-features
-      - name: Test Rustdoc
-        run: cargo test --locked --workspace --doc
-      - name: Generate API docs
-        run: cargo doc --locked --workspace --no-deps
-      - name: Release build
-        run: cargo build --locked --workspace --release
-      - name: Point lookup benchmark smoke
-        run: cargo run --locked --release -p forgedb --example point_lookup_bench -- 256 1024
-      - name: Performance Engine benchmark smoke
-        run: cargo run --locked --release -p forgedb --example performance_bench -- 256 1024
-      - name: Full SST eviction benchmark
-        run: cargo run --locked --release -p forgedb --example performance_bench -- 8192 32768
-      - name: Create or verify immutable annotated stable tag
-        shell: bash
-        run: |
-          existing=$(git rev-list -n 1 v1.0.0 2>/dev/null || true)
-          if [[ -n "$existing" ]]; then
-            if [[ "$existing" != "$GITHUB_SHA" ]]; then
-              echo "v1.0.0 tag points at $existing, expected $GITHUB_SHA"
-              exit 1
-            fi
-            echo "Annotated tag v1.0.0 already points at expected commit"
-            test "$(git cat-file -t refs/tags/v1.0.0)" = "tag"
+          set -euo pipefail
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-list -n 1 "$TAG")" = "$GITHUB_SHA"
+            test "$(git cat-file -t "refs/tags/$TAG")" = tag
           else
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git tag -a v1.0.0 -m "ForgeDB v1.0.0 — Stable General Availability"
-            git push origin v1.0.0
+            git tag -a "$TAG" -m "ForgeDB $TAG"
+            git push origin "refs/tags/$TAG"
           fi
 
   binaries:
     name: Stable CLI / ${{ matrix.os }}
-    needs: validate
+    needs: [metadata, tag]
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.metadata.outputs.version }}
+      TAG: ${{ needs.metadata.outputs.tag }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: v1.0.0
+          ref: ${{ needs.metadata.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build release CLI
+      - name: Проверка commit и версии Cargo
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python scripts/release_check.py --expected "$VERSION"
+      - name: Сборка CLI
         run: cargo build --locked --release -p forgedb-cli
       - name: Linux binary end-to-end smoke
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          set -eu
+          set -euo pipefail
           exe=target/release/forgedb
-          "$exe" version | grep -Fx 'ForgeDB 1.0.0'
+          "$exe" version | grep -Fx "ForgeDB $VERSION"
           "$exe" help | grep -F 'forgedb doctor'
           temp=$(mktemp -d)
           trap 'rm -rf "$temp"' EXIT
@@ -110,14 +116,14 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $exe = "target/release/forgedb.exe"
-          $root = Join-Path $env:RUNNER_TEMP "forgedb-ga-$env:GITHUB_RUN_ID"
+          $root = Join-Path $env:RUNNER_TEMP "forgedb-$env:TAG-$env:GITHUB_RUN_ID"
           New-Item -ItemType Directory -Path $root -Force | Out-Null
           $db = Join-Path $root "database"
           $backup = Join-Path $root "backup.fdbk"
           $restored = Join-Path $root "restored"
           try {
             $version = & $exe version
-            if ($LASTEXITCODE -ne 0 -or $version -ne 'ForgeDB 1.0.0') { throw "CLI version failed" }
+            if ($LASTEXITCODE -ne 0 -or $version -ne "ForgeDB $env:VERSION") { throw "CLI version failed" }
             & $exe put $db key value
             if ($LASTEXITCODE -ne 0) { throw "CLI put failed" }
             & $exe doctor $db --deep
@@ -131,88 +137,82 @@ jobs:
           } finally {
             Remove-Item -Path $root -Recurse -Force -ErrorAction SilentlyContinue
           }
-      - name: Package Linux and SHA-256
+      - name: Linux archive and SHA-256
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          archive=forgedb-v1.0.0-linux-x86_64.tar.gz
-          tar -czf "$archive" -C target/release forgedb
+          set -euo pipefail
+          mkdir dist
+          cd dist
+          archive="forgedb-$TAG-linux-x86_64.tar.gz"
+          tar -czf "$archive" -C ../target/release forgedb
           sha256sum "$archive" > "$archive.sha256"
-      - name: Package Windows and SHA-256
+      - name: Windows archive and SHA-256
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $archive = "forgedb-v1.0.0-windows-x86_64.zip"
-          Compress-Archive -Path "target/release/forgedb.exe" -DestinationPath $archive
-          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $archive" | Set-Content -Path "$archive.sha256" -Encoding ascii
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path dist | Out-Null
+          $archive = "forgedb-$env:TAG-windows-x86_64.zip"
+          Compress-Archive -Path "target/release/forgedb.exe" -DestinationPath "dist/$archive"
+          $hash = (Get-FileHash -Path "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $archive" | Set-Content -Path "dist/$archive.sha256" -Encoding ascii
       - uses: actions/upload-artifact@v4
         with:
-          name: forgedb-stable-${{ runner.os }}
+          name: forgedb-${{ env.TAG }}-${{ runner.os }}
           if-no-files-found: error
           retention-days: 7
-          path: |
-            forgedb-v1.0.0-linux-x86_64.tar.gz
-            forgedb-v1.0.0-linux-x86_64.tar.gz.sha256
-            forgedb-v1.0.0-windows-x86_64.zip
-            forgedb-v1.0.0-windows-x86_64.zip.sha256
+          path: dist/*
 
   publish:
-    name: Publish stable only after both platforms pass
-    needs: [validate, binaries]
+    name: Проверка и публикация stable
+    needs: [metadata, tag, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    env:
+      VERSION: ${{ needs.metadata.outputs.version }}
+      TAG: ${{ needs.metadata.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: v1.0.0
+          ref: ${{ needs.metadata.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/download-artifact@v4
         with:
-          pattern: forgedb-stable-*
+          pattern: forgedb-${{ env.TAG }}-*
           merge-multiple: true
           path: dist
-      - name: Verify full asset set and checksums before publication
+      - name: Проверка артефактов
+        run: python3 scripts/release_check.py --expected "$VERSION" --assets dist
+      - name: Публикация и проверка скачанных вложений
         shell: bash
         run: |
-          set -eu
-          cd dist
-          test -s forgedb-v1.0.0-windows-x86_64.zip
-          test -s forgedb-v1.0.0-windows-x86_64.zip.sha256
-          test -s forgedb-v1.0.0-linux-x86_64.tar.gz
-          test -s forgedb-v1.0.0-linux-x86_64.tar.gz.sha256
-          sha256sum -c forgedb-v1.0.0-windows-x86_64.zip.sha256
-          sha256sum -c forgedb-v1.0.0-linux-x86_64.tar.gz.sha256
-          unzip -Z1 forgedb-v1.0.0-windows-x86_64.zip | grep -Fx 'forgedb.exe'
-          tar -tzf forgedb-v1.0.0-linux-x86_64.tar.gz | grep -Fx 'forgedb'
-      - name: Publish checked assets as a real stable GitHub Release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          if ! gh release view v1.0.0 >/dev/null 2>&1; then
-            # Draft is NOT a public stable release while assets are uploaded.
-            gh release create v1.0.0 --draft \
-              --title "ForgeDB v1.0.0 — Stable General Availability" \
-              --notes-file RELEASE_NOTES.md
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --draft --title "ForgeDB $TAG" --notes-file RELEASE_NOTES.md
           fi
-          for asset in \
-            forgedb-v1.0.0-windows-x86_64.zip \
-            forgedb-v1.0.0-windows-x86_64.zip.sha256 \
-            forgedb-v1.0.0-linux-x86_64.tar.gz \
-            forgedb-v1.0.0-linux-x86_64.tar.gz.sha256; do
-            if ! gh release view v1.0.0 --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
-              gh release upload v1.0.0 "dist/$asset"
-            fi
-          done
-          for asset in \
-            forgedb-v1.0.0-windows-x86_64.zip \
-            forgedb-v1.0.0-windows-x86_64.zip.sha256 \
-            forgedb-v1.0.0-linux-x86_64.tar.gz \
-            forgedb-v1.0.0-linux-x86_64.tar.gz.sha256; do
-            gh release view v1.0.0 --json assets --jq '.assets[].name' | grep -Fxq "$asset"
-          done
-          gh release edit v1.0.0 --draft=false --latest
-          test "$(gh release view v1.0.0 --json isDraft --jq '.isDraft')" = "false"
-          test "$(gh release view v1.0.0 --json isPrerelease --jq '.isPrerelease')" = "false"
+          draft=$(gh release view "$TAG" --json isDraft --jq '.isDraft')
+          test "$(gh release view "$TAG" --json isPrerelease --jq '.isPrerelease')" = false
+          if [[ "$draft" == true ]]; then
+            for file in dist/*; do
+              asset=$(basename "$file")
+              if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
+                gh release upload "$TAG" "$file"
+              fi
+            done
+          fi
+          test "$(gh release view "$TAG" --json assets --jq '.assets | length')" -eq 4
+          test "$(gh release view "$TAG" --json assets --jq '[.assets[] | select(.state == "uploaded")] | length')" -eq 4
+          downloaded=$(mktemp -d)
+          trap 'rm -rf "$downloaded"' EXIT
+          gh release download "$TAG" --dir "$downloaded" --pattern "forgedb-$TAG-*"
+          python3 scripts/release_check.py --expected "$VERSION" --assets "$downloaded"
+          if [[ "$draft" == true ]]; then
+            for file in dist/*; do cmp "$file" "$downloaded/$(basename "$file")"; done
+            gh release edit "$TAG" --draft=false --latest
+          fi
+          test "$(gh release view "$TAG" --json isDraft --jq '.isDraft')" = false
+          test "$(gh release view "$TAG" --json isPrerelease --jq '.isPrerelease')" = false

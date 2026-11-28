@@ -1,4 +1,4 @@
-//! Публичный API ForgeDB v1.0.0.
+//! Публичный API ForgeDB.
 //!
 //! WAL/LSM storage core с snapshot isolation, индексными SST reads, bounded
 //! decoded-block cache, lazy SST readers, безопасной очисткой retired SST и повторяемым close.
@@ -6,12 +6,8 @@
 //! Column Family имеет собственный локальный WAL/LSM и registry V1.
 //! FQL V1 реализован в `forgedb-cli` поверх публичных API; persisted format не меняется.
 
-mod database_v3_fixed {
-    include!("database_v3_fixed.rs");
-    include!("database_streaming_wrapper.rs");
-    include!("compaction.rs");
-}
 mod column_families;
+mod database;
 mod entry_cursor;
 mod inventory;
 mod iterator;
@@ -29,7 +25,7 @@ mod version_set;
 mod write_options;
 
 pub use column_families::{ColumnFamilies, ColumnFamilyInfo};
-pub use database_v3_fixed::StreamingDatabase as Database;
+pub use database::StreamingDatabase as Database;
 pub use forgedb_core::{
     BatchOperation, ColumnFamilyId, DatabaseId, Error, InternalKey, InternalKeyCodec,
     InternalKeyComparator, Limits, Result, SequenceNumber, ValueType, WriteBatch,

@@ -1,4 +1,4 @@
-# Cache and Performance — ForgeDB v1.0.0
+# Cache and Performance — ForgeDB 1.x
 
 ## Назначение
 
@@ -36,7 +36,7 @@ println!("hits={}, misses={}, evictions={}", stats.hits, stats.misses, stats.evi
 
 `CacheStats` также содержит `bypasses`, `resident_blocks`, `resident_bytes`, `capacity_bytes`. Счётчики относятся только к данному открытому экземпляру. Они не являются метриками disk reads, throughput или общего RSS.
 
-**Граница v0.6.2:** `TableReader::open` НЕ загружает физические bytes SSTable целиком. При открытии выполняются bounded random-access чтения header, footer, index, Bloom filter и properties; data blocks читаются по требованию и снова проверяются CRC32C. Память index/filter, временные блоки, concurrent reads, memtables и range iterators не входят в `CacheStats::resident_bytes`. `block_cache_size` по-прежнему ограничивает только декодированный кэш — **не общий RSS**. Каждый живой `TableReader` удерживает file handle; `table_cache_capacity` пока зарезервирован и не ограничивает число открытых SST handles. Этот релиз не предоставляет полноценный total-RSS/FD budget.
+**Граница v0.6.2:** `TableReader::open` НЕ загружает физические bytes SSTable целиком. При открытии выполняются bounded random-access чтения header, footer, index, Bloom filter и properties; data blocks читаются по требованию и снова проверяются CRC32C. Память index/filter, временные блоки, concurrent reads, memtables и range iterators не входят в `CacheStats::resident_bytes`. `block_cache_size` по-прежнему ограничивает только декодированный кэш — **не общий RSS**. До v0.8.1 каждый живой `TableReader` удерживал file handle; актуальная FD политика описана ниже. Этот релиз не предоставляет полноценный total-RSS/FD budget.
 
 ## Bounded native SST file handle cache (v0.8.1)
 
@@ -55,7 +55,7 @@ println!("open={}/{} hits={} misses={} evictions={} reopens={}",
     handles.evictions, handles.reopens);
 ```
 
-**Не process-wide FD limit:** streaming SstEntryCursor, compaction readers/writers, WAL/MANIFEST, temporary files и другие named families — вне одного point-read pool. File-references retired SST продолжают защищаться `Weak<TableReader>`; при cleanup его pooled FD закрывается перед Windows remove_file. Полная общая политика — Issue #31.
+**Историческая граница v0.8.1:** streaming и compaction inputs подключены к pool в v0.8.2; WAL/MANIFEST/LOCK, outputs, временные validation files и другие families не покрываются и сейчас. File-references retired SST продолжают защищаться `Weak<TableReader>`; при cleanup его pooled FD закрывается перед Windows remove_file. Полная общая политика — Issue #31.
 
 ## Streaming scan и compaction inputs: общий LRU (v0.8.2)
 
