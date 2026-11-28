@@ -1,6 +1,7 @@
 """Проверка файловой совместимости с первым стабильным релизом."""
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -74,4 +75,6 @@ def main():
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     main()

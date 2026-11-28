@@ -9,6 +9,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "1"
+
 jobs:
   test:
     name: ${{ matrix.os }} / stable
@@ -55,5 +58,5 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.89.0
         with:
           components: clippy
-      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --workspace --all-features
+      - run: cargo +1.89.0 clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo +1.89.0 test --locked --workspace --all-features
