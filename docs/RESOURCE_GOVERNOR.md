@@ -25,7 +25,7 @@
 | iterator_bytes | Копии memtable sources, оценка cursor index и resident decoded blocks. Новый block charge принимается до замены старого, на переходе могут учитываться оба. |
 | maintenance_bytes | Admission для flush (оценка объёма pending/mutable clone) и compaction/deep verify (резерв configured max_compaction_bytes на операцию). Не является измерением фактической peak working memory. |
 
-Memory budgets не являются allocator/RSS limit. Не включают произвольные возвращённые values, caller batches/transaction write sets, metadata MANIFEST/CF registry, snapshot registry, служебные ключи LRU, transient decoder/encoder allocations до проверки charge, allocator overhead, полный process heap. Compaction/verify пока materialized; резерв — admission, не доказательство точного RAM upper bound. Не обещаем улучшение latency или RSS.
+Memory budgets не являются allocator/RSS limit. Не включают произвольные возвращённые values, caller batches/transaction write sets, metadata MANIFEST/CF registry, snapshot registry, служебные ключи LRU, transient decoder/encoder allocations до проверки charge, allocator overhead, полный process heap. С v1.3.0 compaction streaming; verify и transient builder/decoder allocations не являются точным memory limit. Резерв — admission, не доказательство точного RAM upper bound. Не обещаем улучшение latency или RSS.
 
 ## Давление и диагностика
 
@@ -33,4 +33,4 @@ Memory budgets не являются allocator/RSS limit. Не включают 
 
 При shared memtable pressure выполняется не больше одного локального flush/retry до WAL append (включая transaction commit). Если budget заняла другая база, отказ может сохраниться; вызывающий код может освободить/flush другой handle и повторить новую операцию. Ошибка transaction commit сохраняет прежний Failed state. ResourceLimit при scan init/advance освобождает ресурсы при завершении/drop iterator; отказ при flush до установки SST сохраняет pending WAL/immutable data. Отказ из compaction может последовать после успешного flush; проверяйте результат и не повторяйте уже подтверждённые записи без идемпотентности.
 
-Пример и regression tests: `crates/forgedb/tests/resource_governor.rs`. Совместимость persisted formats не меняется; новых background workers нет.
+Пример и regression tests: `crates/forgedb/tests/resource_governor.rs`. Совместимость persisted formats не меняется; background worker можно opt-in подключить через `Database::open_background_with_resources`; один per-DB worker, не общий process-wide worker pool.

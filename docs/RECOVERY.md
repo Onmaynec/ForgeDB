@@ -68,3 +68,7 @@ Recovery plan и stats используют одни read-only диагност�
 ## Границы гарантий
 
 Автоматические tests включают повторное открытие, seeded batch model, deterministic parser mutations (WAL/SST/MANIFEST/archive), внедрённые ошибки write/sync/truncate/rename/unlink/directory sync и аварийный выход subprocess на семи storage boundaries. Модель потери несинхронизированного WAL suffix проверяет атомарность, но не симулирует все возможные нарушения порядка записи. Эти проверки не равнозначны подтверждённой устойчивости к произвольному power loss, неисправности накопителя или OS crash. Durability зависит от режима записи и поведения файловой системы: [DURABILITY.md](DURABILITY.md).
+
+## Фоновая работа v1.3.0
+
+Отмена до SST/MANIFEST installation сохраняет исходное authoritative состояние: для rotated flush — previous/current WAL, для compaction — live inputs. Reserved output numbers не переиспользуются, unproven outputs остаются orphan. Очередь не persisted, при новом open debt переоценивается. Подробности: [BACKGROUND_ENGINE.md](BACKGROUND_ENGINE.md).

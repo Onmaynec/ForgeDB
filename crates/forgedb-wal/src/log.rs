@@ -78,6 +78,12 @@ impl<W: WritableFile> WalWriter<W> {
         Ok(self.bytes_written)
     }
 
+    /// Текущая длина WAL, включая header и успешно записанные frames.
+    #[must_use]
+    pub const fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
     pub fn sync(&self) -> Result<()> {
         self.file
             .sync_all()

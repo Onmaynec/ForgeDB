@@ -32,7 +32,7 @@ def verify(exe, db, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0"])
+    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0"])
     base = parser.parse_args().baseline
     current_target = ROOT / "target" / "release" / EXE
     run("cargo", "build", "--locked", "--release", "-p", "forgedb-cli")
@@ -61,10 +61,12 @@ def main():
             restored = root / "restored-current"
             run(current_target, "restore", archive, restored)
             verify(current_target, restored, expected)
-            run(current_target, "put", db, "after", "new")
+            run("cargo", "run", "--locked", "--release", "-p", "forgedb", "--example", "background_compat", "--", db)
+            expected["after"] = b"new"
+            expected["background-wal"] = b"wal-value"
+            verify(previous, db, expected)
             run(current_target, "compact", db)
             run(current_target, "checkpoint", db)
-            expected["after"] = b"new"
             verify(previous, db, expected)
 
             archive_new = root / "new.fdbk"

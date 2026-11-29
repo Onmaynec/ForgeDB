@@ -18,7 +18,7 @@ pub struct CleanupReport {
 /// Отдельный SSTable, исключённый из live topology synced compaction edit.
 /// Weak<TableReader> отслеживает все версии, разделяющие reader этого файла,
 /// включая итераторы, созданные ещё до последующих flush/compaction.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RetiredSstable {
     pub(crate) file_number: u64,
     pub(crate) reader: Weak<TableReader>,

@@ -30,7 +30,9 @@ mod version_set;
 mod write_options;
 
 pub use column_families::{ColumnFamilies, ColumnFamilyInfo};
-pub use database::StreamingDatabase as Database;
+pub use database::{
+    BackgroundOptions, BackgroundStats, BackgroundTask, StreamingDatabase as Database,
+};
 pub use forgedb_core::{
     BatchOperation, ColumnFamilyId, DatabaseId, Error, InternalKey, InternalKeyCodec,
     InternalKeyComparator, Limits, Result, SequenceNumber, ValueType, WriteBatch,

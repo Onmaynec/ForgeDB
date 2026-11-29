@@ -52,6 +52,8 @@ pub(crate) struct SstEntryCursor {
     budget: Option<Arc<Budget>>,
     _index_lease: Option<Lease>,
     block_lease: Option<Lease>,
+    index_bytes: usize,
+    block_bytes: usize,
     pool: Option<Arc<TableHandlePool>>,
     database_id: DatabaseId,
     metadata: TableMeta,
@@ -201,21 +203,21 @@ impl SstEntryCursor {
         ensure_non_overlapping(path, &all_handles)?;
 
         let budget = filesystem.0.as_ref().map(|r| Arc::clone(&r.iterators));
-        let index_lease = reserve(
-            budget.as_ref(),
-            data_handles
-                .capacity()
-                .saturating_mul(std::mem::size_of::<BlockHandle>())
-                .saturating_add(std::mem::size_of::<Self>())
-                .saturating_add(metadata.smallest_user_key.len())
-                .saturating_add(metadata.largest_user_key.len()),
-        )?;
+        let index_bytes = data_handles
+            .capacity()
+            .saturating_mul(std::mem::size_of::<BlockHandle>())
+            .saturating_add(std::mem::size_of::<Self>())
+            .saturating_add(metadata.smallest_user_key.len())
+            .saturating_add(metadata.largest_user_key.len());
+        let index_lease = reserve(budget.as_ref(), index_bytes)?;
         let mut cursor = Self {
             path: path.to_path_buf(),
             file: Some(file),
             budget,
             _index_lease: index_lease,
             block_lease: None,
+            index_bytes,
+            block_bytes: 0,
             pool: None,
             database_id: expected_database_id,
             metadata: metadata.clone(),
@@ -269,6 +271,11 @@ impl SstEntryCursor {
         cursor.file = None;
         cursor.pool = Some(pool);
         Ok(cursor)
+    }
+
+    /// Approximate retained cursor/index bytes, cached at block boundaries.
+    pub(crate) fn merge_resident_bytes(&self) -> u64 {
+        self.index_bytes.saturating_add(self.block_bytes) as u64
     }
 
     fn load_next_block(&mut self) -> Result<()> {
@@ -343,6 +350,7 @@ impl SstEntryCursor {
             self.previous_block_last = entries.last().map(|entry| entry.internal_key.clone());
             self.block_entries = entries;
             self.block_lease = block_lease;
+            self.block_bytes = charge;
             self.position = 0;
             #[cfg(test)]
             {
@@ -361,6 +369,7 @@ impl SstEntryCursor {
 
         self.block_entries = Vec::new();
         self.block_lease = None;
+        self.block_bytes = 0;
         self.position = 0;
         self.validate_complete_metadata()?;
         self.finished = true;
