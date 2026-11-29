@@ -4,7 +4,7 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 
 ## Статус версий
 
-- текущая версия исходников: **v1.2.0 — Durability & Recovery**;
+- текущая версия исходников: **v1.3.0 — Background Engine**;
 - первый стабильный выпуск: **[v1.0.0](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.0.0)**;
 - опубликованные бинарники: [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases);
 - оставшиеся задачи: **#35 — mixed-family transactions, #27 — crates.io package name**; #31 — общий FD budget доступен opt-in; независимые opens остаются вне него..
@@ -38,10 +38,29 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 - public `compact_range`, file inventory, recovery plan и quick/deep verify;
 - CLI transaction/scan/compact/inventory/verify/inspect;
 - повторяемый `close()`: writer handles и LOCK удерживаются до успешного sync WAL/MANIFEST;
-- однократный synchronous flush/retry для `put/delete/write` и transaction commit при переполнении mutable memtable;
+- однократный flush/retry для `put/delete/write` и transaction commit при переполнении mutable memtable;
 - best-effort reference-aware SST cleanup после успешной compaction (в рамках текущего open handle).
 - lazy random-access SST reader: header/footer и служебные blocks проверяются при открытии, data blocks читаются при запросе с CRC32C;
 - measurement throughput и read latency p50/p95/p99 в `point_lookup_bench`.
+
+## v1.3.0 — Background Engine
+
+Opt-in фоновый движок: один maintenance worker, bounded coalesced flush/compaction queue, backpressure при L0 stop и переполнении memtable, мягкая WAL rotation по размеру, streaming k-way merge с snapshot-aware retention, отмена до MANIFEST installation, graceful shutdown и логический I/O pacing.
+
+```rust
+use forgedb::{BackgroundOptions, Database, Options, WriteOptions};
+
+fn main() -> forgedb::Result<()> {
+    let db = Database::open_background("./data", Options::default(), BackgroundOptions::default())?;
+    db.put(b"key", b"value", WriteOptions::sync())?;
+    db.request_background_flush()?;
+    db.wait_for_background()?;
+    println!("{:?}", db.background_stats());
+    db.close()
+}
+```
+
+Обычный `Database::open` и CLI сохраняют синхронное поведение; форматы хранения не меняются. Подробности и границы: [Background Engine](docs/BACKGROUND_ENGINE.md), [benchmark P95/P99](docs/BENCHMARK_BACKGROUND.md), [релиз v1.3.0](docs/releases/V1.3.0.md).
 
 ## v1.2.0 — Durability & Recovery
 
@@ -114,7 +133,7 @@ forgedb doctor ./restored-data --deep
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.2.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.3.0" }
 ```
 
 Статус, приемочные критерии и риски: [GA_READINESS](docs/GA_READINESS.md), [релиз v1.0.0](docs/releases/V1.0.0.md), [архив V1](docs/formats/LOGICAL_ARCHIVE_V1.md), [ADR 0020](docs/adr/0020-stable-ga-portable-archive.md).
@@ -366,17 +385,17 @@ cargo build --locked --workspace --release
 
 Основная CI matrix: Ubuntu stable, Windows stable и Rust 1.89.
 
-## Ограничения v1.2.0
+## Ограничения v1.3.0
 
 - isolation — snapshot isolation, не serializable;
 - обязательна write-write conflict detection, но full read-write validation пока отсутствует;
 - predicate/range locks, phantom protection, nested transactions и savepoints отсутствуют;
 - FQL V1 и shell реализованы; FQL не является SQL и не поддерживает единый атомарный скрипт;
-- compaction synchronous; background worker pool появится позже;
-- compaction merge bounded `max_compaction_bytes`, но materialized внутри этого budget;
+- background maintenance opt-in, один worker на writable DB; parallel installations и общий pool для Column Families не реализованы;
+- compaction streaming k-way merge по одному decoded block на source и одному output chunk; memory accounting оценочный, не точный RSS limit;
 - retired SST очищаются после compaction и при явном restart-safe GC; orphan SST без journal evidence не удаляются; checkpoint MANIFEST только явный, старые MANIFEST остаются на диске;
-- auto-flush при заполнении memtable синхронен, однократен и применяется к публичным `put/delete/write` и transaction commit;
-- `max_background_flushes/max_background_compactions` и `wal_file_size` пока зарезервированы; фоновых worker pools нет;
+- manual flush/compact синхронны; при hard pressure публичные writes и transaction commit могут ждать background job и сделать один retry;
+- `max_background_flushes/max_background_compactions` в background mode должны равняться 1; `wal_file_size` — мягкий триггер, не жёсткий лимит файла;
 - при обычном open per-DB SST read pool ограничен `table_cache_capacity`; общий opt-in governor дополнительно учитывает validation, writers, LOCK и participating families. Независимые opens, сторонние дескрипторы, RSS и произвольные буферы caller вне этого контракта;
 - data blocks проверяются при обращении; индекс, фильтр, свойства и footer — при открытии; deep verify независимо проверяет полное содержимое;
 - benchmark не задаёт фиксированных performance thresholds: результаты зависят от среды;
@@ -385,6 +404,10 @@ cargo build --locked --workspace --release
 
 ## Документация
 
+- [`docs/releases/V1.3.0.md`](docs/releases/V1.3.0.md);
+- [`docs/BACKGROUND_ENGINE.md`](docs/BACKGROUND_ENGINE.md);
+- [`docs/BENCHMARK_BACKGROUND.md`](docs/BENCHMARK_BACKGROUND.md);
+- [`docs/adr/0024-bounded-background-worker.md`](docs/adr/0024-bounded-background-worker.md);
 - [`docs/releases/V1.2.0.md`](docs/releases/V1.2.0.md);
 - [`docs/formats/RETIREMENT_JOURNAL_V1.md`](docs/formats/RETIREMENT_JOURNAL_V1.md);
 - [`docs/adr/0023-durable-retirement-and-checkpoints.md`](docs/adr/0023-durable-retirement-and-checkpoints.md);

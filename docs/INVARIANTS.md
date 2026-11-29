@@ -28,7 +28,7 @@
 | I-017 | Salvage не изменяет исходную базу. | запланирован v0.9.0 | salvage integration tests |
 | I-018 | Normal recovery не продолжает replay после mid-file corruption. | draft для MANIFEST V2, обеспечен для WAL/SST/MANIFEST V1 | checksums; no resync; strict edit replay |
 | I-019 | Database UUID live WAL/SST/MANIFEST соответствует IDENTITY. | обеспечен | header validation и mismatch tests |
-| I-020 | Background/storage write failure не скрывается от последующих writes. | обеспечен для существующего synchronous path | fatal writer state после WAL/MANIFEST append/sync error |
+| I-020 | Background/storage write failure не скрывается от последующих writes. | v1.3.0 | fatal writer state после WAL/MANIFEST append/sync error; worker error blocks admission до recoverable retry/reopen |
 | I-021 | Только последний физически неполный WAL frame может быть отброшен. | обеспечен | trailing partial tests |
 | I-022 | Projected memtable memory проверяется до WAL mutation. | обеспечен | preflight accounting tests |
 | I-023 | `Sync` выполняет WAL sync до memtable visibility. | обеспечен | write ordering и process-abort test |
@@ -41,14 +41,14 @@
 | I-030 | Перед WAL rotation текущее WAL поколение синхронизируется. | обеспечен | explicit sync до rotation edit |
 | I-031 | Initial WAL создан и синхронизирован до публикации CURRENT. | обеспечен | MANIFEST bootstrap tests |
 | I-032 | Header-only orphan WAL переиспользуется только после strict validation. | обеспечен | idempotent create WAL tests |
-| I-033 | Без CURRENT bootstrap cleanup удаляет только reserved bootstrap artifacts. | обеспечен | bootstrap cleanup test |
+| I-033 | Без CURRENT bootstrap не удаляет unproven artifacts и принимает только проверенную пустую initial generation. | v1.2.0 | strict bootstrap tests |
 | I-034 | Existing CURRENT запрещает повторную initial MANIFEST initialization. | обеспечен | existing-current rejection test |
 | I-035 | Release gate использует зафиксированный dependency graph. | draft v0.4.0 | Cargo.lock; CI/release команды используют `--locked` |
 | I-036 | Compaction installation является одним atomic VersionEdit относительно LSM topology. | draft v0.4.0 | один edit содержит delete L0/L1+ inputs и add target outputs; cloned-state validation перед publish |
 | I-037 | Crash до compaction installation не делает output live; crash после synced installation не возвращает input в live state. | draft v0.4.0 | MANIFEST authoritative topology + reopen L0→L1 test; documented protocol |
 | I-038 | MANIFEST V1 не изменяется in-place при upgrade до V2. | draft v0.4.0 | read-only V1 unchanged; writable rotation через новый MANIFEST + CURRENT replacement |
 | I-039 | Output splitting не разделяет versions одного user key между SSTables. | draft v0.4.0 | `build_compaction_chunks` groups user key; dedicated unit test |
-| I-040 | L0 stop backpressure не допускает unbounded growth через публичный write path. | draft v0.4.0 | stop threshold запускает synchronous compaction и затем возвращает `Busy`, если pressure остаётся |
+| I-040 | L0 stop backpressure не допускает unbounded growth через публичный write path. | draft v0.4.0 | stop threshold synchronous compact либо ждёт worker и отклоняет запись при ошибке/остановке |
 | I-041 | Active transaction читает последнюю собственную buffered mutation раньше snapshot database state. | обеспечен v0.5.0 | `Transaction::own_write`; own-write/put-delete-read test |
 | I-042 | Transaction commit отклоняется целиком, если любой written key имеет committed sequence выше snapshot sequence. | обеспечен v0.5.0 | mutable/immutable/SST validation; same-key, ABA sequence и flushed-SST conflict tests |
 | I-043 | Между successful transaction conflict validation и WAL append не может вклиниться другой public writer. | обеспечен v0.5.0 | общий `StreamingDatabase::write_gate` охватывает ordinary writes и validate→write transaction path |
@@ -98,3 +98,14 @@
 Новый persisted-протокол или изменение write/recovery path обязаны обновить эту таблицу и добавить автоматическое доказательство соответствующего инварианта. Одной документации недостаточно для статуса **обеспечен**.
 
 I-041–I-047 подтверждены проверками feature head `70bdad2586fb4f2cd9208f584fb5536a692186d1` (CI run `42780867814`: Ubuntu stable, Windows stable, Rust 1.89). Выпуск дополнительно проходит отдельный release gate. Для старых `draft v0.4.0` статус намеренно не повышен автоматически: требуется предметная проверка покрытия каждого инварианта. I-048–I-053 подтверждены тестами в CI run `42787135076` на feature head `f6e96f8de494fb15cd85c9e7894ec973eaf191be` (Ubuntu stable, Windows stable, Rust 1.89). Отдельный release workflow повторяет Linux gate. I-054–I-056 подтверждены feature head `bea0b52ed9ccabcd144b91ad55f7e6130453f2b8` (CI run `42880868115`: Ubuntu stable, Windows stable, Rust 1.89). I-057 подтверждён feature head `04bfd605b961d57447e3b9baed3b177228c60d8b` (CI run `43548913230`, Ubuntu stable, Windows stable и Rust 1.89). I-058–I-062 подтверждены feature head `2f53fbaf72558093870275e1353d27b69f7c97fd` (CI run `43552878243`: Ubuntu stable, Windows stable, Rust 1.89). I-063–I-065 подтверждены feature head `0d86143159ed35b07eaa43e2a789a6d2acefd9db` (CI run `43555440756`: Ubuntu stable, Windows stable, Rust 1.89). I-066–I-068 подтверждены feature head `d3a39c211efb1865fd8dd10b92bdfcb63e97d58e` (CI run `43558647759`: Ubuntu stable, Windows stable, Rust 1.89). I-069–I-071 подтверждены feature head `771f9a0feaf916e2ac9d53544364b60bf5bd6fb7` (CI `43560292687`: Ubuntu stable, Windows stable и Rust 1.89). Stress на 1024 SST помечен `#[ignore]` и стандартным CI не выполнялся. I-072–I-075 подтверждены feature head `78e7025c9807f3d9015819bb30721ab556e69c50` (CI `43562510705`: Ubuntu stable, Windows stable, Rust 1.89, полный Linux performance workload с реальными evictions). I-076–I-079 проверены feature head `3e49c667bf61f76cd2c483f962555d6cf91c972a` (CI `43565530780`, Ubuntu stable, Windows stable, Rust 1.89), включая LOGICAL_ARCHIVE V1 и новый SCAN planning. I-080 требует **фактического** успешного stable release workflow и проверки вложений, один лишь CI этого не подтверждает. В v1.2.0 I-013 дополнен restart-aware journal-proven cleanup; произвольные orphan SST всё ещё не удаляются.
+
+## Инварианты v1.3.0
+
+| ID | Инвариант | Проверка |
+|---|---|---|
+| I-081 | Максимум два coalesced requests, одна maintenance installation. | background_engine_v130 |
+| I-082 | Worker не удерживает public write gate, при hard pressure waiter просыпается при stop/cancel/error. | background_engine_v130 |
+| I-083 | Отмена до install не меняет live topology, не переиспользует reserved numbers. | fault_tests |
+| I-084 | Background failure блокирует admission; fatal WAL/MANIFEST не сбрасывается retry. | fault_tests |
+| I-085 | Streaming merge сохраняет snapshots и user-key groups, ограничивает estimated resident bytes. | background_engine_v130, deep verify |
+| I-086 | Close/drop join worker до освобождения LOCK; read leases продолжают pin. | background_engine_v130 |

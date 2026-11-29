@@ -4,14 +4,14 @@
 
 | Параметр | Состояние | Фактическое действие |
 |---|---|---|
-| `memtable_size` | используется | Ограничивает projected mutable memtable; публичные записи и transaction commit при его достижении делают один synchronous flush/retry |
+| `memtable_size` | используется | Ограничивает projected mutable memtable; публичные записи и transaction commit при его достижении делают один synchronous flush/retry либо ожидание фонового flush и retry |
 | `block_cache_size` | используется | Лимит decoded-block LRU point-read cache, `0` отключает хранение |
 | `table_cache_capacity` | используется частично | LRU лимит resident SST File handles для GET, последующих data blocks streaming scan и compaction inputs одного Database (default 512). Initial metadata validation, SST writers, WAL/MANIFEST/LOCK, deep verify и sibling Column Families — вне pool |
-| `max_background_flushes` | зарезервирован | Фоновые flush workers отсутствуют |
-| `max_background_compactions` | зарезервирован | Фоновые compaction workers отсутствуют |
-| `wal_file_size` | зарезервирован | Не является активным триггером automatic WAL rotation по размеру |
-| `max_compaction_bytes` | используется | Ограничивает входные байты одного synchronous compaction job |
-| `l0_compaction_trigger` / slowdown / stop | используется | Определяет поведение synchronous leveled compaction и write stall |
+| `max_background_flushes` | используется в opt-in | Только значение 1 (одна pending immutable generation); выше отклоняется |
+| `max_background_compactions` | используется в opt-in | Только значение 1 (одна установка, без parallel compaction) |
+| `wal_file_size` | используется в opt-in | Мягкий триггер async flush/rotation после успешного batch |
+| `max_compaction_bytes` | используется | Ограничивает physical input bytes и оценку resident cursor/chunk одного compaction job |
+| `l0_compaction_trigger` / slowdown / stop | используется | Определяет поведение leveled compaction и write stall; в opt-in work планируется worker-ом |
 | `verify_checksums` | используется | Проверка checksum при обычных read paths |
 | `paranoid_checks` | частично зарезервирован | Не заменяет обязательные проверки форматов и инвариантов; не стоит считать его новым strict recovery mode |
 
@@ -20,3 +20,5 @@
 Все параметры сохраняются в публичном `Options` для совместимости API. Не следует заявлять worker concurrency, table-cache residency или bounded total RSS только по наличию соответствующего поля.
 
 Подробнее о cache: [CACHE_AND_PERFORMANCE.md](CACHE_AND_PERFORMANCE.md). Об условиях записи: [WRITE_PATH.md](WRITE_PATH.md). Политика проверок: [VALIDATION.md](VALIDATION.md).
+
+Фоновый режим и отдельный логический I/O rate limit: [BACKGROUND_ENGINE.md](BACKGROUND_ENGINE.md).

@@ -1,8 +1,8 @@
-# Leveled compaction ForgeDB v0.6.1
+# Leveled compaction ForgeDB v1.3.0
 
 ## Scope
 
-ForgeDB v0.4.0 вводит synchronous leveled compaction поверх immutable SSTable V1. L0 допускает overlap; L1+ обязаны быть отсортированы по user-key range и не перекрываться внутри уровня.
+ForgeDB поддерживает synchronous и opt-in background leveled compaction поверх immutable SSTable V1. L0 допускает overlap; L1+ обязаны быть отсортированы по user-key range и не перекрываться внутри уровня.
 
 Compaction является изменением структуры LSM, но не формата SSTable: output tables остаются SSTable V1. Persisted placement L1+ хранится в MANIFEST V2.
 
@@ -30,7 +30,7 @@ Manual `compact_range(start, end)` выполняет flush и принудит�
 
 ## Merge и memory bound
 
-Inputs читаются через проверенный SSTable path. Все bytes compaction учитываются checked arithmetic и ограничиваются `max_compaction_bytes`. Это bounded, но v0.4.0 ещё не является fully streaming merge: выбранный job materialize-ит entries до установленного budget.
+Inputs читаются through pooled SST cursors: один decoded block на source, heap по одному internal key на source. K-way merge обрабатывает версии одного user key и собирает один выходной chunk; готовые SST outputs публикуются вместе. `max_compaction_bytes` ограничивает physical input bytes и оценку retained cursor/index/chunk; builder, metadata, transient allocations и RSS учитываются отдельно.
 
 Internal entries сортируются canonical `InternalKey` comparator:
 
@@ -67,11 +67,11 @@ Tombstone удаляется только когда:
 
 ## Installation protocol
 
-Compaction использует два durable MANIFEST boundary.
+Compaction использует durable reservations и единый installation boundary.
 
 ### 1. Reservation
 
-После формирования output chunks ForgeDB резервирует непрерывный диапазон file numbers через MANIFEST edit, который продвигает `next_file_number` и синхронизируется до создания output SSTables.
+Для каждого готового chunk ForgeDB отдельно резервирует следующий file number через synced MANIFEST edit с продвижением `next_file_number` до создания SST. Это позволяет не удерживать все chunks в памяти.
 
 Crash после reservation не переиспользует номера.
 
@@ -88,7 +88,7 @@ Crash после reservation не переиспользует номера.
 
 ### 3. Atomic installation
 
-Один MANIFEST V2 edit одновременно:
+Перед ним durable retirement journal фиксирует fingerprints inputs вне state mutex. Один MANIFEST V2 edit одновременно:
 
 - удаляет все input file references;
 - добавляет output references в target level;
@@ -109,7 +109,7 @@ Crash до installation оставляет старые inputs authoritative. Cr
 Перед публичными writes проверяется L0 file count.
 
 - при slowdown threshold выполняется bounded sleep вне database state lock;
-- при stop threshold сначала запускается synchronous compaction;
+- при stop threshold legacy open запускает synchronous compaction, background open ждёт снижения pressure worker-ом;
 - если pressure не удалось снизить, write возвращает `Busy` вместо unbounded accumulation.
 
 Reads продолжают использовать immutable VersionSet.
@@ -124,8 +124,10 @@ Reads продолжают использовать immutable VersionSet.
 
 ## Known limitations
 
-- compaction synchronous, без background worker pool;
-- merge bounded, но materialized внутри `max_compaction_bytes`;
+- один opt-in maintenance worker; явная compaction synchronous;
+- streaming k-way merge с estimated resident budget;
 - best-effort cleanup после compaction и restart-aware GC только для journal-proven SST;
-- compaction metrics/statistics появятся вместе с observability milestone;
+- background_stats показывает worker counters; полная observability ещё отсутствует;
 - range tombstones отсутствуют.
+
+Планировщик, очереди, приоритеты и отмена: [BACKGROUND_ENGINE.md](BACKGROUND_ENGINE.md).

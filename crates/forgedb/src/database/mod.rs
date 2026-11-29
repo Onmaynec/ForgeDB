@@ -1,8 +1,10 @@
+mod background;
 mod compaction;
 #[cfg(test)]
 mod fault_tests;
 mod streaming;
 
+pub use background::{BackgroundOptions, BackgroundStats, BackgroundTask};
 pub use streaming::StreamingDatabase;
 
 use std::io::ErrorKind;
@@ -43,7 +45,7 @@ const TEMP_DIRECTORY_NAME: &str = "TEMP";
 
 #[derive(Debug)]
 struct PendingFlush {
-    memtable: MvccMemTable,
+    memtable: Arc<MvccMemTable>,
     old_log_number: u64,
     table_file_number: u64,
 }
@@ -84,11 +86,19 @@ enum FlushWork {
         table_file_number: u64,
     },
     BuildTable {
-        entries: Vec<forgedb_sstable::TableEntry>,
+        memtable: Arc<MvccMemTable>,
+        charged_bytes: u64,
         _work: Option<Lease>,
         old_log_number: u64,
         table_file_number: u64,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BackgroundPressure {
+    flush: bool,
+    pending: bool,
+    l0: usize,
 }
 
 /// Встраиваемая локальная key-value база ForgeDB.
@@ -499,6 +509,13 @@ impl Database {
 
     /// Синхронно переводит immutable memtable в установленный L0 SSTable.
     pub fn flush(&self) -> Result<()> {
+        self.flush_controlled(None)
+    }
+
+    fn flush_controlled(&self, control: Option<&background::Control>) -> Result<()> {
+        if let Some(control) = control {
+            control.check_cancel()?;
+        }
         self.ensure_open()?;
         if self.options.read_only {
             return Err(Error::ReadOnly);
@@ -514,12 +531,26 @@ impl Database {
                 table_file_number,
             } => self.finish_empty_pending(old_log_number, table_file_number, &limits),
             FlushWork::BuildTable {
-                entries,
+                memtable,
+                charged_bytes,
                 _work,
                 old_log_number,
                 table_file_number,
             } => {
                 let _work_lease = _work;
+                // Rotate/freeze before pacing output: foreground writes can
+                // use the new mutable generation during the background wait.
+                // Cancellation here keeps previous WAL + immutable authoritative.
+                if let Some(control) = control
+                    && let Err(error) = control.charge(charged_bytes)
+                {
+                    self.clear_flush_flag()?;
+                    return Err(error);
+                }
+                // Immutable generation is pinned by Arc. Materialize the
+                // builder entries without the database state mutex.
+                let entries = memtable.table_entries();
+                drop(memtable);
                 self.build_and_install_table(
                     &filesystem,
                     &limits,
@@ -640,34 +671,45 @@ impl Database {
             });
         }
         let journal = read_journal(&self.filesystem, &self.directory, self.identity)?;
-        self.classify_gc(&state, &journal)
+        self.classify_gc(
+            state.manifest.next_file_number,
+            &state.version,
+            &state.retired_sstables,
+            &journal,
+            None,
+        )
     }
 
     fn classify_gc(
         &self,
-        state: &DatabaseState,
+        frontier: u64,
+        version: &VersionSet,
+        retired: &[RetiredSstable],
         journal: &crate::retirement_journal::RetirementJournal,
+        control: Option<&background::Control>,
     ) -> Result<GcPlan> {
         let mut plan = GcPlan::default();
         for (&number, expected) in journal {
             let name = sst_file_name(number);
-            if number >= state.manifest.next_file_number {
+            if number >= frontier {
                 return Err(Error::corruption(
                     "retirement journal",
                     "record exceeds allocation frontier",
                 ));
             }
-            if state.version.is_live_file(number) {
+            if version.is_live_file(number) {
                 plan.still_live.push(name);
                 continue;
             }
-            if state
-                .retired_sstables
+            if retired
                 .iter()
                 .any(|entry| entry.file_number == number && entry.reader.upgrade().is_some())
             {
                 plan.deferred.push(name);
                 continue;
+            }
+            if let Some(control) = control {
+                control.charge(expected.size)?;
             }
             match fingerprint(&self.filesystem, &self.directory.join(&name), expected.size) {
                 Ok(Some(actual)) if actual == *expected => plan.eligible.push(name),
@@ -682,58 +724,82 @@ impl Database {
     /// Reclaim only journal-proven non-live SSTs with no pinned reader.
     /// The journal survives restart; unknown or substituted files are preserved.
     pub fn cleanup_obsolete_sstables(&self) -> Result<CleanupReport> {
+        self.cleanup_obsolete_controlled(None)
+    }
+
+    fn cleanup_obsolete_controlled(
+        &self,
+        control: Option<&background::Control>,
+    ) -> Result<CleanupReport> {
         self.ensure_open()?;
         if self.options.read_only {
             return Err(Error::ReadOnly);
         }
-        let mut state = self.lock_state()?;
-        ensure_writer_healthy(&state)?;
-        if state.flush_in_progress {
-            return Err(Error::Busy {
-                reason: "cleanup запрещён во время flush/compaction".to_owned(),
-            });
-        }
-        let mut journal = read_journal(&self.filesystem, &self.directory, self.identity)?;
-        let plan = self.classify_gc(&state, &journal)?;
-        let mut report = CleanupReport {
-            deferred: plan.deferred,
-            failed: plan.blocked,
-            absent: plan.absent,
-            ..CleanupReport::default()
+        // The same maintenance exclusion protects the journal/topology, but
+        // never hold state mutex while hashing/removing retired SSTs.
+        let (frontier, version, retired) = {
+            let mut state = self.lock_state()?;
+            ensure_writer_healthy(&state)?;
+            if state.flush_in_progress {
+                return Err(Error::Busy {
+                    reason: "cleanup запрещён во время flush/compaction".into(),
+                });
+            }
+            state.flush_in_progress = true;
+            (
+                state.manifest.next_file_number,
+                Arc::clone(&state.version),
+                state.retired_sstables.clone(),
+            )
         };
-        for name in plan.eligible {
-            let number = forgedb_sstable::parse_sst_file_name(&name).ok_or_else(|| {
-                Error::corruption("retirement journal", "invalid canonical SST name")
-            })?;
-            if let Err(error) = state.version.evict_cached_table(number) {
-                report
-                    .failed
-                    .push(format!("{name}: cache eviction: {error}"));
-                continue;
+        let result = (|| -> Result<CleanupReport> {
+            let mut journal = read_journal(&self.filesystem, &self.directory, self.identity)?;
+            let plan = self.classify_gc(frontier, &version, &retired, &journal, control)?;
+            if let Some(control) = control {
+                control.check_cancel()?;
             }
-            match self.filesystem.remove_file(&self.directory.join(&name)) {
-                Ok(()) => report.removed.push(name),
-                Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
-                    report.absent.push(name)
+            let mut report = CleanupReport {
+                deferred: plan.deferred,
+                failed: plan.blocked,
+                absent: plan.absent,
+                ..CleanupReport::default()
+            };
+            for name in plan.eligible {
+                let number = forgedb_sstable::parse_sst_file_name(&name).ok_or_else(|| {
+                    Error::corruption("retirement journal", "invalid canonical SST name")
+                })?;
+                if let Err(error) = version.evict_cached_table(number) {
+                    report
+                        .failed
+                        .push(format!("{name}: cache eviction: {error}"));
+                    continue;
                 }
-                Err(error) => report.failed.push(format!("{name}: {error}")),
-            }
-        }
-        // Durably persist absence BEFORE removing evidence. If sync or the
-        // journal replacement fails, the old intent can be safely retried.
-        if !report.removed.is_empty() || !report.absent.is_empty() {
-            self.filesystem.sync_directory(&self.directory)?;
-            for name in report.removed.iter().chain(&report.absent) {
-                if let Some(number) = forgedb_sstable::parse_sst_file_name(name) {
-                    journal.remove(&number);
-                    state
-                        .retired_sstables
-                        .retain(|entry| entry.file_number != number);
+                match self.filesystem.remove_file(&self.directory.join(&name)) {
+                    Ok(()) => report.removed.push(name),
+                    Err(Error::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                        report.absent.push(name)
+                    }
+                    Err(error) => report.failed.push(format!("{name}: {error}")),
                 }
             }
-            write_journal(&self.filesystem, &self.directory, self.identity, &journal)?;
-        }
-        Ok(report)
+            // Durably persist absence BEFORE removing evidence. No cancellation
+            // between unlink and this boundary; old intent remains on error.
+            if !report.removed.is_empty() || !report.absent.is_empty() {
+                self.filesystem.sync_directory(&self.directory)?;
+                for name in report.removed.iter().chain(&report.absent) {
+                    if let Some(number) = forgedb_sstable::parse_sst_file_name(name) {
+                        journal.remove(&number);
+                    }
+                }
+                write_journal(&self.filesystem, &self.directory, self.identity, &journal)?;
+                self.lock_state()?
+                    .retired_sstables
+                    .retain(|entry| journal.contains_key(&entry.file_number));
+            }
+            Ok(report)
+        })();
+        self.clear_flush_flag()?;
+        result
     }
 
     /// Синхронизирует WAL и MANIFEST. При ошибке оставляет writers и LOCK для retry.
@@ -788,6 +854,44 @@ impl Database {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.directory
+    }
+
+    /// Evaluate mutable/WAL soft pressure without I/O. Pending recovery
+    /// work is requested only when not already under maintenance.
+    fn background_pressure(&self) -> Result<BackgroundPressure> {
+        let state = self.lock_state()?;
+        ensure_writer_healthy(&state)?;
+        let pending = state.pending_flush.is_some();
+        let mutable = state.mutable.memory_usage();
+        let soft_limit = self
+            .options
+            .memtable_size
+            .saturating_sub(self.options.memtable_size / 4);
+        let wal_full = state
+            .wal
+            .as_ref()
+            .is_some_and(|writer| writer.bytes_written() >= self.options.wal_file_size);
+        let flush = (pending && !state.flush_in_progress)
+            || (!state.mutable.is_empty() && (mutable >= soft_limit || wal_full));
+        Ok(BackgroundPressure {
+            flush,
+            pending,
+            l0: state.version.level_files(0)?.len(),
+        })
+    }
+
+    fn validate_background_options(options: &Options) -> Result<()> {
+        options.validate()?;
+        if options.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if options.max_background_flushes != 1 || options.max_background_compactions != 1 {
+            return Err(Error::invalid_argument(
+                "max_background_flushes/max_background_compactions",
+                "в v1.3 фоновый режим поддерживает ровно одну flush/compaction установку",
+            ));
+        }
+        Ok(())
     }
 
     fn prepare_flush(&self, filesystem: &ManagedFs, limits: &Limits) -> Result<FlushWork> {
@@ -846,7 +950,7 @@ impl Database {
             );
             let frozen = std::mem::replace(&mut state.mutable, replacement);
             state.pending_flush = Some(PendingFlush {
-                memtable: frozen,
+                memtable: Arc::new(frozen),
                 old_log_number,
                 table_file_number,
             });
@@ -868,7 +972,8 @@ impl Database {
             });
         }
         Ok(FlushWork::BuildTable {
-            entries: pending.memtable.table_entries(),
+            memtable: Arc::clone(&pending.memtable),
+            charged_bytes: pending.memtable.memory_usage() as u64,
             _work: work,
             old_log_number: pending.old_log_number,
             table_file_number: pending.table_file_number,
@@ -883,6 +988,7 @@ impl Database {
     ) -> Result<()> {
         let result = (|| -> Result<()> {
             let mut state = self.lock_state()?;
+            ensure_writer_healthy(&state)?;
             validate_pending(&state, old_log_number, table_file_number)?;
             let edit = VersionEdit {
                 previous_log_number: Some(None),
@@ -956,6 +1062,7 @@ impl Database {
 
         let installation_result = (|| -> Result<()> {
             let mut state = self.lock_state()?;
+            ensure_writer_healthy(&state)?;
             validate_pending(&state, old_log_number, table_file_number)?;
             let next_version = state.version.with_l0(metadata.clone(), reader, limits)?;
             let installation = VersionEdit {
@@ -1077,7 +1184,7 @@ fn recover_previous_wal(
     )?;
     *wal_floor = maximum_sequence(*wal_floor, summary.last_sequence);
     Ok(Some(PendingFlush {
-        memtable: immutable,
+        memtable: Arc::new(immutable),
         old_log_number: previous_log_number,
         table_file_number,
     }))

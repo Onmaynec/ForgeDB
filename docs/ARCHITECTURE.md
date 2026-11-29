@@ -93,7 +93,7 @@ Transaction conflict detection `VersionSet::latest_sequence_after` исполь�
 
 ## Путь записи
 
-Операции `put`, `delete` и `write` направляются в единый borrowed-batch write path. Под mutex выполняются validation, резервирование sequence range, preflight mutable memtable, WAL append и, для `Sync`, синхронизация. Только после успешной WAL boundary изменения публикуются в memtable. Если preflight отклоняет batch из-за `memtable_memory`, публичный wrapper (включая commit после conflict validation) делает один synchronous flush/retry под write gate; oversized batch будет отклонён повторно без частичной публикации.
+Операции `put`, `delete` и `write` направляются в единый borrowed-batch write path. Под mutex выполняются validation, резервирование sequence range, preflight mutable memtable, WAL append и, для `Sync`, синхронизация. Только после успешной WAL boundary изменения публикуются в memtable. Если preflight отклоняет batch из-за `memtable_memory`, публичный wrapper (включая commit после conflict validation) делает один synchronous flush/retry либо ожидает background flush под write gate; oversized batch будет отклонён повторно без частичной публикации.
 
 `DisableWal` допускает потерю неподтверждённого на диске состояния при аварийном завершении. Полный контракт: [WRITE_PATH.md](WRITE_PATH.md) и [DURABILITY.md](DURABILITY.md).
 
@@ -113,7 +113,7 @@ Transaction conflict detection `VersionSet::latest_sequence_after` исполь�
 
 Flush синхронизирует current WAL перед rotation, фиксирует новые номера файлов, создаёт immutable SSTable и публикует новую L0-топологию через synced MANIFEST edit. Recovery различает current и previous WAL поколения.
 
-Leveled compaction выбирает L0→L1 или Ln→Ln+1, строит outputs и публикует их единым MANIFEST edit. До installation authoritative остаются inputs, после durable installation — outputs. Compaction синхронна; её входные SST могут быть удалены best-effort после synced MANIFEST edit только при отсутствии reader references. Ошибки unlink не меняют успешность durable compaction, повторная попытка доступна через явный cleanup. Правила: [COMPACTION.md](COMPACTION.md).
+Leveled compaction выбирает L0→L1 или Ln→Ln+1, строит outputs и публикует их единым MANIFEST edit. До installation authoritative остаются inputs, после durable installation — outputs. В opt-in режиме один worker выполняет compaction/flush вне write gate; её входные SST могут быть удалены best-effort после synced MANIFEST edit только при отсутствии reader references. Ошибки unlink не меняют успешность durable compaction, повторная попытка доступна через явный cleanup. Правила: [COMPACTION.md](COMPACTION.md).
 
 ## Persisted-файлы
 
@@ -133,9 +133,11 @@ Reader отклоняет неизвестные future versions. Writable open 
 
 - один public write gate и эксклюзивный process lock; shared read-only opens не поддерживаются;
 - optimistic transactions предоставляют snapshot isolation, но не serializable isolation;
-- compaction synchronous, её merge ограничен memory budget, но ещё не fully streaming;
-- synchronous auto-flush/retry не заменяет фоновые flush workers;
+- compaction streaming k-way merge, one opt-in maintenance worker;
+- automatic soft-pressure flush в opt-in; ручные операции synchronous;
 - reverse iterator и range tombstones отсутствуют;
 - best-effort retired SST cleanup после compaction и restart-aware GC через durable retirement journal; unproven orphan SST не удаляются;
-- `table_cache_capacity` ограничивает resident SST read pool; общая FD квота не реализована, параметры background jobs зарезервированы;
+- `table_cache_capacity` ограничивает resident SST read pool; opt-in ResourceGovernor охватывает participating opens; один background slot на writable DB;
 - backup, unknown и user files normal recovery не удаляет.
+
+Подробности фонового режима: [BACKGROUND_ENGINE.md](BACKGROUND_ENGINE.md).

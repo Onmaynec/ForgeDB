@@ -19,7 +19,7 @@ pub struct Options {
     pub max_batch_operations: usize,
     /// Максимальный объём mutable memtable до отклонения новых записей.
     pub memtable_size: usize,
-    /// Зарезервировано для будущей WAL rotation policy; сейчас не является порогом авто-ротации.
+    /// Мягкий порог WAL rotation в open_background; обычный open сохраняет прежнее поведение.
     pub wal_file_size: u64,
     /// Целевой размер SSTable.
     pub target_sst_size: u64,
@@ -50,9 +50,9 @@ pub struct Options {
     pub level1_target_size: u64,
     /// Множитель размера между уровнями.
     pub level_size_multiplier: u64,
-    /// Зарезервировано: сейчас flush синхронен, фонового worker pool нет.
+    /// В open_background поддерживается только 1: одна immutable memtable и один maintenance slot.
     pub max_background_flushes: usize,
-    /// Зарезервировано: сейчас compaction синхронна, фонового worker pool нет.
+    /// В open_background поддерживается только 1: параллельные installations пока запрещены.
     pub max_background_compactions: usize,
     /// Максимальный объём данных одной compaction.
     pub max_compaction_bytes: u64,

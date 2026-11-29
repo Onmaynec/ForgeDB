@@ -1,3 +1,4 @@
+use super::background::BackgroundOwner;
 use super::*;
 
 /// Публичный Database wrapper с block-at-a-time SSTable scan и единым public write gate.
@@ -5,6 +6,7 @@ use super::*;
 pub struct StreamingDatabase {
     pub(super) inner: Arc<Database>,
     write_gate: Arc<Mutex<()>>,
+    pub(super) background: Option<Arc<BackgroundOwner>>,
 }
 
 impl StreamingDatabase {
@@ -13,6 +15,7 @@ impl StreamingDatabase {
         Self {
             inner: Arc::new(inner),
             write_gate: Arc::new(Mutex::new(())),
+            background: None,
         }
     }
 
@@ -21,6 +24,7 @@ impl StreamingDatabase {
         Database::open(path, options).map(|inner| Self {
             inner: Arc::new(inner),
             write_gate: Arc::new(Mutex::new(())),
+            background: None,
         })
     }
 
@@ -33,7 +37,91 @@ impl StreamingDatabase {
         Database::open_with_resources(path, options, Some(resources)).map(|inner| Self {
             inner: Arc::new(inner),
             write_gate: Arc::new(Mutex::new(())),
+            background: None,
         })
+    }
+
+    /// Открывает writable базу с одним фоновым maintenance worker.
+    /// Старый Database::open остаётся синхронным; persisted форматы не меняются.
+    pub fn open_background(
+        path: impl AsRef<Path>,
+        options: Options,
+        background: BackgroundOptions,
+    ) -> Result<Self> {
+        Database::validate_background_options(&options)?;
+        Self::with_background(Database::open(path, options)?, background)
+    }
+
+    /// Фоновый режим с общим ResourceGovernor.
+    pub fn open_background_with_resources(
+        path: impl AsRef<Path>,
+        options: Options,
+        resources: Arc<ResourceGovernor>,
+        background: BackgroundOptions,
+    ) -> Result<Self> {
+        Database::validate_background_options(&options)?;
+        Self::with_background(
+            Database::open_with_resources(path, options, Some(resources))?,
+            background,
+        )
+    }
+
+    pub(super) fn with_background(inner: Database, options: BackgroundOptions) -> Result<Self> {
+        let inner = Arc::new(inner);
+        let background = BackgroundOwner::start(Arc::clone(&inner), options)?;
+        Ok(Self {
+            inner,
+            write_gate: Arc::new(Mutex::new(())),
+            background: Some(background),
+        })
+    }
+
+    /// None для обычного синхронного open; метрики доступны и после close.
+    #[must_use]
+    pub fn background_stats(&self) -> Option<BackgroundStats> {
+        self.background.as_ref().map(|owner| owner.control.stats())
+    }
+
+    fn require_background(&self) -> Result<&BackgroundOwner> {
+        self.background
+            .as_deref()
+            .ok_or_else(|| Error::invalid_argument("background", "фоновый режим не включён"))
+    }
+
+    /// Coalesced asynchronous flush request; подтверждение не означает SST installation.
+    pub fn request_background_flush(&self) -> Result<()> {
+        let _guard = self.lock_write_gate()?;
+        self.inner.ensure_open()?;
+        let owner = self.require_background()?;
+        owner.control.ensure_healthy()?;
+        owner.control.request(true, true);
+        Ok(())
+    }
+
+    /// Ждёт завершения уже запрошенной работы, не форсируя flush малой memtable.
+    pub fn wait_for_background(&self) -> Result<()> {
+        let _guard = self.lock_write_gate()?;
+        self.inner.ensure_open()?;
+        self.require_background()?.control.wait_idle()
+    }
+
+    /// Отменяет очередь и ожидает безопасной границы выполняемой задачи.
+    /// После возврата новые записи снова могут планировать обслуживание.
+    pub fn cancel_background(&self) -> Result<()> {
+        self.inner.ensure_open()?;
+        let owner = self.require_background()?;
+        // Wake a writer already waiting for throttled maintenance before
+        // acquiring the writer gate; cancellation must not wait for it.
+        owner.control.pause(false);
+        let _guard = self.lock_write_gate()?;
+        owner.control.cancel_pending()
+    }
+
+    /// Повторяет recoverable фоновую ошибку. Fatal WAL/MANIFEST state не сбрасывается.
+    pub fn retry_background(&self) -> Result<()> {
+        let _guard = self.lock_write_gate()?;
+        self.inner.ensure_open()?;
+        self.require_background()?.control.retry(&self.inner)
     }
 
     /// Возвращает общий governor, если он был подключён при open.
@@ -73,16 +161,26 @@ impl StreamingDatabase {
     /// Один synchronous flush/retry только при исчерпании бюджета mutable memtable.
     /// Первый отказ происходит до WAL append, поэтому batch не применяется частично.
     fn retry_after_memtable_full(&self, mut operation: impl FnMut() -> Result<()>) -> Result<()> {
-        match operation() {
+        let result = match operation() {
             Err(Error::ResourceLimit {
                 resource: "memtable_memory" | "shared_memtable_bytes",
                 ..
             }) => {
-                self.flush()?;
+                if let Some(owner) = &self.background {
+                    owner.control.wait_flush()?;
+                } else {
+                    self.flush()?;
+                }
                 operation()
             }
             result => result,
+        };
+        if result.is_ok()
+            && let Some(owner) = &self.background
+        {
+            owner.request_after_write(&self.inner);
         }
+        result
     }
 
     /// Возвращает latest visible value.
@@ -199,8 +297,26 @@ impl StreamingDatabase {
     /// Синхронно переводит immutable memtable в установленный L0 SSTable и при необходимости
     /// выполняет synchronous leveled compaction до снижения compaction pressure.
     pub fn flush(&self) -> Result<()> {
+        self.inner.ensure_open()?;
+        if let Some(owner) = &self.background {
+            let _write_guard = self.lock_write_gate()?;
+            owner.control.ensure_healthy()?;
+            let _maintenance = owner.lock_maintenance()?;
+            self.flush_barrier()?;
+            self.compact_if_needed()
+        } else {
+            self.inner.flush()?;
+            self.compact_if_needed()
+        }
+    }
+
+    pub(super) fn flush_barrier(&self) -> Result<()> {
+        let pending = self.inner.lock_state()?.pending_flush.is_some();
         self.inner.flush()?;
-        self.compact_if_needed()
+        if pending {
+            self.inner.flush()?;
+        }
+        Ok(())
     }
 
     /// Возвращает неразрушающий file inventory.
@@ -227,21 +343,42 @@ impl StreamingDatabase {
     /// Explicit synchronous MANIFEST V2 checkpoint, preserving old WAL/SST files.
     pub fn checkpoint_manifest(&self) -> Result<u64> {
         let _write_guard = self.lock_write_gate()?;
+        let _maintenance = self
+            .background
+            .as_ref()
+            .map(|owner| owner.lock_maintenance())
+            .transpose()?;
         self.inner.checkpoint_manifest()
     }
 
     /// Non-destructive plan for restart-safe journal-proven GC.
     pub fn gc_plan(&self) -> Result<crate::GcPlan> {
+        let _maintenance = self
+            .background
+            .as_ref()
+            .map(|owner| owner.lock_maintenance())
+            .transpose()?;
         self.inner.gc_plan()
     }
 
     /// Безопасно убирает выведенные из MANIFEST SST после освобождения readers.
     pub fn cleanup_obsolete_sstables(&self) -> Result<crate::CleanupReport> {
-        self.inner.cleanup_obsolete_sstables()
+        if let Some(owner) = &self.background {
+            let _write_guard = self.lock_write_gate()?;
+            let _maintenance = owner.lock_maintenance()?;
+            self.inner.cleanup_obsolete_sstables()
+        } else {
+            self.inner.cleanup_obsolete_sstables()
+        }
     }
 
     /// Синхронизирует writers и закрывает API; активные чтения сохраняют LOCK.
     pub fn close(&self) -> Result<()> {
+        if let Some(owner) = &self.background {
+            // Stop admission and wake hard-pressure writers first, or a
+            // throttled job could hold a waiter on the public gate indefinitely.
+            owner.stop()?;
+        }
         let _write_guard = self.lock_write_gate()?;
         self.inner.close()
     }
@@ -262,6 +399,7 @@ impl StreamingDatabase {
         Self {
             inner: Arc::clone(&self.inner),
             write_gate: Arc::clone(&self.write_gate),
+            background: self.background.clone(),
         }
     }
 
@@ -357,7 +495,7 @@ impl StreamingDatabase {
         self.retry_after_memtable_full(|| self.inner.write_ref(&batch, write_options))
     }
 
-    fn lock_write_gate(&self) -> Result<MutexGuard<'_, ()>> {
+    pub(super) fn lock_write_gate(&self) -> Result<MutexGuard<'_, ()>> {
         self.write_gate
             .lock()
             .map_err(|_| Error::InternalInvariant {

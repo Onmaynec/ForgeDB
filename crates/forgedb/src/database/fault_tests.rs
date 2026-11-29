@@ -383,3 +383,226 @@ fn directory_sync_failure_after_unlink_retains_journal_until_retry() -> Result<(
     assert_eq!(db.get(b"key")?, Some(b"new".to_vec()));
     db.close()
 }
+
+#[test]
+fn background_flush_failure_is_reported_and_retry_preserves_previous_wal() -> Result<()> {
+    let dir = Directory::new()?;
+    let faults = Arc::new(Faults::default());
+    let db = StreamingDatabase::with_background(
+        Database::open_with_filesystem(
+            &dir.0,
+            options(),
+            ManagedFs(None, Some(Arc::clone(&faults))),
+        )?,
+        BackgroundOptions::default(),
+    )?;
+    db.wait_for_background()?;
+    db.put(b"confirmed", b"yes", WriteOptions::sync())?;
+    faults.arm(
+        Op::Rename,
+        "SST-",
+        0,
+        Action::Fail(ErrorKind::PermissionDenied),
+    );
+    db.request_background_flush()?;
+    assert!(matches!(
+        db.wait_for_background(),
+        Err(Error::BackgroundFailure { .. })
+    ));
+    let stats = db.background_stats().unwrap_or_default();
+    assert_eq!(stats.failures, 1);
+    assert!(stats.last_error.is_some());
+    assert_eq!(db.get(b"confirmed")?, Some(b"yes".to_vec()));
+    assert!(matches!(
+        db.put(b"refused", b"no", WriteOptions::sync()),
+        Err(Error::BackgroundFailure { .. })
+    ));
+    db.retry_background()?;
+    db.wait_for_background()?;
+    assert!(
+        db.background_stats()
+            .unwrap_or_default()
+            .last_error
+            .is_none()
+    );
+    db.put(b"after", b"yes", WriteOptions::sync())?;
+    db.close()?;
+    drop(db);
+    let db = StreamingDatabase::open(&dir.0, options())?;
+    assert_eq!(db.get(b"confirmed")?, Some(b"yes".to_vec()));
+    assert_eq!(db.get(b"refused")?, None);
+    assert_eq!(db.get(b"after")?, Some(b"yes".to_vec()));
+    db.close()
+}
+
+#[test]
+fn background_fatal_manifest_sync_cannot_be_cleared_by_retry() -> Result<()> {
+    let dir = Directory::new()?;
+    let faults = Arc::new(Faults::default());
+    let db = StreamingDatabase::with_background(
+        Database::open_with_filesystem(
+            &dir.0,
+            options(),
+            ManagedFs(None, Some(Arc::clone(&faults))),
+        )?,
+        BackgroundOptions::default(),
+    )?;
+    db.wait_for_background()?;
+    db.put(b"confirmed", b"yes", WriteOptions::sync())?;
+    faults.arm(Op::Sync, "MANIFEST-", 0, Action::Fail(ErrorKind::Other));
+    db.request_background_flush()?;
+    assert!(matches!(
+        db.wait_for_background(),
+        Err(Error::BackgroundFailure { .. })
+    ));
+    assert!(matches!(
+        db.retry_background(),
+        Err(Error::BackgroundFailure { .. })
+    ));
+    assert_eq!(db.get(b"confirmed")?, Some(b"yes".to_vec()));
+    db.close()?;
+    drop(db);
+    let db = StreamingDatabase::open(&dir.0, options())?;
+    assert_eq!(db.get(b"confirmed")?, Some(b"yes".to_vec()));
+    db.close()
+}
+
+#[test]
+fn background_cancellation_after_output_and_retirement_intent_preserves_live_inputs() -> Result<()>
+{
+    let dir = Directory::new()?;
+    let opts = Options {
+        l0_compaction_trigger: 3,
+        ..options()
+    };
+    let db =
+        StreamingDatabase::open_background(&dir.0, opts.clone(), BackgroundOptions::default())?;
+    db.wait_for_background()?;
+    for revision in 0..2_u8 {
+        db.put(b"key", vec![revision; 256], WriteOptions::sync())?;
+        db.request_background_flush()?;
+        db.wait_for_background()?;
+    }
+    let owner = db
+        .background
+        .as_ref()
+        .ok_or_else(|| Error::invalid_argument("background", "worker missing"))?;
+    owner.control.test_pause_before_install();
+    db.put(b"key", vec![2; 256], WriteOptions::sync())?;
+    db.request_background_flush()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !owner.control.test_install_reached() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "compaction did not reach installation hook"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let before = db.file_inventory()?;
+    assert_eq!(before.live_sst.len(), 3);
+    assert!(!before.orphan_sst.is_empty());
+    db.put(b"foreground", b"yes", WriteOptions::sync())?;
+    db.cancel_background()?;
+    let after = db.file_inventory()?;
+    assert_eq!(after.live_sst, before.live_sst);
+    assert_eq!(after.orphan_sst, before.orphan_sst);
+    let plan = db.gc_plan()?;
+    assert_eq!(plan.still_live.len(), 3);
+    assert!(plan.eligible.is_empty());
+    assert_eq!(db.get(b"key")?, Some(vec![2; 256]));
+    assert_eq!(db.get(b"foreground")?, Some(b"yes".to_vec()));
+    db.close()?;
+    drop(db);
+    let reopened = StreamingDatabase::open_background(&dir.0, opts, BackgroundOptions::default())?;
+    reopened.wait_for_background()?;
+    assert_eq!(reopened.get(b"key")?, Some(vec![2; 256]));
+    assert_eq!(reopened.get(b"foreground")?, Some(b"yes".to_vec()));
+    assert!(
+        reopened
+            .file_inventory()?
+            .orphan_sst
+            .iter()
+            .any(|name| before.orphan_sst.contains(name))
+    );
+    reopened.verify(VerifyOptions::deep())?;
+    reopened.close()
+}
+
+#[test]
+fn background_worker_abrupt_process_exit_at_durable_boundaries() -> Result<()> {
+    const STAGE: &str = "FORGEDB_BG_FAULT_STAGE";
+    const PATH: &str = "FORGEDB_BG_FAULT_PATH";
+    let opts = Options {
+        l0_compaction_trigger: 3,
+        ..options()
+    };
+    if let Ok(stage) = std::env::var(STAGE) {
+        let path = PathBuf::from(
+            std::env::var_os(PATH)
+                .ok_or_else(|| Error::invalid_argument(PATH, "test path missing"))?,
+        );
+        let faults = Arc::new(Faults::default());
+        let inner = Database::open_with_filesystem(
+            &path,
+            opts,
+            ManagedFs(None, Some(Arc::clone(&faults))),
+        )?;
+        match stage.as_str() {
+            "rotation" => faults.arm(Op::Sync, "MANIFEST-", 0, Action::ExitAfter),
+            "output" => faults.arm(Op::Rename, "SST-", 0, Action::ExitAfter),
+            "install" => faults.arm(Op::Sync, "MANIFEST-", 1, Action::ExitAfter),
+            _ => return Err(Error::invalid_argument(STAGE, stage)),
+        }
+        let db = StreamingDatabase::with_background(inner, BackgroundOptions::default())?;
+        if stage == "rotation" {
+            db.request_background_flush()?;
+        }
+        db.wait_for_background()?;
+        return Err(Error::corruption(
+            "background fault test",
+            "worker did not reach fault boundary",
+        ));
+    }
+    for stage in ["rotation", "output", "install"] {
+        let directory = Directory::new()?;
+        let db = StreamingDatabase::open(&directory.0, options())?;
+        db.put(b"confirmed", b"yes", WriteOptions::sync())?;
+        if stage != "rotation" {
+            db.flush()?;
+            for version in 1..3_u8 {
+                db.put(b"confirmed", vec![version], WriteOptions::sync())?;
+                db.flush()?;
+            }
+        }
+        db.close()?;
+        drop(db);
+        let executable =
+            std::env::current_exe().map_err(|e| Error::io("background_test_exe", None, e))?;
+        let status = Command::new(executable)
+            .arg("--exact")
+            .arg("database::fault_tests::background_worker_abrupt_process_exit_at_durable_boundaries")
+            .env(STAGE, stage).env(PATH, &directory.0).status()
+            .map_err(|e| Error::io("background_test_child", None, e))?;
+        assert_eq!(status.code(), Some(91), "stage {stage}");
+        let db = StreamingDatabase::open(&directory.0, opts.clone())?;
+        assert_eq!(
+            db.get(b"confirmed")?,
+            Some(if stage == "rotation" {
+                b"yes".to_vec()
+            } else {
+                vec![2]
+            })
+        );
+        if stage == "output" {
+            assert_eq!(db.file_inventory()?.live_sst.len(), 3);
+            assert!(!db.file_inventory()?.orphan_sst.is_empty());
+        }
+        if stage == "install" {
+            assert!(!db.gc_plan()?.eligible.is_empty());
+        }
+        db.verify(VerifyOptions::deep())?;
+        db.flush()?;
+        db.close()?;
+    }
+    Ok(())
+}

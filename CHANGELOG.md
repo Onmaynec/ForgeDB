@@ -4,6 +4,18 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
+## [1.3.0] — 2026-11-29
+
+### Background Engine
+
+- Additive opt-in background API: один worker на writable DB, два coalesced jobs, soft memtable/WAL rotation, L0 priority и hard-pressure backpressure.
+- Streaming k-way compaction, snapshot-aware retention, bounded estimated residency и durable per-output reservations.
+- Кооперативная отмена до MANIFEST installation, journal-proven GC hashing без DB state mutex, graceful join перед close/drop.
+- Логический I/O pacing, метрики queue/running/stalls/failures/cancelled; recoverable retry, fatal ошибки не сбрасываются.
+- Регрессии concurrent writes, snapshots, resource governor, fault injection; benchmark P95/P99 v1.0.0/current sync/background; CI compatibility v1.0.0–v1.2.0.
+
+Форматы и существующие API не меняются. Прежние open остаются synchronous. Один maintenance slot, без parallel compaction и точного device bandwidth лимита.
+
 ## [1.2.0] — 2026-11-29
 
 ### Durability & Recovery

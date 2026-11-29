@@ -23,7 +23,7 @@ pub struct ResourceLimits {
     pub table_metadata_bytes: usize,
     /// Estimated retained scan state and decoded blocks.
     pub iterator_bytes: usize,
-    /// Admission budget for synchronous flush/compaction/verification work.
+    /// Admission budget for synchronous and background flush/compaction/verification work.
     pub maintenance_bytes: usize,
 }
 

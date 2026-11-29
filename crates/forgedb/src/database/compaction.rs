@@ -1,4 +1,11 @@
+use super::background::Control;
 use super::*;
+use crate::entry_cursor::EntryCursor;
+use crate::sst_entry_cursor::SstEntryCursor;
+use forgedb_core::{InternalKey, ValueType};
+use forgedb_sstable::TableEntry;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 #[derive(Clone, Debug)]
 struct CompactionPlan {
@@ -22,6 +29,17 @@ impl CompactionPlan {
 
 impl Database {
     fn compact_once(&self, start: Option<&[u8]>, end: Option<&[u8]>, force: bool) -> Result<bool> {
+        self.compact_once_controlled(start, end, force, None)
+    }
+
+    pub(super) fn compact_once_controlled(
+        &self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        force: bool,
+        control: Option<&Control>,
+    ) -> Result<bool> {
+        check_cancel(control)?;
         self.ensure_open()?;
         if self.options.read_only {
             return Err(Error::ReadOnly);
@@ -62,11 +80,12 @@ impl Database {
                     observed: input_bytes,
                 });
             }
+            let oldest_snapshot = self.snapshots.oldest_active_sequence()?;
             state.flush_in_progress = true;
-            (plan, self.snapshots.oldest_active_sequence()?)
+            (plan, oldest_snapshot)
         };
 
-        let result = self.execute_compaction(&plan, oldest_snapshot, &limits);
+        let result = self.execute_compaction(&plan, oldest_snapshot, &limits, control);
         if result.is_err() {
             self.clear_flush_flag()?;
         }
@@ -78,138 +97,141 @@ impl Database {
         plan: &CompactionPlan,
         oldest_snapshot: Option<SequenceNumber>,
         limits: &Limits,
+        control: Option<&Control>,
     ) -> Result<()> {
         let _work = reserve(
             self.filesystem.0.as_ref().map(|r| &r.maintenance),
             usize::try_from(self.options.max_compaction_bytes).unwrap_or(usize::MAX),
         )?;
-        let mut entries = Vec::<forgedb_sstable::TableEntry>::new();
-        let mut resident_bytes = 0_u64;
+        let filesystem = self.filesystem.clone();
+        let pool = self.lock_state()?.version.handle_pool();
+        let temporary_directory = self.directory.join(TEMP_DIRECTORY_NAME);
+        let mut cursors = Vec::with_capacity(plan.inputs.len());
+        let mut cursor_bytes = 0_u64;
         for (_, table) in &plan.inputs {
-            let pool = self.lock_state()?.version.handle_pool();
-            let table_entries = table_scan::read_entries_pooled(
+            charge(control, table.metadata().file_size)?;
+            let cursor = SstEntryCursor::open_pooled(
                 table.path(),
                 self.identity,
                 table.metadata(),
                 limits,
                 self.options.max_compaction_bytes,
                 self.options.verify_checksums,
-                pool,
-                &self.filesystem,
+                Arc::clone(&pool),
+                &filesystem,
             )?;
-            for entry in table_entries {
-                resident_bytes = resident_bytes
-                    .checked_add(estimated_entry_bytes(&entry)?)
-                    .ok_or(Error::ResourceLimit {
-                        resource: "compaction_resident_bytes",
-                        limit: self.options.max_compaction_bytes,
-                        observed: u64::MAX,
-                    })?;
-                if resident_bytes > self.options.max_compaction_bytes {
-                    return Err(Error::ResourceLimit {
-                        resource: "compaction_resident_bytes",
-                        limit: self.options.max_compaction_bytes,
-                        observed: resident_bytes,
-                    });
-                }
-                entries.push(entry);
-            }
-        }
-        entries.sort_by(|left, right| left.internal_key.cmp(&right.internal_key));
-        if entries
-            .windows(2)
-            .any(|pair| pair[0].internal_key == pair[1].internal_key)
-        {
-            return Err(Error::corruption(
-                "compaction merge",
-                "duplicate internal key обнаружен между input SSTables",
-            ));
+            cursor_bytes = cursor_bytes.saturating_add(cursor.merge_resident_bytes());
+            check_merge_budget(cursor_bytes, self.options.max_compaction_bytes, control)?;
+            cursors.push(cursor);
         }
 
-        let chunks = build_compaction_chunks(
-            entries,
+        let mut outputs = Vec::<(forgedb_sstable::TableMeta, TableReader)>::new();
+        merge_chunks(
+            &mut cursors,
             oldest_snapshot,
             plan.bottommost,
             self.options.target_sst_size,
-        )?;
-        let output_count = u64::try_from(chunks.len()).map_err(|_| Error::ResourceLimit {
-            resource: "compaction_output_count",
-            limit: u64::MAX,
-            observed: u64::MAX,
-        })?;
-
-        // File numbers резервируются durable MANIFEST edit до создания outputs. После crash
-        // эти номера не переиспользуются, а успевшие появиться SST остаются unreferenced orphan.
-        let first_file_number = {
-            let mut state = self.lock_state()?;
-            validate_compaction_inputs(&state, plan)?;
-            let first = state.manifest.next_file_number;
-            if output_count != 0 {
-                let next = first
-                    .checked_add(output_count)
-                    .ok_or(Error::ResourceLimit {
+            self.options.max_compaction_bytes,
+            control,
+            |chunk, bytes| {
+                charge(control, bytes)?;
+                // Reserve each output before creating it. Existing outputs
+                // remain orphans on cancellation/failure until full install.
+                let file_number = {
+                    let mut state = self.lock_state()?;
+                    ensure_writer_healthy(&state)?;
+                    validate_compaction_inputs(&state, plan)?;
+                    check_cancel(control)?;
+                    let number = state.manifest.next_file_number;
+                    let next = number.checked_add(1).ok_or(Error::ResourceLimit {
                         resource: "file_number",
                         limit: u64::MAX,
                         observed: u64::MAX,
                     })?;
-                let last_sequence = state.last_sequence;
-                let reservation = VersionEdit {
-                    next_file_number: Some(next),
-                    last_sequence: Some(last_sequence),
-                    ..VersionEdit::default()
+                    let reservation = VersionEdit {
+                        next_file_number: Some(next),
+                        last_sequence: Some(state.last_sequence),
+                        ..VersionEdit::default()
+                    };
+                    append_manifest_edit(&mut state, &reservation, limits)?;
+                    number
                 };
-                append_manifest_edit(&mut state, &reservation, limits)?;
-            }
-            first
-        };
-
-        let filesystem = self.filesystem.clone();
-        let temporary_directory = self.directory.join(TEMP_DIRECTORY_NAME);
-        let mut outputs = Vec::<(forgedb_sstable::TableMeta, TableReader)>::new();
-        for (index, chunk) in chunks.iter().enumerate() {
-            let offset = u64::try_from(index).map_err(|_| Error::ResourceLimit {
-                resource: "compaction_output_index",
-                limit: u64::MAX,
-                observed: u64::MAX,
-            })?;
-            let file_number =
-                first_file_number
-                    .checked_add(offset)
-                    .ok_or(Error::ResourceLimit {
-                        resource: "file_number",
-                        limit: u64::MAX,
-                        observed: u64::MAX,
-                    })?;
-            let metadata = build_table(
-                &filesystem,
-                TableBuildRequest::new(
+                let path = self.directory.join(sst_file_name(file_number));
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => {
+                        return Err(Error::corruption(
+                            "compaction output",
+                            "reserved SST path already exists",
+                        ));
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return Err(Error::io("stat_compaction_output", Some(path), error));
+                    }
+                }
+                let metadata = build_table(
+                    &filesystem,
+                    TableBuildRequest::new(
+                        &self.directory,
+                        &temporary_directory,
+                        self.identity,
+                        file_number,
+                        chunk,
+                        limits,
+                        TableBuildOptions {
+                            data_block_size: self.options.data_block_size,
+                            restart_interval: self.options.restart_interval,
+                            bloom_bits_per_key: self.options.bloom_bits_per_key,
+                        },
+                    ),
+                )?;
+                let reader = TableReader::open(
+                    &filesystem,
                     &self.directory,
-                    &temporary_directory,
                     self.identity,
-                    file_number,
-                    chunk,
+                    &metadata,
                     limits,
-                    TableBuildOptions {
-                        data_block_size: self.options.data_block_size,
-                        restart_interval: self.options.restart_interval,
-                        bloom_bits_per_key: self.options.bloom_bits_per_key,
-                    },
-                ),
-            )?;
-            let reader = TableReader::open(
-                &filesystem,
-                &self.directory,
-                self.identity,
-                &metadata,
-                limits,
-                self.options.max_compaction_bytes,
-            )?;
-            let pool = self.lock_state()?.version.handle_pool();
-            outputs.push((metadata, reader.with_native_pool(pool)?));
+                    self.options.max_compaction_bytes,
+                )?;
+                outputs.push((metadata, reader.with_native_pool(Arc::clone(&pool))?));
+                Ok(())
+            },
+        )?;
+        drop(cursors);
+        check_cancel(control)?;
+
+        // Durable intent before installation. The whole-file fingerprint I/O
+        // deliberately occurs OUTSIDE the state mutex: foreground writes can
+        // proceed. flush_in_progress excludes another maintenance operation.
+        let mut journal = read_journal(&filesystem, &self.directory, self.identity)?;
+        for (_, table) in &plan.inputs {
+            let metadata = table.metadata();
+            charge(control, metadata.file_size)?;
+            let proof = fingerprint(&filesystem, table.path(), metadata.file_size)?
+                .ok_or_else(|| Error::corruption("compaction retirement", "live input missing"))?;
+            if journal
+                .get(&metadata.file_number)
+                .is_some_and(|old| *old != proof)
+            {
+                return Err(Error::corruption(
+                    "compaction retirement",
+                    "input fingerprint changed",
+                ));
+            }
+            journal.insert(metadata.file_number, proof);
+        }
+        check_cancel(control)?;
+        write_journal(&filesystem, &self.directory, self.identity, &journal)?;
+        #[cfg(test)]
+        if let Some(control) = control {
+            control.test_before_install()?;
         }
 
         let mut state = self.lock_state()?;
+        ensure_writer_healthy(&state)?;
         validate_compaction_inputs(&state, plan)?;
+        // Cancellation is cooperative until entry into the atomic durable edit.
+        check_cancel(control)?;
         let deleted = plan
             .inputs
             .iter()
@@ -256,25 +278,7 @@ impl Database {
                 )?);
         }
 
-        // Persist provenance before the installation edit. A crash before
-        // installation leaves these inputs live and therefore ineligible for GC.
-        let mut journal = read_journal(&filesystem, &self.directory, self.identity)?;
-        for (_, table) in &plan.inputs {
-            let metadata = table.metadata();
-            let proof = fingerprint(&filesystem, table.path(), metadata.file_size)?
-                .ok_or_else(|| Error::corruption("compaction retirement", "live input missing"))?;
-            if journal
-                .get(&metadata.file_number)
-                .is_some_and(|old| *old != proof)
-            {
-                return Err(Error::corruption(
-                    "compaction retirement",
-                    "input fingerprint changed",
-                ));
-            }
-            journal.insert(metadata.file_number, proof);
-        }
-        write_journal(&filesystem, &self.directory, self.identity, &journal)?;
+        check_cancel(control)?;
         append_manifest_edit(&mut state, &edit, limits)?;
 
         // Только synced MANIFEST deletions ставим в очередь cleanup.
@@ -295,7 +299,7 @@ impl Database {
         Ok(())
     }
 
-    fn l0_file_count(&self) -> Result<usize> {
+    pub(super) fn l0_file_count(&self) -> Result<usize> {
         let state = self.lock_state()?;
         Ok(state.version.level_files(0)?.len())
     }
@@ -307,10 +311,21 @@ impl StreamingDatabase {
     /// `None, None` означает полный keyspace. Перед compaction выполняется flush,
     /// поэтому committed mutable state участвует в compaction.
     pub fn compact_range(&self, start: Option<&[u8]>, end: Option<&[u8]>) -> Result<()> {
-        self.inner.flush()?;
-        while self.inner.compact_once(start, end, true)? {}
-        self.try_cleanup_retired();
-        Ok(())
+        self.inner.ensure_open()?;
+        if let Some(owner) = &self.background {
+            let _write_guard = self.lock_write_gate()?;
+            owner.control.ensure_healthy()?;
+            let _maintenance = owner.lock_maintenance()?;
+            self.flush_barrier()?;
+            while self.inner.compact_once(start, end, true)? {}
+            self.try_cleanup_retired();
+            Ok(())
+        } else {
+            self.inner.flush()?;
+            while self.inner.compact_once(start, end, true)? {}
+            self.try_cleanup_retired();
+            Ok(())
+        }
     }
 
     pub(super) fn compact_if_needed(&self) -> Result<()> {
@@ -327,8 +342,15 @@ impl StreamingDatabase {
     }
 
     pub(super) fn apply_write_stall(&self) -> Result<()> {
+        self.inner.ensure_open()?;
+        if let Some(owner) = &self.background {
+            owner.control.ensure_healthy()?;
+        }
         let l0_files = self.inner.l0_file_count()?;
         if l0_files >= self.inner.options.l0_stop_trigger {
+            if let Some(owner) = &self.background {
+                return owner.control.stall_compaction(&self.inner);
+            }
             self.compact_if_needed()?;
             let remaining = self.inner.l0_file_count()?;
             if remaining >= self.inner.options.l0_stop_trigger {
@@ -342,6 +364,9 @@ impl StreamingDatabase {
             return Ok(());
         }
         if l0_files >= self.inner.options.l0_slowdown_trigger {
+            if let Some(owner) = &self.background {
+                owner.control.request(false, true);
+            }
             let excess = l0_files
                 .saturating_sub(self.inner.options.l0_slowdown_trigger)
                 .saturating_add(1);
@@ -500,107 +525,160 @@ fn table_intersects(
     after_start && before_end
 }
 
-fn build_compaction_chunks(
-    entries: Vec<forgedb_sstable::TableEntry>,
-    oldest_snapshot: Option<SequenceNumber>,
-    bottommost: bool,
-    target_sst_size: u64,
-) -> Result<Vec<Vec<forgedb_sstable::TableEntry>>> {
-    let mut chunks = Vec::<Vec<forgedb_sstable::TableEntry>>::new();
-    let mut current = Vec::<forgedb_sstable::TableEntry>::new();
-    let mut current_bytes = 0_u64;
-    let mut index = 0_usize;
-    while index < entries.len() {
-        let user_key = entries[index].internal_key.user_key().to_vec();
-        let mut end = index.checked_add(1).ok_or(Error::ResourceLimit {
-            resource: "compaction_entry_index",
-            limit: u64::MAX,
-            observed: u64::MAX,
-        })?;
-        while end < entries.len() && entries[end].internal_key.user_key() == user_key.as_slice() {
-            end = end.checked_add(1).ok_or(Error::ResourceLimit {
-                resource: "compaction_entry_index",
-                limit: u64::MAX,
-                observed: u64::MAX,
-            })?;
-        }
-        let retained = retain_versions(&entries[index..end], oldest_snapshot, bottommost)?;
-        let group_bytes = retained.iter().try_fold(0_u64, |sum, entry| {
-            sum.checked_add(estimated_entry_bytes(entry)?)
-                .ok_or(Error::ResourceLimit {
-                    resource: "compaction_output_bytes",
-                    limit: u64::MAX,
-                    observed: u64::MAX,
-                })
-        })?;
-        if !current.is_empty()
-            && current_bytes
-                .checked_add(group_bytes)
-                .ok_or(Error::ResourceLimit {
-                    resource: "compaction_output_bytes",
-                    limit: u64::MAX,
-                    observed: u64::MAX,
-                })?
-                > target_sst_size
-        {
-            chunks.push(std::mem::take(&mut current));
-            current_bytes = 0;
-        }
-        current_bytes = current_bytes
-            .checked_add(group_bytes)
-            .ok_or(Error::ResourceLimit {
-                resource: "compaction_output_bytes",
-                limit: u64::MAX,
-                observed: u64::MAX,
-            })?;
-        current.extend(retained);
-        index = end;
-    }
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    Ok(chunks)
+fn check_cancel(control: Option<&Control>) -> Result<()> {
+    control.map_or(Ok(()), Control::check_cancel)
 }
 
-fn retain_versions(
-    group: &[forgedb_sstable::TableEntry],
-    oldest_snapshot: Option<SequenceNumber>,
-    bottommost: bool,
-) -> Result<Vec<forgedb_sstable::TableEntry>> {
-    let Some(newest) = group.first() else {
-        return Ok(Vec::new());
-    };
-    if group
-        .windows(2)
-        .any(|pair| pair[0].internal_key.user_key() != pair[1].internal_key.user_key())
-    {
-        return Err(Error::InternalInvariant {
-            invariant: "I-COMPACTION-USER-GROUP",
-            reason: "retention получил несколько user keys".to_owned(),
-        });
-    }
+fn charge(control: Option<&Control>, bytes: u64) -> Result<()> {
+    control.map_or(Ok(()), |control| control.charge(bytes))
+}
 
-    if bottommost
-        && newest.internal_key.value_type() == forgedb_core::ValueType::Deletion
-        && oldest_snapshot.is_none_or(|snapshot| newest.internal_key.sequence() <= snapshot)
-    {
-        return Ok(Vec::new());
-    }
+/// Retain the newest visible version, all newer than the oldest snapshot,
+/// and one version at/below that snapshot. Bottommost tombstone may vanish
+/// only if every active snapshot sees it.
+struct Retention {
+    keep_more: bool,
+    oldest: Option<SequenceNumber>,
+}
 
-    let mut retained = vec![newest.clone()];
-    let Some(oldest_snapshot) = oldest_snapshot else {
-        return Ok(retained);
-    };
-    if newest.internal_key.sequence() <= oldest_snapshot {
-        return Ok(retained);
-    }
-    for entry in group.iter().skip(1) {
-        retained.push(entry.clone());
-        if entry.internal_key.sequence() <= oldest_snapshot {
-            break;
+impl Retention {
+    fn new(key: &InternalKey, oldest: Option<SequenceNumber>, bottommost: bool) -> Self {
+        Self {
+            keep_more: !(bottommost
+                && key.value_type() == ValueType::Deletion
+                && oldest.is_none_or(|snapshot| key.sequence() <= snapshot)),
+            oldest,
         }
     }
-    Ok(retained)
+
+    fn keep(&mut self, key: &InternalKey) -> bool {
+        let retain = self.keep_more;
+        if self
+            .oldest
+            .is_none_or(|snapshot| key.sequence() <= snapshot)
+        {
+            self.keep_more = false;
+        }
+        retain
+    }
+}
+
+/// One heap entry per source, one decoded block per SST, one output chunk.
+/// A retained user-key group is never split between SSTables. Chunk emission
+/// reserves and builds one output at a time; only output metadata survives.
+fn merge_chunks(
+    cursors: &mut [SstEntryCursor],
+    oldest_snapshot: Option<SequenceNumber>,
+    bottommost: bool,
+    target: u64,
+    budget: u64,
+    control: Option<&Control>,
+    mut emit: impl FnMut(&[TableEntry], u64) -> Result<()>,
+) -> Result<()> {
+    let mut heap = BinaryHeap::new();
+    let mut resident = 0_u64;
+    for (index, cursor) in cursors.iter().enumerate() {
+        resident = resident.saturating_add(cursor.merge_resident_bytes());
+        if let Some(entry) = cursor.current() {
+            heap.push(Reverse((entry.internal_key.clone(), index)));
+        }
+    }
+    let mut chunk = Vec::new();
+    let mut chunk_bytes = 0_u64;
+    let mut group = Vec::new();
+    let mut group_bytes = 0_u64;
+    let mut previous: Option<InternalKey> = None;
+    let mut retention = Retention {
+        keep_more: false,
+        oldest: oldest_snapshot,
+    };
+
+    while let Some(Reverse((key, source))) = heap.pop() {
+        check_cancel(control)?;
+        if previous.as_ref().is_some_and(|old| old >= &key) {
+            return Err(Error::corruption(
+                "compaction merge",
+                "duplicate/out-of-order internal key",
+            ));
+        }
+        if previous
+            .as_ref()
+            .is_none_or(|old| old.user_key() != key.user_key())
+        {
+            if !group.is_empty() {
+                chunk.append(&mut group);
+                chunk_bytes = chunk_bytes.saturating_add(group_bytes);
+                group_bytes = 0;
+            }
+            retention = Retention::new(&key, oldest_snapshot, bottommost);
+        }
+        let cursor = &mut cursors[source];
+        if retention.keep(&key) {
+            let entry = cursor.current().ok_or(Error::InternalInvariant {
+                invariant: "I-COMPACTION-CURSOR",
+                reason: "heap source exhausted".into(),
+            })?;
+            let bytes = estimated_entry_bytes(entry)?;
+            let next_group = group_bytes.saturating_add(bytes);
+            // Once a group would push the output beyond target/budget, emit
+            // the previous keys first. Retained versions of this key stay together.
+            if !chunk.is_empty()
+                && (chunk_bytes.saturating_add(next_group) > target
+                    || resident
+                        .saturating_add(chunk_bytes)
+                        .saturating_add(next_group)
+                        > budget)
+            {
+                emit(&chunk, chunk_bytes)?;
+                chunk.clear();
+                chunk.shrink_to_fit();
+                chunk_bytes = 0;
+            }
+            check_merge_budget(
+                resident
+                    .saturating_add(chunk_bytes)
+                    .saturating_add(next_group),
+                budget,
+                control,
+            )?;
+            group.push(entry.clone());
+            group_bytes = next_group;
+        }
+        resident = resident.saturating_sub(cursor.merge_resident_bytes());
+        cursor.advance()?;
+        resident = resident.saturating_add(cursor.merge_resident_bytes());
+        if let Some(entry) = cursor.current() {
+            heap.push(Reverse((entry.internal_key.clone(), source)));
+        }
+        check_merge_budget(
+            resident
+                .saturating_add(chunk_bytes)
+                .saturating_add(group_bytes),
+            budget,
+            control,
+        )?;
+        previous = Some(key);
+    }
+    chunk.append(&mut group);
+    chunk_bytes = chunk_bytes.saturating_add(group_bytes);
+    if !chunk.is_empty() {
+        emit(&chunk, chunk_bytes)?;
+    }
+    Ok(())
+}
+
+fn check_merge_budget(bytes: u64, limit: u64, control: Option<&Control>) -> Result<()> {
+    if let Some(control) = control {
+        control.observe_merge(bytes);
+    }
+    if bytes > limit {
+        return Err(Error::ResourceLimit {
+            resource: "compaction_resident_bytes",
+            limit,
+            observed: bytes,
+        });
+    }
+    Ok(())
 }
 
 fn estimated_entry_bytes(entry: &forgedb_sstable::TableEntry) -> Result<u64> {
@@ -670,15 +748,17 @@ mod compaction_tests {
 
     #[test]
     fn retention_keeps_snapshot_boundary_version() -> Result<()> {
-        let group = vec![
+        let group = [
             entry(b"k", 10, forgedb_core::ValueType::Value)?,
             entry(b"k", 8, forgedb_core::ValueType::Value)?,
             entry(b"k", 5, forgedb_core::ValueType::Value)?,
             entry(b"k", 2, forgedb_core::ValueType::Value)?,
         ];
-        let retained = retain_versions(&group, Some(SequenceNumber::new(7)?), false)?;
-        let sequences = retained
+        let mut retention =
+            Retention::new(&group[0].internal_key, Some(SequenceNumber::new(7)?), false);
+        let sequences = group
             .iter()
+            .filter(|entry| retention.keep(&entry.internal_key))
             .map(|item| item.internal_key.sequence().get())
             .collect::<Vec<_>>();
         assert_eq!(sequences, vec![10, 8, 5]);
@@ -687,28 +767,32 @@ mod compaction_tests {
 
     #[test]
     fn bottommost_tombstone_without_older_snapshot_is_dropped() -> Result<()> {
-        let group = vec![
+        let group = [
             entry(b"k", 10, forgedb_core::ValueType::Deletion)?,
             entry(b"k", 8, forgedb_core::ValueType::Value)?,
         ];
-        assert!(retain_versions(&group, None, true)?.is_empty());
+        let mut retention = Retention::new(&group[0].internal_key, None, true);
+        assert!(
+            group
+                .iter()
+                .all(|entry| !retention.keep(&entry.internal_key))
+        );
         Ok(())
     }
 
     #[test]
-    fn output_split_never_divides_versions_of_one_user_key() -> Result<()> {
-        let entries = vec![
-            entry(b"a", 3, forgedb_core::ValueType::Value)?,
-            entry(b"a", 2, forgedb_core::ValueType::Value)?,
-            entry(b"b", 1, forgedb_core::ValueType::Value)?,
+    fn retention_never_discards_versions_newer_than_snapshot() -> Result<()> {
+        let entries = [
+            entry(b"a", 3, ValueType::Value)?,
+            entry(b"a", 2, ValueType::Value)?,
+            entry(b"a", 1, ValueType::Value)?,
         ];
-        let chunks = build_compaction_chunks(entries, Some(SequenceNumber::FIRST), false, 1)?;
-        assert_eq!(chunks.len(), 2);
-        assert_eq!(chunks[0].len(), 2);
+        let mut retention =
+            Retention::new(&entries[0].internal_key, Some(SequenceNumber::FIRST), false);
         assert!(
-            chunks[0]
+            entries
                 .iter()
-                .all(|entry| entry.internal_key.user_key() == b"a")
+                .all(|entry| retention.keep(&entry.internal_key))
         );
         Ok(())
     }
