@@ -1,0 +1,1718 @@
+[
+  {
+    "engine": "v1.3.0",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 2914.75,
+        "ops_per_sec": 2058.5,
+        "p50_ns": 423138,
+        "p95_ns": 742760,
+        "p99_ns": 1702667
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 2687.739,
+        "ops_per_sec": 2232.36,
+        "p50_ns": 412642,
+        "p95_ns": 670100,
+        "p99_ns": 1010014
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 67.823,
+        "ops_per_sec": 88465.19,
+        "p50_ns": 8713,
+        "p95_ns": 17366,
+        "p99_ns": 102174
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 50.879,
+        "ops_per_sec": 117926.84,
+        "p50_ns": 8172,
+        "p95_ns": 15554,
+        "p99_ns": 21122
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 1916.927,
+        "ops_per_sec": 3130.01,
+        "p50_ns": 320002,
+        "p95_ns": 708698,
+        "p99_ns": 2574673
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 2639.707,
+        "ops_per_sec": 2272.98,
+        "p50_ns": 400404,
+        "p95_ns": 659474,
+        "p99_ns": 2224690
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 75.124,
+        "ops_per_sec": 79867.56,
+        "p50_ns": 10926,
+        "p95_ns": 66060,
+        "p99_ns": 340684
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 32.419,
+        "ops_per_sec": 185078.82,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 282.404,
+        "ops_per_sec": 3.54,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 10.923,
+        "ops_per_sec": 549304.52,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 21.14,
+        "ops_per_sec": 283826.56,
+        "p50_ns": 1793,
+        "p95_ns": 2784,
+        "p99_ns": 94292
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 13.764,
+        "ops_per_sec": 435921.72,
+        "p50_ns": 1422,
+        "p95_ns": 36425,
+        "p99_ns": 53971
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 2.016,
+        "ops_per_sec": 496.1,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 1647833,
+        "peak_rss_kib": 15252
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 13.605,
+        "ops_per_sec": 73.5,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 4484
+      }
+    ]
+  },
+  {
+    "engine": "forge",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 2630.383,
+        "ops_per_sec": 2281.04,
+        "p50_ns": 401605,
+        "p95_ns": 612484,
+        "p99_ns": 1072597
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 3295.677,
+        "ops_per_sec": 1820.57,
+        "p50_ns": 451911,
+        "p95_ns": 927924,
+        "p99_ns": 2440491
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 24.808,
+        "ops_per_sec": 241854.0,
+        "p50_ns": 1382,
+        "p95_ns": 3706,
+        "p99_ns": 107412
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 5.507,
+        "ops_per_sec": 1089505.41,
+        "p50_ns": 851,
+        "p95_ns": 2093,
+        "p99_ns": 3254
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 1462.126,
+        "ops_per_sec": 4103.61,
+        "p50_ns": 304820,
+        "p95_ns": 640166,
+        "p99_ns": 986778
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 2657.602,
+        "ops_per_sec": 2257.67,
+        "p50_ns": 401686,
+        "p95_ns": 645032,
+        "p99_ns": 2801945
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 10.175,
+        "ops_per_sec": 589662.28,
+        "p50_ns": 410,
+        "p95_ns": 3245,
+        "p99_ns": 102654
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 31.108,
+        "ops_per_sec": 192878.38,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 495.055,
+        "ops_per_sec": 2.02,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 9.977,
+        "ops_per_sec": 601369.56,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 14.996,
+        "ops_per_sec": 400103.57,
+        "p50_ns": 961,
+        "p95_ns": 1372,
+        "p99_ns": 83326
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 3.199,
+        "ops_per_sec": 1875771.41,
+        "p50_ns": 922,
+        "p95_ns": 1422,
+        "p99_ns": 2223
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 1.13,
+        "ops_per_sec": 884.82,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 1647833,
+        "peak_rss_kib": 22320
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 15.742,
+        "ops_per_sec": 63.52,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 11852
+      }
+    ]
+  },
+  {
+    "engine": "forge-group",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 3433.643,
+        "ops_per_sec": 1747.42,
+        "p50_ns": 534686,
+        "p95_ns": 786626,
+        "p99_ns": 1154801
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 2761.364,
+        "ops_per_sec": 2172.84,
+        "p50_ns": 433354,
+        "p95_ns": 648088,
+        "p99_ns": 877373
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 23.885,
+        "ops_per_sec": 251200.19,
+        "p50_ns": 1101,
+        "p95_ns": 2314,
+        "p99_ns": 94663
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 4.579,
+        "ops_per_sec": 1310256.51,
+        "p50_ns": 802,
+        "p95_ns": 1372,
+        "p99_ns": 1733
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 1311.414,
+        "ops_per_sec": 4575.21,
+        "p50_ns": 170106,
+        "p95_ns": 513544,
+        "p99_ns": 624031
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 990.138,
+        "ops_per_sec": 6059.76,
+        "p50_ns": 612964,
+        "p95_ns": 980043,
+        "p99_ns": 1510188
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 11.745,
+        "ops_per_sec": 510835.94,
+        "p50_ns": 932,
+        "p95_ns": 36004,
+        "p99_ns": 103956
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 29.995,
+        "ops_per_sec": 200030.82,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 277.188,
+        "ops_per_sec": 3.61,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 11.005,
+        "ops_per_sec": 545191.02,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 15.707,
+        "ops_per_sec": 381992.66,
+        "p50_ns": 1001,
+        "p95_ns": 1443,
+        "p99_ns": 84838
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 4.007,
+        "ops_per_sec": 1497202.48,
+        "p50_ns": 1523,
+        "p95_ns": 2974,
+        "p99_ns": 10766
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 1.862,
+        "ops_per_sec": 537.05,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 1647833,
+        "peak_rss_kib": 21832
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 17.174,
+        "ops_per_sec": 58.23,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 11748
+      }
+    ]
+  },
+  {
+    "engine": "rocks",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 2381.508,
+        "ops_per_sec": 2519.41,
+        "p50_ns": 348565,
+        "p95_ns": 579504,
+        "p99_ns": 1835518
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 2178.644,
+        "ops_per_sec": 2754.01,
+        "p50_ns": 332852,
+        "p95_ns": 497119,
+        "p99_ns": 753907
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 4.852,
+        "ops_per_sec": 1236560.9,
+        "p50_ns": 611,
+        "p95_ns": 1483,
+        "p99_ns": 2554
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 3.048,
+        "ops_per_sec": 1968318.6,
+        "p50_ns": 451,
+        "p95_ns": 611,
+        "p99_ns": 731
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 1135.441,
+        "ops_per_sec": 5284.29,
+        "p50_ns": 250578,
+        "p95_ns": 466995,
+        "p99_ns": 585373
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 954.836,
+        "ops_per_sec": 6283.8,
+        "p50_ns": 540786,
+        "p95_ns": 1014070,
+        "p99_ns": 1232609
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 1.479,
+        "ops_per_sec": 4056644.28,
+        "p50_ns": 511,
+        "p95_ns": 821,
+        "p99_ns": 1142
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 2.06,
+        "ops_per_sec": 2913107.82,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 30.204,
+        "ops_per_sec": 33.11,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 1.877,
+        "ops_per_sec": 3196026.7,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 6.756,
+        "ops_per_sec": 888065.29,
+        "p50_ns": 1071,
+        "p95_ns": 1202,
+        "p99_ns": 1382
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 2.127,
+        "ops_per_sec": 2821036.28,
+        "p50_ns": 1032,
+        "p95_ns": 1211,
+        "p99_ns": 1603
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 6.202,
+        "ops_per_sec": 161.23,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 1727763,
+        "peak_rss_kib": 19304
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 18.88,
+        "ops_per_sec": 52.97,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 12304
+      }
+    ]
+  },
+  {
+    "engine": "redb",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 1432.255,
+        "ops_per_sec": 4189.2,
+        "p50_ns": 183337,
+        "p95_ns": 508407,
+        "p99_ns": 732675
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 1253.257,
+        "ops_per_sec": 4787.53,
+        "p50_ns": 175244,
+        "p95_ns": 315897,
+        "p99_ns": 526124
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 5.302,
+        "ops_per_sec": 1131614.93,
+        "p50_ns": 791,
+        "p95_ns": 1182,
+        "p99_ns": 1452
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 4.096,
+        "ops_per_sec": 1464873.43,
+        "p50_ns": 631,
+        "p95_ns": 751,
+        "p99_ns": 872
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 713.468,
+        "ops_per_sec": 8409.62,
+        "p50_ns": 137597,
+        "p95_ns": 347965,
+        "p99_ns": 580706
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 1287.798,
+        "ops_per_sec": 4659.11,
+        "p50_ns": 188434,
+        "p95_ns": 341756,
+        "p99_ns": 547996
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 2.922,
+        "ops_per_sec": 2053618.61,
+        "p50_ns": 1412,
+        "p95_ns": 2254,
+        "p99_ns": 7762
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 0.66,
+        "ops_per_sec": 9089463.04,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 3.795,
+        "ops_per_sec": 263.51,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 0.667,
+        "ops_per_sec": 8997849.51,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 4.655,
+        "ops_per_sec": 1289069.55,
+        "p50_ns": 721,
+        "p95_ns": 821,
+        "p99_ns": 942
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 2.434,
+        "ops_per_sec": 2465270.5,
+        "p50_ns": 1182,
+        "p95_ns": 1813,
+        "p99_ns": 2363
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 7.335,
+        "ops_per_sec": 136.33,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 7655424,
+        "peak_rss_kib": 20288
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 8.64,
+        "ops_per_sec": 115.74,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 13968
+      }
+    ]
+  },
+  {
+    "engine": "fjall",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 1045.057,
+        "ops_per_sec": 5741.31,
+        "p50_ns": 117156,
+        "p95_ns": 493885,
+        "p99_ns": 667922
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 1219.595,
+        "ops_per_sec": 4919.67,
+        "p50_ns": 137738,
+        "p95_ns": 608648,
+        "p99_ns": 798865
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 4.962,
+        "ops_per_sec": 1209152.56,
+        "p50_ns": 591,
+        "p95_ns": 1382,
+        "p99_ns": 2424
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 3.224,
+        "ops_per_sec": 1860925.59,
+        "p50_ns": 411,
+        "p95_ns": 601,
+        "p99_ns": 741
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 732.139,
+        "ops_per_sec": 8195.16,
+        "p50_ns": 100211,
+        "p95_ns": 546124,
+        "p99_ns": 855325
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 1527.993,
+        "ops_per_sec": 3926.72,
+        "p50_ns": 153541,
+        "p95_ns": 879797,
+        "p99_ns": 6375004
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 4.543,
+        "ops_per_sec": 1320794.3,
+        "p50_ns": 501,
+        "p95_ns": 881,
+        "p99_ns": 74953
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 6.698,
+        "ops_per_sec": 895812.39,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 24.68,
+        "ops_per_sec": 40.52,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 4.008,
+        "ops_per_sec": 1496888.34,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 3.377,
+        "ops_per_sec": 1776507.11,
+        "p50_ns": 451,
+        "p95_ns": 701,
+        "p99_ns": 1002
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 1.45,
+        "ops_per_sec": 4138082.29,
+        "p50_ns": 550,
+        "p95_ns": 781,
+        "p99_ns": 941
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 173.748,
+        "ops_per_sec": 5.76,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 1650070,
+        "peak_rss_kib": 17552
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 6.813,
+        "ops_per_sec": 146.77,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 11536
+      }
+    ]
+  },
+  {
+    "engine": "v1.3.0",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 2617.867,
+        "ops_per_sec": 2291.94,
+        "p50_ns": 393754,
+        "p95_ns": 602919,
+        "p99_ns": 1961288
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 2555.703,
+        "ops_per_sec": 2347.69,
+        "p50_ns": 385802,
+        "p95_ns": 544521,
+        "p99_ns": 1109062
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 63.928,
+        "ops_per_sec": 93855.41,
+        "p50_ns": 7401,
+        "p95_ns": 14132,
+        "p99_ns": 119350
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 43.194,
+        "ops_per_sec": 138909.58,
+        "p50_ns": 6971,
+        "p95_ns": 12820,
+        "p99_ns": 18117
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 1299.454,
+        "ops_per_sec": 4617.32,
+        "p50_ns": 287975,
+        "p95_ns": 487996,
+        "p99_ns": 636060
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 2588.775,
+        "ops_per_sec": 2317.7,
+        "p50_ns": 417750,
+        "p95_ns": 786887,
+        "p99_ns": 2163703
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 60.824,
+        "ops_per_sec": 98644.72,
+        "p50_ns": 8763,
+        "p95_ns": 84427,
+        "p99_ns": 416849
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 10.809,
+        "ops_per_sec": 555112.44,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 234.384,
+        "ops_per_sec": 4.27,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 9.642,
+        "ops_per_sec": 622256.11,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 16.415,
+        "ops_per_sec": 365527.89,
+        "p50_ns": 1202,
+        "p95_ns": 1702,
+        "p99_ns": 83827
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 16.146,
+        "ops_per_sec": 371604.21,
+        "p50_ns": 1502,
+        "p95_ns": 44407,
+        "p99_ns": 67832
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 2.084,
+        "ops_per_sec": 479.9,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 1648573,
+        "peak_rss_kib": 14280
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 13.538,
+        "ops_per_sec": 73.87,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 4520
+      }
+    ]
+  },
+  {
+    "engine": "fjall",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 990.321,
+        "ops_per_sec": 6058.64,
+        "p50_ns": 106591,
+        "p95_ns": 548437,
+        "p99_ns": 704112
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 987.801,
+        "ops_per_sec": 6074.1,
+        "p50_ns": 106721,
+        "p95_ns": 533604,
+        "p99_ns": 673666
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 5.95,
+        "ops_per_sec": 1008392.51,
+        "p50_ns": 631,
+        "p95_ns": 1412,
+        "p99_ns": 2123
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 3.023,
+        "ops_per_sec": 1984954.7,
+        "p50_ns": 430,
+        "p95_ns": 641,
+        "p99_ns": 801
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 578.417,
+        "ops_per_sec": 10373.14,
+        "p50_ns": 99019,
+        "p95_ns": 378010,
+        "p99_ns": 674978
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 1502.73,
+        "ops_per_sec": 3992.73,
+        "p50_ns": 147743,
+        "p95_ns": 688368,
+        "p99_ns": 2735065
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 2.843,
+        "ops_per_sec": 2110745.91,
+        "p50_ns": 510,
+        "p95_ns": 821,
+        "p99_ns": 6389
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 11.43,
+        "ops_per_sec": 524921.11,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 23.604,
+        "ops_per_sec": 42.37,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 7.627,
+        "ops_per_sec": 786636.31,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 3.229,
+        "ops_per_sec": 1858010.24,
+        "p50_ns": 441,
+        "p95_ns": 581,
+        "p99_ns": 741
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 1.237,
+        "ops_per_sec": 4852033.2,
+        "p50_ns": 501,
+        "p95_ns": 741,
+        "p99_ns": 911
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 122.325,
+        "ops_per_sec": 8.17,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 1650070,
+        "peak_rss_kib": 17188
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 7.099,
+        "ops_per_sec": 140.86,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 11540
+      }
+    ]
+  },
+  {
+    "engine": "redb",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 1529.312,
+        "ops_per_sec": 3923.33,
+        "p50_ns": 195465,
+        "p95_ns": 563009,
+        "p99_ns": 796822
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 1282.45,
+        "ops_per_sec": 4678.55,
+        "p50_ns": 172731,
+        "p95_ns": 332731,
+        "p99_ns": 936071
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 5.525,
+        "ops_per_sec": 1085925.09,
+        "p50_ns": 781,
+        "p95_ns": 1121,
+        "p99_ns": 1352
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 4.137,
+        "ops_per_sec": 1450249.55,
+        "p50_ns": 641,
+        "p95_ns": 731,
+        "p99_ns": 851
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 532.027,
+        "ops_per_sec": 11277.63,
+        "p50_ns": 55974,
+        "p95_ns": 226792,
+        "p99_ns": 291300
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 1281.453,
+        "ops_per_sec": 4682.18,
+        "p50_ns": 185700,
+        "p95_ns": 338100,
+        "p99_ns": 525442
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 4.766,
+        "ops_per_sec": 1258814.85,
+        "p50_ns": 2053,
+        "p95_ns": 3375,
+        "p99_ns": 14162
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 0.662,
+        "ops_per_sec": 9063197.68,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 4.91,
+        "ops_per_sec": 203.65,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 0.585,
+        "ops_per_sec": 10251451.01,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 4.72,
+        "ops_per_sec": 1271186.98,
+        "p50_ns": 731,
+        "p95_ns": 821,
+        "p99_ns": 931
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 4.021,
+        "ops_per_sec": 1492075.22,
+        "p50_ns": 2163,
+        "p95_ns": 3625,
+        "p99_ns": 11036
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 9.413,
+        "ops_per_sec": 106.23,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 7655424,
+        "peak_rss_kib": 22724
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 5.311,
+        "ops_per_sec": 188.27,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 13960
+      }
+    ]
+  },
+  {
+    "engine": "rocks",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 2268.374,
+        "ops_per_sec": 2645.07,
+        "p50_ns": 344459,
+        "p95_ns": 558943,
+        "p99_ns": 769170
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 2891.949,
+        "ops_per_sec": 2074.73,
+        "p50_ns": 407564,
+        "p95_ns": 717101,
+        "p99_ns": 2346769
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 4.8,
+        "ops_per_sec": 1249875.01,
+        "p50_ns": 571,
+        "p95_ns": 1422,
+        "p99_ns": 2353
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 2.935,
+        "ops_per_sec": 2044246.35,
+        "p50_ns": 431,
+        "p95_ns": 591,
+        "p99_ns": 691
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 1347.851,
+        "ops_per_sec": 4451.53,
+        "p50_ns": 289827,
+        "p95_ns": 550750,
+        "p99_ns": 856792
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 1090.832,
+        "ops_per_sec": 5500.39,
+        "p50_ns": 526524,
+        "p95_ns": 1119719,
+        "p99_ns": 2879613
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 5.653,
+        "ops_per_sec": 1061367.19,
+        "p50_ns": 771,
+        "p95_ns": 1111,
+        "p99_ns": 1312
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 2.61,
+        "ops_per_sec": 2298713.18,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 23.537,
+        "ops_per_sec": 42.49,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 2.298,
+        "ops_per_sec": 2610663.87,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 10.823,
+        "ops_per_sec": 554359.37,
+        "p50_ns": 1132,
+        "p95_ns": 1852,
+        "p99_ns": 2654
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 3.289,
+        "ops_per_sec": 1824023.67,
+        "p50_ns": 1552,
+        "p95_ns": 2053,
+        "p99_ns": 3005
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 11.005,
+        "ops_per_sec": 90.87,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 1727765,
+        "peak_rss_kib": 19296
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 21.477,
+        "ops_per_sec": 46.56,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 12380
+      }
+    ]
+  },
+  {
+    "engine": "forge-group",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 3901.348,
+        "ops_per_sec": 1537.93,
+        "p50_ns": 593785,
+        "p95_ns": 871174,
+        "p99_ns": 2451196
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 3311.739,
+        "ops_per_sec": 1811.74,
+        "p50_ns": 508457,
+        "p95_ns": 772615,
+        "p99_ns": 1290005
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 26.85,
+        "ops_per_sec": 223464.48,
+        "p50_ns": 1112,
+        "p95_ns": 2283,
+        "p99_ns": 126090
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 4.62,
+        "ops_per_sec": 1298642.83,
+        "p50_ns": 801,
+        "p95_ns": 1392,
+        "p99_ns": 1673
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 1790.618,
+        "ops_per_sec": 3350.8,
+        "p50_ns": 429909,
+        "p95_ns": 681107,
+        "p99_ns": 831704
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 1100.67,
+        "ops_per_sec": 5451.23,
+        "p50_ns": 638112,
+        "p95_ns": 1049058,
+        "p99_ns": 3262400
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 15.502,
+        "ops_per_sec": 387053.57,
+        "p50_ns": 591,
+        "p95_ns": 31167,
+        "p99_ns": 136656
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 37.481,
+        "ops_per_sec": 160079.57,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 301.611,
+        "ops_per_sec": 3.32,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 10.677,
+        "ops_per_sec": 561956.5,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 17.324,
+        "ops_per_sec": 346339.78,
+        "p50_ns": 1132,
+        "p95_ns": 1903,
+        "p99_ns": 84718
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 4.35,
+        "ops_per_sec": 1379292.59,
+        "p50_ns": 1202,
+        "p95_ns": 2023,
+        "p99_ns": 2514
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 1.059,
+        "ops_per_sec": 944.47,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 1647833,
+        "peak_rss_kib": 21828
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 15.803,
+        "ops_per_sec": 63.28,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 11752
+      }
+    ]
+  },
+  {
+    "engine": "forge",
+    "keys": 6000,
+    "metrics": [
+      {
+        "case": "sequential_sync_put",
+        "operations": 6000,
+        "ms": 3112.358,
+        "ops_per_sec": 1927.8,
+        "p50_ns": 408406,
+        "p95_ns": 983753,
+        "p99_ns": 2619781
+      },
+      {
+        "case": "random_sync_update",
+        "operations": 6000,
+        "ms": 2592.807,
+        "ops_per_sec": 2314.09,
+        "p50_ns": 377920,
+        "p95_ns": 664672,
+        "p99_ns": 1785874
+      },
+      {
+        "case": "random_get",
+        "operations": 6000,
+        "ms": 22.155,
+        "ops_per_sec": 270820.41,
+        "p50_ns": 1292,
+        "p95_ns": 2905,
+        "p99_ns": 94322
+      },
+      {
+        "case": "sequential_get",
+        "operations": 6000,
+        "ms": 5.525,
+        "ops_per_sec": 1085881.85,
+        "p50_ns": 901,
+        "p95_ns": 1683,
+        "p99_ns": 2394
+      },
+      {
+        "case": "mixed_50_50",
+        "operations": 6000,
+        "ms": 1135.908,
+        "ops_per_sec": 5282.12,
+        "p50_ns": 263547,
+        "p95_ns": 460244,
+        "p99_ns": 672524
+      },
+      {
+        "case": "four_thread_sync_put",
+        "operations": 6000,
+        "ms": 2552.148,
+        "ops_per_sec": 2350.96,
+        "p50_ns": 431460,
+        "p95_ns": 1953857,
+        "p99_ns": 3681061
+      },
+      {
+        "case": "four_thread_get",
+        "operations": 6000,
+        "ms": 14.046,
+        "ops_per_sec": 427170.8,
+        "p50_ns": 531,
+        "p95_ns": 8533,
+        "p99_ns": 123566
+      },
+      {
+        "case": "scan_before_maintenance",
+        "operations": 6000,
+        "ms": 32.196,
+        "ops_per_sec": 186356.95,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "explicit_maintenance",
+        "operations": 1,
+        "ms": 291.058,
+        "ops_per_sec": 3.44,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "scan_after_maintenance",
+        "operations": 6000,
+        "ms": 9.66,
+        "ops_per_sec": 621108.43,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "post_maintenance_random_get",
+        "operations": 6000,
+        "ms": 16.0,
+        "ops_per_sec": 374995.99,
+        "p50_ns": 1032,
+        "p95_ns": 1493,
+        "p99_ns": 84077
+      },
+      {
+        "case": "post_maintenance_four_thread_get",
+        "operations": 6000,
+        "ms": 3.249,
+        "ops_per_sec": 1846739.12,
+        "p50_ns": 1212,
+        "p95_ns": 1873,
+        "p99_ns": 2344
+      },
+      {
+        "case": "clean_reopen_including_close",
+        "operations": 1,
+        "ms": 0.962,
+        "ops_per_sec": 1039.34,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "verified",
+        "keys": 6000,
+        "disk_bytes": 1648093,
+        "peak_rss_kib": 22448
+      },
+      {
+        "case": "crash_reopen",
+        "operations": 1,
+        "ms": 16.088,
+        "ops_per_sec": 62.16,
+        "p50_ns": 0,
+        "p95_ns": 0,
+        "p99_ns": 0
+      },
+      {
+        "case": "recovery_verified",
+        "keys": 6000,
+        "peak_rss_kib": 11704
+      }
+    ]
+  }
+]

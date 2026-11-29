@@ -4,6 +4,10 @@
 
 ForgeDB — встраиваемый key-value storage engine с LSM-структурой и собственными persisted-форматами. Порядок приоритетов: корректность записи и восстановления, проверяемые ограничения ресурсов, совместимость файлов и только затем производительность.
 
+## Performance Engine II (v1.4.0)
+
+Caller-led opt-in group commit использует общий writer gate и один стандартный WAL V1 frame на concurrent Sync group. SST pool admission/LRU держит shared mutex только до pin; Unix readers независимы по offset, Windows file mutex локален одному SST. 1–16 cache shards разделяют точный суммарный byte budget. MultiGet captures one sequence/version; reverse merge и bounded read-ahead используют существующие cursor/lease contracts. Подробности: [PERFORMANCE_ENGINE_II.md](PERFORMANCE_ENGINE_II.md).
+
 ## Column Families v0.7.0
 
 `ColumnFamilies` управляет одним legacy default database root и зарегистрированными named child database roots. Каждая family — независимая LSM/WAL топология с собственными snapshots, read/write gates, MVCC sequence numbers и process lock. Это **не** multiple column families внутри одного физического WAL/SST/MANIFEST.
@@ -24,7 +28,7 @@ Default API `Database::open` по-прежнему читает/пишет то�
 
 `TableHandlePool` находится в `forgedb-sstable`. В `VersionSet::open` каждый SST metadata/header/index/filter/properties проверяется синхронно, после чего initial FD закрывается, а `TableReader` получает общий `Arc<TableHandlePool>`. Shared pool переживает публикацию новых поколений `VersionSet` и используется добавленными через flush/compaction readers.
 
-После cache miss на data block общий pool mutex обеспечивает atomic LRU decision и exclusive seek/read. При reopen проверяются физический размер файла, DatabaseId/SST number, header checksum и sequence range; data block CRC32C не изменяется. Дескриптор выселяется до открытия следующего, поэтому pool residency не превышает `table_cache_capacity`. Mutex сериализует point SST I/O и может влиять на throughput.
+После cache miss на data block общий pool mutex обеспечивает atomic LRU decision и exclusive seek/read. При reopen проверяются физический размер файла, DatabaseId/SST number, header checksum и sequence range; data block CRC32C не изменяется. Дескриптор выселяется до открытия следующего, поэтому pool residency не превышает `table_cache_capacity`. Это исторический контракт до v1.4.0: теперь pool mutex защищает admission, а не callback I/O. См. [Performance Engine II](PERFORMANCE_ENGINE_II.md).
 
 Reference-aware deletion использует `Weak<TableReader>` для старых поколений, а не OS handles. Когда reader больше не жив, перед `remove_file` cached FD закрывается; это необходимая последовательность для Windows. Неизвестные orphan SST после restart не удаляются.
 
@@ -32,11 +36,11 @@ Reference-aware deletion использует `Weak<TableReader>` для ста�
 
 ## Streaming cursor и compaction input FD pooling (v0.8.2)
 
-Публичный `Database::scan` создаёт `SstEntryCursor::open_pooled`. При инициализации файл всё ещё полностью проходит проверку SST V1 header/footer/index/filter/properties и первого блока, но сразу после этого исходный FD закрывается. Cursor сохраняет index и один текущий data block, а следующие блоки читает через shared `TableHandlePool::with_file`.
+Публичный `Database::scan` создаёт `SstEntryCursor::open_pooled`. При инициализации файл всё ещё полностью проходит проверку SST V1 header/footer/index/filter/properties и первого блока, но сразу после этого исходный FD закрывается. Cursor сохраняет index и один текущий data block, а следующие блоки читает через shared `TableHandlePool::with_reader` (с v1.4.0).
 
 Пул уже используется всеми поколениями `VersionSet`. Старые iterators удерживают `Arc<VersionSet>` (и `Arc<TableReader>`), а LRU eviction не освобождает право владения SST. Поэтому reference-aware cleanup по-прежнему защищает Windows-путь удаления retired SST.
 
-Compaction inputs теперь выполняют `read_entries_pooled` на основе cursor, а не `fs::read` всего SST: физические handles читают блоки через общий pool. Однако compaction merge по-прежнему материализует записи; `max_compaction_bytes` контролирует объём. Read-only deep verify и output SST builder живут отдельно.
+С v0.8.2 compaction inputs использовали `read_entries_pooled` на основе cursor; с v1.3.0 непосредственно используют streaming cursors, а не `fs::read` всего SST: физические handles читают блоки через общий pool. До v1.3.0 compaction merge материализовал записи; теперь merge потоковый; `max_compaction_bytes` контролирует объём. Read-only deep verify и output SST builder живут отдельно.
 
 **Ресурсный контракт:** `table_cache_capacity` ограничивает resident File внутри одного SST read pool, но не кратковременные validation opens, SST writers, WAL/MANIFEST/LOCK или отдельные named child bases. См. [ADR 0018](adr/0018-streaming-sst-handle-leases.md). Issue #31 остаётся открытой.
 
@@ -135,7 +139,7 @@ Reader отклоняет неизвестные future versions. Writable open 
 - optimistic transactions предоставляют snapshot isolation, но не serializable isolation;
 - compaction streaming k-way merge, one opt-in maintenance worker;
 - automatic soft-pressure flush в opt-in; ручные операции synchronous;
-- reverse iterator и range tombstones отсутствуют;
+- range tombstones отсутствуют (reverse iterator доступен с v1.4.0);
 - best-effort retired SST cleanup после compaction и restart-aware GC через durable retirement journal; unproven orphan SST не удаляются;
 - `table_cache_capacity` ограничивает resident SST read pool; opt-in ResourceGovernor охватывает participating opens; один background slot на writable DB;
 - backup, unknown и user files normal recovery не удаляет.

@@ -1,11 +1,11 @@
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::resources::{Budget, Lease, reserve};
 
 use forgedb_core::{
-    BatchOperation, Error, InternalKey, Limits, Result, SequenceNumber, ValueType, WriteBatch,
+    BatchOperation, ColumnFamilyId, Error, InternalKey, Limits, Result, SequenceNumber, ValueType,
+    WriteBatch,
 };
 use forgedb_sstable::TableEntry;
 
@@ -47,32 +47,26 @@ impl MvccMemTable {
         let Some(snapshot) = snapshot else {
             return MemLookup::Missing;
         };
-        for (internal_key, value) in &self.entries {
-            match internal_key.user_key().cmp(user_key) {
-                Ordering::Less => continue,
-                Ordering::Greater => break,
-                Ordering::Equal if internal_key.sequence() > snapshot => continue,
-                Ordering::Equal => {
-                    return match internal_key.value_type() {
-                        ValueType::Deletion => MemLookup::Tombstone,
-                        ValueType::Value => MemLookup::Value(value.clone()),
-                    };
-                }
-            }
+        let Some(bound) = lookup_bound(user_key, snapshot) else {
+            return MemLookup::Missing;
+        };
+        match self.entries.range(bound..).next() {
+            Some((key, value)) if key.user_key() == user_key => match key.value_type() {
+                ValueType::Deletion => MemLookup::Tombstone,
+                ValueType::Value => MemLookup::Value(value.clone()),
+            },
+            _ => MemLookup::Missing,
         }
-        MemLookup::Missing
     }
 
-    /// Возвращает newest committed sequence для user key внутри этой memtable.
+    /// B-tree seek instead of visiting every preceding user key.
     pub(crate) fn latest_sequence(&self, user_key: &[u8]) -> Option<SequenceNumber> {
-        for internal_key in self.entries.keys() {
-            match internal_key.user_key().cmp(user_key) {
-                Ordering::Less => continue,
-                Ordering::Greater => break,
-                Ordering::Equal => return Some(internal_key.sequence()),
-            }
-        }
-        None
+        let bound = lookup_bound(user_key, SequenceNumber::new(u64::MAX).ok()?)?;
+        self.entries
+            .range(bound..)
+            .next()
+            .filter(|(key, _)| key.user_key() == user_key)
+            .map(|(key, _)| key.sequence())
     }
 
     pub(crate) fn prepare(
@@ -164,6 +158,22 @@ impl MvccMemTable {
             })
             .collect()
     }
+}
+
+// Read keys have already been validated against the database limits. Use the
+// largest possible type at the target sequence to seek to its first version.
+fn lookup_bound(user_key: &[u8], sequence: SequenceNumber) -> Option<InternalKey> {
+    InternalKey::new(
+        ColumnFamilyId::DEFAULT,
+        user_key,
+        sequence,
+        ValueType::Value,
+        &Limits {
+            max_key_size: user_key.len(),
+            ..Limits::default()
+        },
+    )
+    .ok()
 }
 
 fn entry_size(entry: &TableEntry) -> Result<usize> {

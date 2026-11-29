@@ -1,0 +1,44 @@
+name: Engine benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      keys:
+        description: 'Число ключей в каждом workload (4..1000000)'
+        default: '6000'
+        required: true
+        type: string
+      trials:
+        description: 'Число повторов (1..20)'
+        default: '2'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Установка зависимостей только benchmark
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libclang-dev
+      - name: Сравнение движков
+        env:
+          KEYS: ${{ inputs.keys }}
+          TRIALS: ${{ inputs.trials }}
+        run: |
+          set -euo pipefail
+          python scripts/benchmark_engines.py --keys "$KEYS" --trials "$TRIALS" --baseline v1.3.0 --data-root "$RUNNER_TEMP" > engine-benchmark.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-comparison
+          path: engine-benchmark.json
+          if-no-files-found: error

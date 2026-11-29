@@ -56,3 +56,7 @@ Compaction резервирует output file numbers durable edit, строит
 Group commit, range tombstones и автоматическое удаление unproven orphan SST отсутствуют. Background scheduler и durable journal-proven GC описаны отдельно. Optimistic snapshot-isolation transactions существуют с v0.5.0. Индексный point read и bounded decoded-block cache — с v0.6.0.
 
 Пороги soft flush/WAL rotation и hard backpressure: [BACKGROUND_ENGINE.md](BACKGROUND_ENGINE.md).
+
+## v1.4.0 — групповой commit и bulk load
+
+`with_group_commit` opt-in объединяет overlapping Sync batches в один V1 frame; все подтверждения после sync и publication. Transactions и другие durability modes обходят очередь; uncertain I/O не повторяется. `bulk_load` использует bounded WriteBatch chunks, не цельную транзакцию. См. [Performance Engine II](PERFORMANCE_ENGINE_II.md).

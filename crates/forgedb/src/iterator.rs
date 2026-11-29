@@ -133,13 +133,20 @@ struct HeapItem {
     key: InternalKey,
     source_index: usize,
     priority: usize,
+    reverse: bool,
 }
 
 impl Ord for HeapItem {
     fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .key
-            .cmp(&self.key)
+        self.reverse
+            .cmp(&other.reverse)
+            .then_with(|| {
+                if self.reverse {
+                    self.key.cmp(&other.key)
+                } else {
+                    other.key.cmp(&self.key)
+                }
+            })
             .then_with(|| other.priority.cmp(&self.priority))
             .then_with(|| other.source_index.cmp(&self.source_index))
     }
@@ -161,6 +168,7 @@ pub struct DbIterator {
     limit: Option<usize>,
     emitted: usize,
     failed: bool,
+    reverse: bool,
     // Пинним поколение файлов для Windows-safe lifetime SST cursors.
     version_lease: Option<Arc<VersionSet>>,
     lock_lease: Option<Arc<ManagedLock>>,
@@ -192,6 +200,16 @@ impl DbIterator {
         range: OwnedRange,
         limit: Option<usize>,
     ) -> Result<Self> {
+        Self::new_direction(sources, snapshot, range, limit, false)
+    }
+
+    pub(crate) fn new_direction(
+        sources: Vec<(usize, Box<dyn EntryCursor>)>,
+        snapshot: Option<SequenceNumber>,
+        range: OwnedRange,
+        limit: Option<usize>,
+        reverse: bool,
+    ) -> Result<Self> {
         if limit == Some(0) {
             return Ok(Self::empty(snapshot, limit));
         }
@@ -210,6 +228,7 @@ impl DbIterator {
             limit,
             emitted: 0,
             failed: false,
+            reverse,
             version_lease: None,
             lock_lease: None,
             memory_lease: None,
@@ -229,6 +248,7 @@ impl DbIterator {
             limit,
             emitted: 0,
             failed: false,
+            reverse: false,
             version_lease: None,
             lock_lease: None,
             memory_lease: None,
@@ -279,6 +299,15 @@ impl DbIterator {
                     source.priority,
                 )
             };
+            let position = if self.reverse {
+                match position {
+                    RangePosition::Before => RangePosition::After,
+                    RangePosition::After => RangePosition::Before,
+                    RangePosition::Inside => RangePosition::Inside,
+                }
+            } else {
+                position
+            };
             match position {
                 RangePosition::Before => self.advance_source(source_index)?,
                 RangePosition::Inside => {
@@ -286,6 +315,7 @@ impl DbIterator {
                         key,
                         source_index,
                         priority,
+                        reverse: self.reverse,
                     });
                     return Ok(());
                 }
@@ -312,11 +342,13 @@ impl DbIterator {
                 invariant: "I-MERGE-SOURCE-POSITION",
                 reason: "advance вызван для завершённого source".to_owned(),
             })?;
-        if source
-            .previous
-            .as_ref()
-            .is_some_and(|previous| previous >= &current_key)
-        {
+        if source.previous.as_ref().is_some_and(|previous| {
+            if self.reverse {
+                previous <= &current_key
+            } else {
+                previous >= &current_key
+            }
+        }) {
             return Err(Error::corruption(
                 "merge iterator source",
                 "source internal keys не строго возрастают",
@@ -383,7 +415,10 @@ impl DbIterator {
                         reason: "heap изменился между peek и pop".to_owned(),
                     }));
                 };
-                let retain_value = visible.is_none() && item.key.sequence() <= snapshot;
+                let retain_value = item.key.sequence() <= snapshot
+                    && visible
+                        .as_ref()
+                        .is_none_or(|current| self.reverse && item.key < current.internal_key);
                 match self.consume_item(item, retain_value) {
                     Ok(Some(entry)) => visible = Some(entry),
                     Ok(None) => {}

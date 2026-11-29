@@ -7,7 +7,7 @@ pub struct ReadOptions {
     pub snapshot: Option<Snapshot>,
     /// Проверять checksums persisted blocks.
     pub verify_checksums: bool,
-    /// Разрешить заполнение cache. Cache появится в следующем milestone.
+    /// Разрешить заполнение decoded-block cache при point lookup. Cached hits остаются доступны.
     pub fill_cache: bool,
     /// Максимальное число user entries для range scan.
     pub limit: Option<usize>,

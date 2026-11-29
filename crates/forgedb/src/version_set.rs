@@ -224,6 +224,7 @@ impl VersionSet {
         snapshot: Option<SequenceNumber>,
         _limits: &Limits,
         _verify_checksums: bool,
+        fill_cache: bool,
     ) -> Result<TableSnapshotLookup> {
         let Some(level_zero) = self.levels.first() else {
             return Err(Error::InternalInvariant {
@@ -235,9 +236,12 @@ impl VersionSet {
             if !table.metadata.may_contain_user_key(user_key) {
                 continue;
             }
-            let lookup = table
-                .reader
-                .get_at_cached(user_key, snapshot, &self.block_cache)?;
+            let lookup = table.reader.get_at_cached_with_policy(
+                user_key,
+                snapshot,
+                &self.block_cache,
+                fill_cache,
+            )?;
             if lookup != TableLookup::Missing {
                 return Ok(convert_lookup(lookup));
             }
@@ -252,9 +256,12 @@ impl VersionSet {
             else {
                 continue;
             };
-            let lookup = table
-                .reader
-                .get_at_cached(user_key, snapshot, &self.block_cache)?;
+            let lookup = table.reader.get_at_cached_with_policy(
+                user_key,
+                snapshot,
+                &self.block_cache,
+                fill_cache,
+            )?;
             if lookup != TableLookup::Missing {
                 return Ok(convert_lookup(lookup));
             }

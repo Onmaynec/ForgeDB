@@ -101,6 +101,42 @@ impl WriteBatch {
         Ok(())
     }
 
+    /// Appends a validated suffix without changing this batch on failure.
+    /// Both batches retain their original mutation order.
+    pub fn append(&mut self, suffix: &Self) -> Result<()> {
+        suffix.validate_against(&self.limits)?;
+        let count = self.len().checked_add(suffix.len()).ok_or_else(|| {
+            resource_limit(
+                "batch_operations",
+                self.limits.max_batch_operations,
+                usize::MAX,
+            )
+        })?;
+        let size = self
+            .encoded_size
+            .checked_add(suffix.encoded_size)
+            .ok_or_else(|| {
+                resource_limit("batch_encoded_size", self.limits.max_batch_size, usize::MAX)
+            })?;
+        if count > self.limits.max_batch_operations {
+            return Err(resource_limit(
+                "batch_operations",
+                self.limits.max_batch_operations,
+                count,
+            ));
+        }
+        if size > self.limits.max_batch_size {
+            return Err(resource_limit(
+                "batch_encoded_size",
+                self.limits.max_batch_size,
+                size,
+            ));
+        }
+        self.operations.extend_from_slice(&suffix.operations);
+        self.encoded_size = size;
+        Ok(())
+    }
+
     /// Возвращает очередь операций.
     #[must_use]
     pub fn operations(&self) -> &[BatchOperation] {

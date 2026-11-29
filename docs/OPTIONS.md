@@ -22,3 +22,7 @@
 Подробнее о cache: [CACHE_AND_PERFORMANCE.md](CACHE_AND_PERFORMANCE.md). Об условиях записи: [WRITE_PATH.md](WRITE_PATH.md). Политика проверок: [VALIDATION.md](VALIDATION.md).
 
 Фоновый режим и отдельный логический I/O rate limit: [BACKGROUND_ENGINE.md](BACKGROUND_ENGINE.md).
+
+## v1.4.0
+
+`GroupCommitOptions` (opt-in через Database::with_group_commit) задаёт max_requests, max_bytes и bounded collection delay. `block_cache_size` теперь делится на 1–16 независимых сегментов, суммарная квота не увеличивается. `ReadOptions::fill_cache=false` запрещает insertion при point/MultiGet miss. Подробно: [Performance Engine II](PERFORMANCE_ENGINE_II.md).

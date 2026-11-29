@@ -4,6 +4,7 @@
 //! В opt-in governor кэш разделяется между базами; очистка каталога предшествует unlock.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -58,31 +59,57 @@ impl CacheState {
 #[derive(Debug)]
 pub struct BlockCache {
     capacity_bytes: usize,
+    shards: Vec<CacheShard>,
+}
+
+#[derive(Debug)]
+struct CacheShard {
+    capacity_bytes: usize,
     state: Mutex<CacheState>,
 }
 
 impl BlockCache {
     #[must_use]
     pub fn new(capacity_bytes: usize) -> Self {
+        // Small caches retain full capacity for one block. Larger pools use
+        // fixed independent segments, each with an exact byte quota.
+        let count = (capacity_bytes / (256 * 1024)).clamp(1, 16);
         Self {
             capacity_bytes,
-            state: Mutex::new(CacheState::default()),
+            shards: (0..count)
+                .map(|index| CacheShard {
+                    capacity_bytes: capacity_bytes / count
+                        + usize::from(index < capacity_bytes % count),
+                    state: Mutex::new(CacheState::default()),
+                })
+                .collect(),
         }
     }
 
-    pub fn stats(&self) -> Result<CacheStats> {
-        let state = self.lock_state()?;
-        Ok(CacheStats {
-            hits: state.hits,
-            misses: state.misses,
-            evictions: state.evictions,
-            bypasses: state.bypasses,
-            resident_blocks: state.blocks.len(),
-            resident_bytes: state.bytes,
-            capacity_bytes: self.capacity_bytes,
-        })
+    fn shard(&self, key: &BlockKey) -> &CacheShard {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hash);
+        &self.shards[hash.finish() as usize % self.shards.len()]
     }
 
+    pub fn stats(&self) -> Result<CacheStats> {
+        let mut stats = CacheStats {
+            capacity_bytes: self.capacity_bytes,
+            ..CacheStats::default()
+        };
+        for shard in &self.shards {
+            let state = shard.lock_state()?;
+            stats.hits = stats.hits.saturating_add(state.hits);
+            stats.misses = stats.misses.saturating_add(state.misses);
+            stats.evictions = stats.evictions.saturating_add(state.evictions);
+            stats.bypasses = stats.bypasses.saturating_add(state.bypasses);
+            stats.resident_blocks = stats.resident_blocks.saturating_add(state.blocks.len());
+            stats.resident_bytes = stats.resident_bytes.saturating_add(state.bytes);
+        }
+        Ok(stats)
+    }
+
+    #[cfg(test)]
     pub(crate) fn get_or_decode<F>(
         &self,
         path: &Path,
@@ -93,9 +120,24 @@ impl BlockCache {
     where
         F: FnOnce() -> Result<Vec<TableEntry>>,
     {
+        self.get_or_decode_with_policy(path, file_number, block_index, true, decode)
+    }
+
+    pub(crate) fn get_or_decode_with_policy<F>(
+        &self,
+        path: &Path,
+        file_number: u64,
+        block_index: usize,
+        fill: bool,
+        decode: F,
+    ) -> Result<Arc<Vec<TableEntry>>>
+    where
+        F: FnOnce() -> Result<Vec<TableEntry>>,
+    {
         let key = (path.to_path_buf(), file_number, block_index);
+        let shard = self.shard(&key);
         {
-            let mut state = self.lock_state()?;
+            let mut state = shard.lock_state()?;
             if let Some(block) = state.blocks.get(&key) {
                 let entries = Arc::clone(&block.entries);
                 let previous = block.access;
@@ -115,8 +157,8 @@ impl BlockCache {
         // Неудачный decode никогда не помещается в кэш.
         let decoded = Arc::new(decode()?);
         let charge = estimated_bytes(decoded.as_ref())?;
-        let mut state = self.lock_state()?;
-        if self.capacity_bytes == 0 || charge > self.capacity_bytes {
+        let mut state = shard.lock_state()?;
+        if !fill || shard.capacity_bytes == 0 || charge > shard.capacity_bytes {
             state.bypasses = state.bypasses.saturating_add(1);
             return Ok(decoded);
         }
@@ -124,7 +166,7 @@ impl BlockCache {
         if let Some(existing) = state.blocks.get(&key) {
             return Ok(Arc::clone(&existing.entries));
         }
-        while state.bytes > self.capacity_bytes.saturating_sub(charge) {
+        while state.bytes > shard.capacity_bytes.saturating_sub(charge) {
             let Some((access, oldest)) = state.lru.iter().next().cloned() else {
                 return Err(Error::InternalInvariant {
                     invariant: "I-CACHE-LRU-NONEMPTY",
@@ -143,7 +185,7 @@ impl BlockCache {
             .checked_add(charge)
             .ok_or(Error::ResourceLimit {
                 resource: "block_cache_bytes",
-                limit: u64::try_from(self.capacity_bytes).unwrap_or(u64::MAX),
+                limit: u64::try_from(shard.capacity_bytes).unwrap_or(u64::MAX),
                 observed: u64::MAX,
             })?;
         state.blocks.insert(
@@ -175,23 +217,27 @@ impl BlockCache {
     }
 
     fn evict_matching(&self, matches: impl Fn(&BlockKey) -> bool) -> Result<()> {
-        let mut state = self.lock_state()?;
-        let keys = state
-            .blocks
-            .keys()
-            .filter(|key| matches(key))
-            .cloned()
-            .collect::<Vec<_>>();
-        for key in keys {
-            if let Some(discarded) = state.blocks.remove(&key) {
-                state.lru.remove(&(discarded.access, key));
-                state.bytes = state.bytes.saturating_sub(discarded.charge);
-                state.evictions = state.evictions.saturating_add(1);
+        for shard in &self.shards {
+            let mut state = shard.lock_state()?;
+            let keys = state
+                .blocks
+                .keys()
+                .filter(|key| matches(key))
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in keys {
+                if let Some(discarded) = state.blocks.remove(&key) {
+                    state.lru.remove(&(discarded.access, key));
+                    state.bytes = state.bytes.saturating_sub(discarded.charge);
+                    state.evictions = state.evictions.saturating_add(1);
+                }
             }
         }
         Ok(())
     }
+}
 
+impl CacheShard {
     fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, CacheState>> {
         self.state.lock().map_err(|_| Error::InternalInvariant {
             invariant: "I-BLOCK-CACHE-LOCK",
@@ -271,6 +317,50 @@ mod tests {
         assert_eq!(stats.resident_blocks, 0);
         assert_eq!(stats.hits, 0);
         assert_eq!(stats.bypasses, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn segmented_capacity_is_bounded_and_path_eviction_covers_all_shards() -> Result<()> {
+        let capacity = 1024 * 1024 + 3;
+        let cache = Arc::new(BlockCache::new(capacity));
+        assert_eq!(cache.shards.len(), 4);
+        assert_eq!(
+            cache
+                .shards
+                .iter()
+                .map(|shard| shard.capacity_bytes)
+                .sum::<usize>(),
+            capacity
+        );
+        std::thread::scope(|scope| -> Result<()> {
+            let mut joins = Vec::new();
+            for worker in 0..4 {
+                let cache = Arc::clone(&cache);
+                joins.push(scope.spawn(move || -> Result<()> {
+                    for index in 0..256 {
+                        cache.get_or_decode(Path::new("a"), worker, index, || block(b"test"))?;
+                        cache.get_or_decode_with_policy(
+                            Path::new("b"),
+                            worker,
+                            index,
+                            false,
+                            || block(b"bypass"),
+                        )?;
+                    }
+                    Ok(())
+                }));
+            }
+            for join in joins {
+                join.join().map_err(|_| Error::Closed)??;
+            }
+            Ok(())
+        })?;
+        let stats = cache.stats()?;
+        assert!(stats.resident_bytes <= capacity);
+        assert!(stats.bypasses >= 1024);
+        cache.evict_path(Path::new("a"))?;
+        assert_eq!(cache.stats()?.resident_bytes, 0);
         Ok(())
     }
 

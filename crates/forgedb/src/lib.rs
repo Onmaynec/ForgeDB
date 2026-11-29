@@ -31,7 +31,8 @@ mod write_options;
 
 pub use column_families::{ColumnFamilies, ColumnFamilyInfo};
 pub use database::{
-    BackgroundOptions, BackgroundStats, BackgroundTask, StreamingDatabase as Database,
+    BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,
+    StreamingDatabase as Database,
 };
 pub use forgedb_core::{
     BatchOperation, ColumnFamilyId, DatabaseId, Error, InternalKey, InternalKeyCodec,

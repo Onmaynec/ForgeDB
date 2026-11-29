@@ -1,7 +1,7 @@
 //! Bounded native SST read-handle cache for point and streaming reads.
 //!
-//! Один mutex удерживается на время seek/read: это осознанный обмен
-//! параллелизма на строгий лимит открытых handles без oversubscription.
+//! Pool lock protects metadata and admission only. Pinned handles cannot be
+//! evicted; Unix positional reads share a descriptor without sharing its cursor.
 //! Старые VersionSet разделяют один pool через Arc, а ownership удаления SST
 //! по-прежнему определяется reference-aware TableReader lifetime.
 
@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
 use forgedb_core::{DatabaseId, Error, Result};
-use forgedb_fs::{FileSystem, NativeFileSystem};
+use forgedb_fs::{FileSystem, NativeFileSystem, RandomAccessReader};
 
 use crate::{SST_HEADER_SIZE, TableMeta, decode_header, read_exact_at};
 
@@ -38,7 +38,7 @@ pub struct TableHandleStats {
 struct CachedHandle {
     identity: DatabaseId,
     number: u64,
-    file: File,
+    file: Arc<RwLock<File>>,
     access: u64,
 }
 
@@ -62,12 +62,13 @@ impl PoolState {
     }
 }
 
-/// Кэш native SST-файлов для GET/streaming reads, использующий общую mutex-границу.
+/// Кэш SST handles с pin-aware eviction и параллельными чтениями.
 /// Не кэширует декодированные blocks; этим занимается отдельный BlockCache.
 #[derive(Debug)]
 pub struct TableHandlePool {
     capacity: usize,
     state: Mutex<PoolState>,
+    changed: Condvar,
     waiting: AtomicUsize,
     active: AtomicUsize,
 }
@@ -78,6 +79,7 @@ impl TableHandlePool {
         Self {
             capacity,
             state: Mutex::new(PoolState::default()),
+            changed: Condvar::new(),
             waiting: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
         }
@@ -115,8 +117,8 @@ impl TableHandlePool {
     /// Reopen перепроверяет file length, header checksum, DB identity, number,
     /// sequence range. Data block checksum проверяется вызывающим кодом.
     ///
-    /// Serialized read гарантирует, что во время callback pooled File не
-    /// выселится/не будет удалён другим потоком.
+    /// Compatibility callback with exclusive access to this file cursor.
+    /// Different files can be read concurrently; the pool lock is not held.
     pub fn with_file<T>(
         &self,
         path: &Path,
@@ -124,10 +126,80 @@ impl TableHandlePool {
         metadata: &TableMeta,
         read: impl FnOnce(&mut File) -> Result<T>,
     ) -> Result<T> {
+        let lease = self.pin(path, identity, metadata)?;
         let waiting = Gauge::enter(&self.waiting);
-        let mut state = self.lock()?;
+        let mut file = lease.file()?.write().map_err(|_| file_lock_error())?;
         drop(waiting);
         let _active = Gauge::enter(&self.active);
+        read(&mut file)
+    }
+
+    /// Uses positional I/O on Unix, a per-file cursor lock elsewhere.
+    /// No duplicate file descriptors; pinned handles count toward the capacity.
+    pub fn with_reader<T>(
+        &self,
+        path: &Path,
+        identity: DatabaseId,
+        metadata: &TableMeta,
+        read: impl FnOnce(&mut dyn RandomAccessReader) -> Result<T>,
+    ) -> Result<T> {
+        #[cfg(unix)]
+        {
+            let lease = self.pin(path, identity, metadata)?;
+            let waiting = Gauge::enter(&self.waiting);
+            let file = lease.file()?.read().map_err(|_| file_lock_error())?;
+            drop(waiting);
+            let _active = Gauge::enter(&self.active);
+            let mut reader = PositionedReader {
+                file: &file,
+                offset: 0,
+            };
+            read(&mut reader)
+        }
+        #[cfg(not(unix))]
+        self.with_file(path, identity, metadata, |file| read(file))
+    }
+
+    fn wait<'a>(&self, state: MutexGuard<'a, PoolState>) -> Result<MutexGuard<'a, PoolState>> {
+        self.changed.wait(state).map_err(|_| file_lock_error())
+    }
+
+    fn pin(
+        &self,
+        path: &Path,
+        identity: DatabaseId,
+        metadata: &TableMeta,
+    ) -> Result<HandleLease<'_>> {
+        let waiting = Gauge::enter(&self.waiting);
+        let mut state = self.lock()?;
+        if self.capacity == 0 {
+            return Err(Error::invalid_argument(
+                "table_cache_capacity",
+                "table cache capacity должен быть больше нуля",
+            ));
+        }
+        // Capacity includes pinned handles. Wait when every resident handle is
+        // active; never close a pinned descriptor or temporarily oversubscribe.
+        while !state.opened.contains_key(path) && state.opened.len() >= self.capacity {
+            let candidate = state
+                .lru
+                .iter()
+                .find(|(_, path)| {
+                    state
+                        .opened
+                        .get(path)
+                        .is_some_and(|handle| Arc::strong_count(&handle.file) == 1)
+                })
+                .cloned();
+            if let Some((access, oldest)) = candidate {
+                state.lru.remove(&(access, oldest.clone()));
+                state.opened.remove(&oldest);
+                state.evictions = state.evictions.saturating_add(1);
+                break;
+            }
+            state = self.wait(state)?;
+        }
+        drop(waiting);
         let number = metadata.file_number;
         let was_open = state.opened.contains_key(path);
         if let Some(existing) = state.opened.get(path) {
@@ -138,36 +210,6 @@ impl TableHandlePool {
                 ));
             }
         } else {
-            if self.capacity == 0 {
-                return Err(Error::invalid_argument(
-                    "table_cache_capacity",
-                    "table cache capacity должен быть больше нуля",
-                ));
-            }
-            // Ordered (last-access, number) LRU: O(log N) вместо
-            // линейного обхода всех resident handles при каждом eviction.
-            // Сначала закрываем старый FD, чтобы не превышать budget на reopen.
-            if state.opened.len() >= self.capacity {
-                let (access, oldest) =
-                    state
-                        .lru
-                        .iter()
-                        .next()
-                        .cloned()
-                        .ok_or(Error::InternalInvariant {
-                            invariant: "I-SST-HANDLE-LRU",
-                            reason: "open_handles > 0, но LRU пуст".to_owned(),
-                        })?;
-                state.lru.remove(&(access, oldest.clone()));
-                state
-                    .opened
-                    .remove(&oldest)
-                    .ok_or(Error::InternalInvariant {
-                        invariant: "I-SST-HANDLE-LRU",
-                        reason: "LRU ссылается на отсутствующий File".to_owned(),
-                    })?;
-                state.evictions = state.evictions.saturating_add(1);
-            }
             let actual_size = NativeFileSystem.file_size(path)?;
             if actual_size != metadata.file_size {
                 return Err(Error::corruption(
@@ -199,7 +241,7 @@ impl TableHandlePool {
                 CachedHandle {
                     identity,
                     number,
-                    file,
+                    file: Arc::new(RwLock::new(file)),
                     access,
                 },
             );
@@ -233,7 +275,10 @@ impl TableHandlePool {
             reason: "открытый reader отсутствует в pool".to_owned(),
         })?;
         entry.access = access;
-        read(&mut entry.file)
+        Ok(HandleLease {
+            pool: self,
+            file: Some(Arc::clone(&entry.file)),
+        })
     }
 
     /// При удалении retired SST закрыть cached handle ДО Windows remove_file.
@@ -244,7 +289,15 @@ impl TableHandlePool {
 
     /// Evict only the specified path in a shared pool.
     pub fn evict_path(&self, path: &Path) -> Result<()> {
-        Self::remove_path(&mut *self.lock()?, path)
+        let mut state = self.lock()?;
+        while state
+            .opened
+            .get(path)
+            .is_some_and(|handle| Arc::strong_count(&handle.file) > 1)
+        {
+            state = self.wait(state)?;
+        }
+        Self::remove_path(&mut state, path)
     }
 
     /// Release all cached handles belonging to one database.
@@ -261,6 +314,13 @@ impl TableHandlePool {
             .map(|(p, _)| p.clone())
             .collect::<Vec<_>>();
         for path in paths {
+            while state
+                .opened
+                .get(&path)
+                .is_some_and(|handle| Arc::strong_count(&handle.file) > 1)
+            {
+                state = self.wait(state)?;
+            }
             Self::remove_path(&mut state, &path)?;
         }
         Ok(())
@@ -293,5 +353,75 @@ impl<'a> Gauge<'a> {
 impl Drop for Gauge<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn file_lock_error() -> Error {
+    Error::InternalInvariant {
+        invariant: "I-SST-HANDLE-LOCK",
+        reason: "SST handle lock poisoned".into(),
+    }
+}
+
+struct HandleLease<'a> {
+    pool: &'a TableHandlePool,
+    file: Option<Arc<RwLock<File>>>,
+}
+
+impl HandleLease<'_> {
+    fn file(&self) -> Result<&RwLock<File>> {
+        // File is Some throughout the callback. Drop takes it after the read.
+        self.file.as_deref().ok_or_else(file_lock_error)
+    }
+}
+impl Drop for HandleLease<'_> {
+    fn drop(&mut self) {
+        let _state = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(self.file.take());
+        self.pool.changed.notify_all();
+    }
+}
+
+#[cfg(unix)]
+struct PositionedReader<'a> {
+    file: &'a File,
+    offset: u64,
+}
+
+#[cfg(unix)]
+impl std::io::Read for PositionedReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let count = self.file.read_at(buffer, self.offset)?;
+        self.offset = self
+            .offset
+            .checked_add(count as u64)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(count)
+    }
+}
+
+#[cfg(unix)]
+impl std::io::Seek for PositionedReader<'_> {
+    fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
+        use std::io::{ErrorKind, SeekFrom};
+        self.offset = match position {
+            SeekFrom::Start(offset) => offset,
+            SeekFrom::Current(delta) => self
+                .offset
+                .checked_add_signed(delta)
+                .ok_or(ErrorKind::InvalidInput)?,
+            SeekFrom::End(delta) => self
+                .file
+                .metadata()?
+                .len()
+                .checked_add_signed(delta)
+                .ok_or(ErrorKind::InvalidInput)?,
+        };
+        Ok(self.offset)
     }
 }

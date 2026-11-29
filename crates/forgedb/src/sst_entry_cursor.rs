@@ -70,6 +70,9 @@ pub(crate) struct SstEntryCursor {
     smallest_sequence: Option<SequenceNumber>,
     largest_sequence: Option<SequenceNumber>,
     finished: bool,
+    reverse: bool,
+    prefetch: bool,
+    prefetched: Option<(Vec<u8>, Option<Lease>)>,
     #[cfg(test)]
     blocks_loaded: usize,
     #[cfg(test)]
@@ -94,9 +97,12 @@ impl SstEntryCursor {
             max_file_size,
             verify_checksums,
             &ManagedFs::default(),
+            false,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn open_managed(
         path: &Path,
         expected_database_id: DatabaseId,
@@ -105,6 +111,8 @@ impl SstEntryCursor {
         max_file_size: u64,
         verify_checksums: bool,
         filesystem: &ManagedFs,
+        reverse: bool,
+        prefetch: bool,
     ) -> Result<Self> {
         metadata.validate(limits)?;
         let physical_size = std::fs::metadata(path)
@@ -190,7 +198,7 @@ impl SstEntryCursor {
             physical_size,
             footer_offset,
         )?;
-        let data_handles = index
+        let mut data_handles = index
             .into_iter()
             .map(|(_, handle)| handle)
             .collect::<Vec<_>>();
@@ -202,6 +210,9 @@ impl SstEntryCursor {
         all_handles.push(properties_handle);
         ensure_non_overlapping(path, &all_handles)?;
 
+        if reverse {
+            data_handles.reverse();
+        }
         let budget = filesystem.0.as_ref().map(|r| Arc::clone(&r.iterators));
         let index_bytes = data_handles
             .capacity()
@@ -234,6 +245,9 @@ impl SstEntryCursor {
             smallest_sequence: None,
             largest_sequence: None,
             finished: false,
+            reverse,
+            prefetch,
+            prefetched: None,
             #[cfg(test)]
             blocks_loaded: 0,
             #[cfg(test)]
@@ -258,6 +272,33 @@ impl SstEntryCursor {
         pool: Arc<TableHandlePool>,
         filesystem: &ManagedFs,
     ) -> Result<Self> {
+        Self::open_pooled_direction(
+            path,
+            expected_database_id,
+            metadata,
+            limits,
+            max_file_size,
+            verify_checksums,
+            pool,
+            filesystem,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_pooled_direction(
+        path: &Path,
+        expected_database_id: DatabaseId,
+        metadata: &TableMeta,
+        limits: &Limits,
+        max_file_size: u64,
+        verify_checksums: bool,
+        pool: Arc<TableHandlePool>,
+        filesystem: &ManagedFs,
+        reverse: bool,
+        prefetch: bool,
+    ) -> Result<Self> {
         let mut cursor = Self::open_managed(
             path,
             expected_database_id,
@@ -266,6 +307,8 @@ impl SstEntryCursor {
             max_file_size,
             verify_checksums,
             filesystem,
+            reverse,
+            prefetch,
         )?;
         // Init File закрывается, прежде чем cursor становится доступен caller.
         cursor.file = None;
@@ -276,6 +319,68 @@ impl SstEntryCursor {
     /// Approximate retained cursor/index bytes, cached at block boundaries.
     pub(crate) fn merge_resident_bytes(&self) -> u64 {
         self.index_bytes.saturating_add(self.block_bytes) as u64
+    }
+
+    fn read_data_payload(&mut self, handle: BlockHandle) -> Result<Vec<u8>> {
+        const READ_AHEAD_BYTES: u64 = 128 * 1024;
+        if let Some((bytes, _lease)) = self.prefetched.take() {
+            return check_block(
+                &self.path,
+                bytes,
+                "SSTable data block",
+                self.verify_checksums,
+            );
+        }
+        // One adjacent encoded block only; no extra file/worker. If the
+        // optional governor lease is unavailable we fall back to one read.
+        let next = self
+            .data_handles
+            .get(self.next_block)
+            .copied()
+            .filter(|next| {
+                self.prefetch
+                    && !self.reverse
+                    && handle.offset.checked_add(handle.length) == Some(next.offset)
+                    && handle.length.saturating_add(next.length) <= READ_AHEAD_BYTES
+            });
+        let extra = next.and_then(|next| {
+            reserve(self.budget.as_ref(), next.length as usize)
+                .ok()
+                .map(|lease| (next.length, lease))
+        });
+        let length = usize::try_from(handle.length).map_err(|_| Error::ResourceLimit {
+            resource: "sstable_block_length",
+            limit: usize::MAX as u64,
+            observed: handle.length,
+        })?;
+        let total = length
+            .checked_add(extra.as_ref().map_or(0, |(bytes, _)| *bytes as usize))
+            .ok_or(Error::ResourceLimit {
+                resource: "read_ahead_length",
+                limit: usize::MAX as u64,
+                observed: u64::MAX,
+            })?;
+        let read = |file: &mut dyn forgedb_fs::RandomAccessReader| {
+            read_exact_at(file, &self.path, handle.offset, total, "read_sstable_block")
+        };
+        let mut bytes = if let Some(pool) = &self.pool {
+            pool.with_reader(&self.path, self.database_id, &self.metadata, read)?
+        } else {
+            let file = self.file.as_mut().ok_or(Error::InternalInvariant {
+                invariant: "I-SST-CURSOR-FILE",
+                reason: "cursor не имеет ни pooled handle, ни собственного файла".into(),
+            })?;
+            read(file)?
+        };
+        if let Some((_, lease)) = extra {
+            self.prefetched = Some((bytes.split_off(length), lease));
+        }
+        check_block(
+            &self.path,
+            bytes,
+            "SSTable data block",
+            self.verify_checksums,
+        )
     }
 
     fn load_next_block(&mut self) -> Result<()> {
@@ -293,30 +398,11 @@ impl SstEntryCursor {
                 limit: u64::MAX,
                 observed: u64::MAX,
             })?;
-            let payload = if let Some(pool) = &self.pool {
-                pool.with_file(&self.path, self.database_id, &self.metadata, |file| {
-                    read_block_from_file(
-                        file,
-                        &self.path,
-                        handle,
-                        "SSTable data block",
-                        self.verify_checksums,
-                    )
-                })?
-            } else {
-                let file = self.file.as_mut().ok_or(Error::InternalInvariant {
-                    invariant: "I-SST-CURSOR-FILE",
-                    reason: "cursor не имеет ни pooled handle, ни собственного файла".to_owned(),
-                })?;
-                read_block_from_file(
-                    file,
-                    &self.path,
-                    handle,
-                    "SSTable data block",
-                    self.verify_checksums,
-                )?
-            };
-            let entries = decode_data_block(&self.path, &payload, self.limits)?;
+            let payload = self.read_data_payload(handle)?;
+            let mut entries = decode_data_block(&self.path, &payload, self.limits)?;
+            if self.reverse {
+                entries.reverse();
+            }
             let charge = entries.iter().fold(
                 entries
                     .capacity()
@@ -338,7 +424,13 @@ impl SstEntryCursor {
                 .previous_block_last
                 .as_ref()
                 .zip(entries.first())
-                .is_some_and(|(previous, first)| previous >= &first.internal_key)
+                .is_some_and(|(previous, first)| {
+                    if self.reverse {
+                        previous <= &first.internal_key
+                    } else {
+                        previous >= &first.internal_key
+                    }
+                })
             {
                 return Err(corruption(
                     &self.path,
@@ -428,8 +520,19 @@ impl SstEntryCursor {
                 "entry count не совпадает с MANIFEST",
             ));
         }
-        if self.first_user_key.as_deref() != Some(self.metadata.smallest_user_key.as_slice())
-            || self.last_user_key.as_deref() != Some(self.metadata.largest_user_key.as_slice())
+        let (first, last) = if self.reverse {
+            (
+                &self.metadata.largest_user_key,
+                &self.metadata.smallest_user_key,
+            )
+        } else {
+            (
+                &self.metadata.smallest_user_key,
+                &self.metadata.largest_user_key,
+            )
+        };
+        if self.first_user_key.as_deref() != Some(first.as_slice())
+            || self.last_user_key.as_deref() != Some(last.as_slice())
         {
             return Err(corruption(
                 &self.path,
@@ -489,7 +592,7 @@ impl EntryCursor for SstEntryCursor {
 }
 
 fn read_exact_at(
-    file: &mut (impl Read + Seek),
+    file: &mut (impl Read + Seek + ?Sized),
     path: &Path,
     offset: u64,
     length: usize,
@@ -504,7 +607,7 @@ fn read_exact_at(
 }
 
 fn read_block_from_file(
-    file: &mut (impl Read + Seek),
+    file: &mut (impl Read + Seek + ?Sized),
     path: &Path,
     handle: BlockHandle,
     component: &'static str,
@@ -515,7 +618,16 @@ fn read_block_from_file(
         limit: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
         observed: handle.length,
     })?;
-    let mut block = read_exact_at(file, path, handle.offset, length, "read_sstable_block")?;
+    let block = read_exact_at(file, path, handle.offset, length, "read_sstable_block")?;
+    check_block(path, block, component, verify_checksums)
+}
+
+fn check_block(
+    path: &Path,
+    mut block: Vec<u8>,
+    component: &'static str,
+    verify_checksums: bool,
+) -> Result<Vec<u8>> {
     let payload_end = block
         .len()
         .checked_sub(BLOCK_TRAILER_SIZE)

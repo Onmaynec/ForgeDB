@@ -18,7 +18,7 @@ v0.6.0 ускоряет point reads и optimistic transaction conflict validatio
 
 Внутри L1+ выбранный файл находится бинарным поиском по непересекающимся диапазонам. Отсутствующий ключ не требует сканирования всей таблицы.
 
-Transaction validation использует `latest_sequence_after_cached`, сравнивает committed sequence с BEGIN snapshot и сохраняет write-write conflict guarantees v0.5.0, включая ABA. Прежний `read_entries` остаётся для compaction и deep verification, но не используется на обычном point lookup.
+Transaction validation использует `latest_sequence_after_cached`, сравнивает committed sequence с BEGIN snapshot и сохраняет write-write conflict guarantees v0.5.0, включая ABA. Прежний `read_entries` применялся для compaction до streaming merge; не используется на обычном point lookup.
 
 ## Bounded decoded-block cache
 
@@ -44,7 +44,7 @@ println!("hits={}, misses={}, evictions={}", stats.hits, stats.misses, stats.evi
 
 При открытии базы каждый SST проверяется (header/footer/index/filter/properties), но начальный FD не удерживается. Когда требуется физически прочитать data block, pool выбирает resident handle либо выселяет старейший FD и заново открывает immutable файл по canonical SST path. Reopen проверяет file size, DB identity, SST number, sequence range и header checksum, затем обычный CRC32C блока. Shared `Arc<TableHandlePool>` используется всеми `VersionSet` поколениями.
 
-Чтения и LRU eviction сериализованы одним mutex — strict point-read pool capacity соблюдается, но параллельный I/O может быть медленнее при contention. До сравнительных benchmark нельзя утверждать универсальное ускорение.
+До v1.4.0 чтения и LRU eviction сериализовались одним mutex. С v1.4.0 callback читает вне pool mutex с pin-aware eviction. До сравнительных benchmark нельзя утверждать универсальное ускорение.
 
 Метрики можно получить через `Database::table_handle_stats()` или `ColumnFamilies::table_handle_stats(id)`:
 
@@ -59,15 +59,15 @@ println!("open={}/{} hits={} misses={} evictions={} reopens={}",
 
 ## Streaming scan и compaction inputs: общий LRU (v0.8.2)
 
-Ранее `SstEntryCursor` удерживал свой `File` на весь срок `DbIterator`. Начиная с v0.8.2 constructor `open_pooled` закрывает initial File после проверки header/footer/index/filter/properties и первого data block. Последующие блоки читаются под общим mutex через native `TableHandlePool`; проверка CRC32C и повторная проверка identity/header/size при reopen остаются.
+Ранее `SstEntryCursor` удерживал свой `File` на весь срок `DbIterator`. Начиная с v0.8.2 constructor `open_pooled` закрывает initial File после проверки header/footer/index/filter/properties и первого data block. Последующие блоки читаются через native `TableHandlePool` (до v1.4.0 под общим mutex); проверка CRC32C и повторная проверка identity/header/size при reopen остаются.
 
-Compaction input reader тоже использует этот pool, поэтому обычные GET, streaming scan и compaction input не держат отдельные долгоживущие SST handles. Однако compaction output builder и merge entries остаются прежними: нет обещания fully streaming merge или меньшего RSS.
+Compaction input reader тоже использует этот pool, поэтому обычные GET, streaming scan и compaction input не держат отдельные долгоживущие SST handles. Это историческая граница v0.8.2: с v1.3.0 compaction использует streaming merge; меньший RSS не гарантируется.
 
 `table_cache_capacity` — resident limit **только одного SST read pool**; начальный cursor metadata validation кратковременно открывает File вне pool. Поэтому `open_handles <= capacity` не означает, что число всех OS FD не может превышать capacity. Отдельные handles: WAL/MANIFEST, SST outputs, deep verify и именованные child databases. Метрика `Database::table_handle_stats()` измеряет именно pool. Benchmark latency/throughput нужно сравнивать отдельно, поскольку shared mutex может усиливать contention.
 
 ## Hot-path оптимизации v0.9.0
 
-**Native FD LRU:** `TableHandlePool` хранит `BTreeMap<file_number, File>` с metadata и отдельный упорядоченный `BTreeSet<(access_clock, file_number)>`. Выбор oldest handle при miss больше не сканирует N открытых файлов, а занимает O(log N); обновление индекса на hit/miss тоже O(log N) и добавляет O(N) служебной памяти. Пул как раньше синхронизован mutex, из него не следует автоматического улучшения latency при маленьком budget.
+**Native FD LRU:** `TableHandlePool` хранит `BTreeMap<file_number, File>` с metadata и отдельный упорядоченный `BTreeSet<(access_clock, file_number)>`. Выбор oldest handle при miss больше не сканирует N открытых файлов, а занимает O(log N); обновление индекса на hit/miss тоже O(log N) и добавляет O(N) служебной памяти. Исторически pooled callback был под общим mutex; с v1.4.0 чтения выполняются вне него.
 
 **Snapshot merge:** `DbIterator` на каждой позиции не копирует полный value для проверки порядка. Ветви невидимых MVCC версий и уже подавленных older versions не клонируют values. Это особенно важно для больших записей и истории перезаписей; data block decode и проверки checksum остаются обязательными.
 
@@ -121,3 +121,7 @@ cargo run --locked --release -p forgedb --example point_lookup_bench -- 8192 500
 Persisted-format impact: **нет**. WAL V1, SSTable V1, MANIFEST V2 (reader также V1), CURRENT V1. Data blocks не переписываются при cache fill или cleanup. `verify(VerifyOptions::deep())` проверяет содержимое исходных live SST независимым полным reader path; кэш не скрывает persisted corruption.
 
 См. [READ_PATH.md](READ_PATH.md), [COMPACTION.md](COMPACTION.md), [RECOVERY.md](RECOVERY.md), [INVARIANTS.md](INVARIANTS.md) и ADR 0012/0013.
+
+## v1.4.0
+
+Pin-aware SST handles, segmented cache (1–16 shards с фиксированными квотами), B-tree memtable seeks, binary seek внутри blocks и Bloom по distinct user keys. Детали, исключения и воспроизводимые сравнения: [Performance Engine II](PERFORMANCE_ENGINE_II.md), [benchmark](BENCHMARK_ENGINES.md).

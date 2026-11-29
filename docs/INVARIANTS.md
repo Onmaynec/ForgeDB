@@ -109,3 +109,10 @@ I-041–I-047 подтверждены проверками feature head `70bdad
 | I-084 | Background failure блокирует admission; fatal WAL/MANIFEST не сбрасывается retry. | fault_tests |
 | I-085 | Streaming merge сохраняет snapshots и user-key groups, ограничивает estimated resident bytes. | background_engine_v130, deep verify |
 | I-086 | Close/drop join worker до освобождения LOCK; read leases продолжают pin. | background_engine_v130 |
+
+### Performance Engine II (v1.4.0)
+
+- Group Sync acknowledgement only after existing WAL frame sync and publication; group failure не вызывает повтор uncertain append. Queue bounded, transaction checks не группируются.
+- Pinned FD никогда не evict; capacity включает активные handles, reopen identity/checksum обязательны.
+- Сумма cache shard budgets равна прежней capacity.
+- MultiGet — одна sequence/version; reverse scan descending user keys с latest visible value или tombstone. Prefetch не обходит checksum при использовании блока.

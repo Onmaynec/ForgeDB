@@ -4,6 +4,18 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
+## [1.4.0] — 2026-11-29
+
+### Performance Engine II
+
+- Opt-in bounded WAL group commit для overlapping Sync writes; один V1 frame и sync, прежний fatal-on-I/O.
+- Parallel SST I/O вне pool mutex, pin-aware FD eviction, Unix positional reads, Windows per-file locking.
+- Segmented cache с точным суммарным byte limit, fill_cache, B-tree memtable seeks, unique-key Bloom.
+- MultiGet, binary prefix, streaming reverse, bounded adjacent read-ahead, chunked bulk load.
+- Regression/fault tests; isolated comparison harness ForgeDB/RocksDB/redb/Fjall и compatibility v1.0.0–v1.3.0.
+
+Без изменений persisted formats и старых API. Group commit явно подключаемый, transaction validation не группируется, per-file Windows locking сохранён; bulk ingestion не является полной транзакцией.
+
 ## [1.3.0] — 2026-11-29
 
 ### Background Engine

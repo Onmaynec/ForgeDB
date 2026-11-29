@@ -49,9 +49,14 @@ jobs:
         run: python scripts/check_compatibility.py --baseline v1.1.0
       - name: Проверка совместимости v1.2.0
         run: python scripts/check_compatibility.py --baseline v1.2.0
+      - name: Проверка совместимости v1.3.0
+        run: python scripts/check_compatibility.py --baseline v1.3.0
       - name: Background latency benchmark (Linux, metrics only)
         if: runner.os == 'Linux'
         run: python scripts/benchmark_background.py --writes 1200 --current-only
+      - name: Engine benchmark smoke (ForgeDB only)
+        if: runner.os == 'Linux'
+        run: python scripts/benchmark_engines.py --engine forge --engine forge-group --keys 128
       - name: Проверка registry workspace
         if: runner.os == 'Linux'
         shell: bash
