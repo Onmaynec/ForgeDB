@@ -1,14 +1,12 @@
-# ForgeDB v1.3.0 — Background Engine
+# ForgeDB v1.4.0 — Performance Engine II
 
-Совместимый minor-релиз с явно подключаемым фоновым обслуживанием.
+- Opt-in GroupCommitOptions, bounded caller-led queue; Sync подтверждается после одного обычного persisted WAL V1 frame на группу.
+- Pin-aware SST LRU: parallel distinct-file reads на всех поддерживаемых ОС, Unix positional same-file reads. Строгий FD cap.
+- Segmented decoded-block cache, реальный fill_cache policy, B-tree memtable lookup, Bloom по уникальным user keys, binary seek внутри decoded block.
+- MultiGet, binary prefix scans, streaming reverse iterator, bounded adjacent prefetch, chunked bulk_load.
+- Тесты group sync failure, одновременных writers и MultiGet, snapshot/tombstones, pinned handles, cache policies и совместимости v1.0.0–v1.3.0.
+- Независимый benchmark workspace для ForgeDB, RocksDB, redb, Fjall; сравнительные измерения Sync workloads.
 
-- `Database::open_background` и `open_background_with_resources`: один maintenance worker, два coalesced requests без бесконтрольного роста очереди.
-- Мягкие пороги mutable memtable и размера WAL; L0 slowdown/stop, приоритет pending flush и compaction, ограниченный retry до WAL append.
-- Streaming k-way merge: один decoded block на source, один output chunk, retention MVCC и durable per-output reservation.
-- Кооперативная отмена до MANIFEST installation; durable retired SST GC вне state mutex; graceful shutdown с join и пробуждением stalled writers.
-- `BackgroundOptions` с логическим I/O pacing, `background_stats`, asynchronous flush request, wait/cancel/retry; sticky фоновые ошибки.
-- Регрессии concurrent writers/snapshots, shared governor, fault injection, отмена после output/retirement intent; benchmark P95/P99 против v1.0.0.
+Существующие APIs и persisted layouts сохраняются. Grouping только opt-in, транзакции/NoSync/DisableWal не группируются; Windows per-file cursor lock остаётся. Bulk load атомарен по chunk, не по целому input. Read-ahead bounded synchronous; сравнения performance зависят от машины/FS/workload.
 
-**Совместимость:** существующие Rust API, WAL/SST/MANIFEST/retirement journal/CF/archive layouts неизменны. Прежние open и CLI остаются синхронными. В background mode поддерживается ровно один maintenance slot, max_background_* = 1; process-wide worker pool и parallel compaction не заявляются. I/O pacing и memory accounting оценочные; benchmark не SLA.
-
-Подробнее: [фоновый движок](docs/BACKGROUND_ENGINE.md), [benchmark](docs/BENCHMARK_BACKGROUND.md), [ADR 0024](docs/adr/0024-bounded-background-worker.md).
+[Детали](https://github.com/Onmaynec/ForgeDB/blob/v1.4.0/docs/PERFORMANCE_ENGINE_II.md) · [Benchmark](https://github.com/Onmaynec/ForgeDB/blob/v1.4.0/docs/BENCHMARK_ENGINES.md) · [ADR 0025](https://github.com/Onmaynec/ForgeDB/blob/v1.4.0/docs/adr/0025-performance-engine-ii.md)

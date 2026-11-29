@@ -4,10 +4,10 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 
 ## Статус версий
 
-- текущая версия исходников: **v1.3.0 — Background Engine**;
+- текущая версия исходников: **v1.4.0 — Performance Engine II**;
 - первый стабильный выпуск: **[v1.0.0](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.0.0)**;
 - опубликованные бинарники: [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases);
-- оставшиеся задачи: **#35 — mixed-family transactions, #27 — crates.io package name**; #31 — общий FD budget доступен opt-in; независимые opens остаются вне него..
+- оставшиеся задачи: **#35 — mixed-family transactions, #27 — crates.io package name**; #31 — общий FD budget доступен opt-in; независимые opens остаются вне него.
 
 ## Возможности ForgeDB 1.x
 
@@ -19,7 +19,8 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 - cheap snapshots и snapshot-aware point reads;
 - immutable `VersionSet`;
 - L0 newest-first lookup и non-overlapping L1+;
-- forward merge iterator и block-at-a-time SSTable cursors;
+- forward/reverse merge iterators, binary prefix scans и block-at-a-time SSTable cursors;
+- MultiGet на одном snapshot, opt-in group commit, chunked bulk ingestion и bounded read-ahead;
 - bounded-memory range scan с bounds и limit;
 - L0 → L1 и Ln → Ln+1 leveled compaction;
 - MVCC-aware retention и conservative bottommost tombstone dropping;
@@ -42,6 +43,28 @@ ForgeDB — встраиваемый key-value storage engine на Rust. Про�
 - best-effort reference-aware SST cleanup после успешной compaction (в рамках текущего open handle).
 - lazy random-access SST reader: header/footer и служебные blocks проверяются при открытии, data blocks читаются при запросе с CRC32C;
 - measurement throughput и read latency p50/p95/p99 в `point_lookup_bench`.
+
+## v1.4.0 — Performance Engine II
+
+Групповой WAL commit, parallel pinned SST I/O, segmented cache, ускоренные memtable seeks и Bloom build. Новые `multi_get`, `scan_prefix`, `scan_reverse`, `scan_prefetch`, `bulk_load`.
+
+```rust
+use forgedb::{Database, GroupCommitOptions, Options, ReadOptions, WriteOptions};
+
+fn main() -> forgedb::Result<()> {
+    let db = Database::open("./data", Options::default())?
+        .with_group_commit(GroupCommitOptions::default())?;
+    db.bulk_load([(b"p/a", b"1"), (b"p/b", b"2")], WriteOptions::sync())?;
+    let values = db.multi_get(&[b"p/a", b"p/b"], ReadOptions::default())?;
+    println!("{values:?}");
+    for row in db.scan_reverse(.., ReadOptions::default().with_limit(10))? {
+        println!("{:?}", row?);
+    }
+    db.close()
+}
+```
+
+[Performance Engine II](docs/PERFORMANCE_ENGINE_II.md) · [сравнительный benchmark](docs/BENCHMARK_ENGINES.md) · [релиз v1.4.0](docs/releases/V1.4.0.md).
 
 ## v1.3.0 — Background Engine
 
@@ -133,7 +156,7 @@ forgedb doctor ./restored-data --deep
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.3.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.4.0" }
 ```
 
 Статус, приемочные критерии и риски: [GA_READINESS](docs/GA_READINESS.md), [релиз v1.0.0](docs/releases/V1.0.0.md), [архив V1](docs/formats/LOGICAL_ARCHIVE_V1.md), [ADR 0020](docs/adr/0020-stable-ga-portable-archive.md).
@@ -385,7 +408,7 @@ cargo build --locked --workspace --release
 
 Основная CI matrix: Ubuntu stable, Windows stable и Rust 1.89.
 
-## Ограничения v1.3.0
+## Ограничения v1.4.0
 
 - isolation — snapshot isolation, не serializable;
 - обязательна write-write conflict detection, но full read-write validation пока отсутствует;
@@ -399,11 +422,16 @@ cargo build --locked --workspace --release
 - при обычном open per-DB SST read pool ограничен `table_cache_capacity`; общий opt-in governor дополнительно учитывает validation, writers, LOCK и participating families. Независимые opens, сторонние дескрипторы, RSS и произвольные буферы caller вне этого контракта;
 - data blocks проверяются при обращении; индекс, фильтр, свойства и footer — при открытии; deep verify независимо проверяет полное содержимое;
 - benchmark не задаёт фиксированных performance thresholds: результаты зависят от среды;
-- reverse iterator и range tombstones отсутствуют;
+- range tombstones отсутствуют;
+- group commit opt-in для overlapping Sync writes, транзакции/NoSync/DisableWal не группируются; Windows same-file I/O использует per-file lock;
+- bulk load atomic по chunk; prefetch — ограниченное последовательное read-ahead, не отдельный I/O scheduler;
 - normal recovery не удаляет произвольные orphan/unknown files.
 
 ## Документация
 
+- [`docs/releases/V1.4.0.md`](docs/releases/V1.4.0.md);
+- [`docs/PERFORMANCE_ENGINE_II.md`](docs/PERFORMANCE_ENGINE_II.md);
+- [`docs/BENCHMARK_ENGINES.md`](docs/BENCHMARK_ENGINES.md);
 - [`docs/releases/V1.3.0.md`](docs/releases/V1.3.0.md);
 - [`docs/BACKGROUND_ENGINE.md`](docs/BACKGROUND_ENGINE.md);
 - [`docs/BENCHMARK_BACKGROUND.md`](docs/BENCHMARK_BACKGROUND.md);

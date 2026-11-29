@@ -545,6 +545,17 @@ impl TableReader {
         snapshot: Option<SequenceNumber>,
         cache: &BlockCache,
     ) -> Result<TableLookup> {
+        self.get_at_cached_with_policy(user_key, snapshot, cache, true)
+    }
+
+    /// Allows cache hits but bypasses insertions on miss when fill_cache=false.
+    pub fn get_at_cached_with_policy(
+        &self,
+        user_key: &[u8],
+        snapshot: Option<SequenceNumber>,
+        cache: &BlockCache,
+        fill_cache: bool,
+    ) -> Result<TableLookup> {
         self.limits.validate_key(user_key)?;
         let Some(snapshot) = snapshot else {
             return Ok(TableLookup::Missing);
@@ -553,8 +564,9 @@ impl TableReader {
             return Ok(TableLookup::Missing);
         };
         for (index, _) in self.index.iter().enumerate().skip(first) {
-            let entries = self.cached_entries(index, cache)?;
-            for entry in entries.iter() {
+            let entries = self.cached_entries_with_policy(index, cache, fill_cache)?;
+            let first = entries.partition_point(|entry| entry.internal_key.user_key() < user_key);
+            for entry in entries.iter().skip(first) {
                 match entry.internal_key.user_key().cmp(user_key) {
                     Ordering::Less => continue,
                     Ordering::Greater => return Ok(TableLookup::Missing),
@@ -615,6 +627,15 @@ impl TableReader {
         index: usize,
         cache: &BlockCache,
     ) -> Result<std::sync::Arc<Vec<TableEntry>>> {
+        self.cached_entries_with_policy(index, cache, true)
+    }
+
+    fn cached_entries_with_policy(
+        &self,
+        index: usize,
+        cache: &BlockCache,
+        fill_cache: bool,
+    ) -> Result<std::sync::Arc<Vec<TableEntry>>> {
         let handle = self
             .index
             .get(index)
@@ -623,10 +644,16 @@ impl TableReader {
                 reason: "позиция блока вне проверенного SSTable index".to_owned(),
             })?
             .handle;
-        cache.get_or_decode(&self.path, self.meta.file_number, index, || {
-            let payload = self.read_checked_block(handle, "SSTable data block")?;
-            decode_data_block(&payload, &self.limits)
-        })
+        cache.get_or_decode_with_policy(
+            &self.path,
+            self.meta.file_number,
+            index,
+            fill_cache,
+            || {
+                let payload = self.read_checked_block(handle, "SSTable data block")?;
+                decode_data_block(&payload, &self.limits)
+            },
+        )
     }
 
     /// Читает проверенный блок; pooled/native mode не держит FD на каждый SST.
@@ -637,7 +664,7 @@ impl TableReader {
             .checked_sub(u64::try_from(SST_FOOTER_SIZE).unwrap_or(u64::MAX))
             .ok_or_else(|| Error::corruption(component, "файл слишком мал"))?;
         if let Some(pool) = &self.pool {
-            return pool.with_file(&self.path, self.identity, &self.meta, |file| {
+            return pool.with_reader(&self.path, self.identity, &self.meta, |file| {
                 read_checked_block_at(
                     file,
                     &self.path,
@@ -780,8 +807,14 @@ pub fn build_table<F: FileSystem>(
             })?;
     }
 
+    let mut previous_key = None;
     let filter = BloomFilter::build(
-        entries.iter().map(|entry| entry.internal_key.user_key()),
+        entries.iter().filter_map(|entry| {
+            let key = entry.internal_key.user_key();
+            let distinct = previous_key != Some(key);
+            previous_key = Some(key);
+            distinct.then_some(key)
+        }),
         options.bloom_bits_per_key,
     )?;
     let filter_payload = filter.encode();
@@ -2361,6 +2394,152 @@ mod tests {
         fs::remove_dir_all(&directory)
             .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
         Ok(())
+    }
+
+    #[test]
+    fn pinned_handle_budget_and_parallel_io() -> Result<()> {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let directory = temporary_directory("pinned-handle-concurrency")?;
+        let limits = Limits::default();
+        let identity = DatabaseId::random();
+        let mut metadata = Vec::new();
+        for number in [201_u64, 202_u64] {
+            metadata.push(build_table(
+                &NativeFileSystem,
+                TableBuildRequest::new(
+                    &directory,
+                    &directory.join("TEMP"),
+                    identity,
+                    number,
+                    &entries(&limits)?,
+                    &limits,
+                    TableBuildOptions {
+                        data_block_size: 1024,
+                        restart_interval: 2,
+                        bloom_bits_per_key: 10,
+                    },
+                ),
+            )?);
+        }
+        let paths = metadata
+            .iter()
+            .map(|meta| directory.join(sst_file_name(meta.file_number)))
+            .collect::<Vec<_>>();
+        let pool = Arc::new(TableHandlePool::new(1));
+        let result = std::thread::scope(|scope| -> Result<()> {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let first = scope.spawn({
+                let pool = &pool;
+                let paths = &paths;
+                let metadata = &metadata;
+                move || {
+                    pool.with_reader(&paths[0], identity, &metadata[0], |_| {
+                        entered_tx.send(()).map_err(|_| Error::Closed)?;
+                        release_rx
+                            .recv_timeout(Duration::from_secs(10))
+                            .map_err(|_| Error::Closed)
+                    })
+                }
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| Error::Closed)?;
+            let (done_tx, done_rx) = mpsc::channel();
+            let second = scope.spawn({
+                let pool = &pool;
+                let paths = &paths;
+                let metadata = &metadata;
+                move || {
+                    let result = pool.with_reader(&paths[1], identity, &metadata[1], |_| Ok(()));
+                    let _ = done_tx.send(result);
+                }
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while pool.read_activity().1 == 0 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let observed = pool.read_activity();
+            let budget = pool.stats()?;
+            let blocked = done_rx.try_recv().is_err();
+            release_tx.send(()).map_err(|_| Error::Closed)?;
+            first.join().map_err(|_| Error::Closed)??;
+            second.join().map_err(|_| Error::Closed)?;
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| Error::Closed)??;
+            assert_eq!(observed, (1, 1));
+            assert_eq!(budget.open_handles, 1);
+            assert!(blocked);
+            assert_eq!(pool.stats()?.open_handles, 1);
+            Ok(())
+        });
+        result?;
+        drop(pool);
+        let pool = TableHandlePool::new(2);
+        std::thread::scope(|scope| -> Result<()> {
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let first = scope.spawn({
+                let pool = &pool;
+                let paths = &paths;
+                let metadata = &metadata;
+                move || {
+                    pool.with_reader(&paths[0], identity, &metadata[0], |reader| {
+                        // Same-file position is independent on Unix.
+                        reader
+                            .seek(SeekFrom::Start(0))
+                            .map_err(|e| Error::io("test_seek", None, e))?;
+                        entered_tx.send(()).map_err(|_| Error::Closed)?;
+                        release_rx
+                            .recv_timeout(Duration::from_secs(10))
+                            .map_err(|_| Error::Closed)?;
+                        let mut magic = [0; 8];
+                        reader
+                            .read_exact(&mut magic)
+                            .map_err(|e| Error::io("test_read", None, e))?;
+                        assert_eq!(&magic, SST_MAGIC);
+                        Ok(())
+                    })
+                }
+            });
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| Error::Closed)?;
+            let (done_tx, done_rx) = mpsc::channel();
+            let second = scope.spawn({
+                let pool = &pool;
+                let paths = &paths;
+                let metadata = &metadata;
+                move || {
+                    let result = pool.with_reader(&paths[1], identity, &metadata[1], |_| Ok(()));
+                    let _ = done_tx.send(result);
+                }
+            });
+            let parallel = done_rx.recv_timeout(Duration::from_secs(5));
+            #[cfg(unix)]
+            {
+                let result = pool.with_reader(&paths[0], identity, &metadata[0], |reader| {
+                    reader
+                        .seek(SeekFrom::Start(16))
+                        .map_err(|e| Error::io("test_seek", None, e))?;
+                    let mut buffer = [0; 8];
+                    reader
+                        .read_exact(&mut buffer)
+                        .map_err(|e| Error::io("test_read", None, e))
+                });
+                result?;
+            }
+            release_tx.send(()).map_err(|_| Error::Closed)?;
+            first.join().map_err(|_| Error::Closed)??;
+            second.join().map_err(|_| Error::Closed)?;
+            parallel.map_err(|_| Error::Closed)??;
+            assert_eq!(pool.stats()?.open_handles, 2);
+            Ok(())
+        })?;
+        drop(pool);
+        fs::remove_dir_all(&directory).map_err(|e| Error::io("test_remove", Some(directory), e))
     }
 
     fn entries(limits: &Limits) -> Result<Vec<TableEntry>> {

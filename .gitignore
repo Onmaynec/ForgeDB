@@ -7,3 +7,5 @@
 
 __pycache__/
 *.pyc
+
+/scripts/benchmarks/engines/target/

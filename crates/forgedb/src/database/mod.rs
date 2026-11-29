@@ -2,9 +2,11 @@ mod background;
 mod compaction;
 #[cfg(test)]
 mod fault_tests;
+mod group_commit;
 mod streaming;
 
 pub use background::{BackgroundOptions, BackgroundStats, BackgroundTask};
+pub use group_commit::{GroupCommitOptions, GroupCommitStats};
 pub use streaming::StreamingDatabase;
 
 use std::io::ErrorKind;
@@ -322,6 +324,7 @@ impl Database {
     }
 
     /// Записывает или заменяет значение одного ключа.
+    #[cfg(test)]
     pub fn put(
         &self,
         key: impl AsRef<[u8]>,
@@ -334,6 +337,7 @@ impl Database {
     }
 
     /// Добавляет MVCC tombstone.
+    #[cfg(test)]
     pub fn delete(&self, key: impl AsRef<[u8]>, write_options: WriteOptions) -> Result<()> {
         let mut batch = WriteBatch::with_limits(self.options.limits()?);
         batch.delete(key)?;
@@ -341,6 +345,7 @@ impl Database {
     }
 
     /// Применяет WriteBatch атомарно после выбранной WAL durability boundary.
+    #[cfg(test)]
     pub fn write(&self, batch: WriteBatch, write_options: WriteOptions) -> Result<()> {
         self.write_ref(&batch, write_options)
     }
@@ -440,7 +445,13 @@ impl Database {
             )
         };
 
-        match version.get_at(key, snapshot, &limits, read_options.verify_checksums)? {
+        match version.get_at(
+            key,
+            snapshot,
+            &limits,
+            read_options.verify_checksums,
+            read_options.fill_cache,
+        )? {
             TableSnapshotLookup::Missing | TableSnapshotLookup::Tombstone => Ok(None),
             TableSnapshotLookup::Value(value) => Ok(Some(value)),
         }

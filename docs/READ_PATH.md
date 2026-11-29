@@ -28,7 +28,7 @@ Tombstone возвращает отсутствие значения и скры
 - iterator объединяет источники по internal-key ordering, учитывает snapshot, tombstones и bounds;
 - `Arc<VersionSet>` удерживает выбранное поколение файлов на протяжении чтения.
 
-Range scan не загружает все SSTables целиком, но memtable entries в v0.4.0 материализуются при создании iterator. Обратного iterator пока нет.
+Range scan не загружает все SSTables целиком, но memtable entries в v0.4.0 материализуются при создании iterator. `scan_reverse` с v1.4.0 использует обратный порядок блоков, `scan_prefix` строит binary bounds, `scan_prefetch` выполняет bounded adjacent read-ahead. MultiGet захватывает один MVCC snapshot/version. См. [Performance Engine II](PERFORMANCE_ENGINE_II.md).
 
 ## Индексный поиск и кэш
 

@@ -34,3 +34,7 @@ Memory budgets не являются allocator/RSS limit. Не включают 
 При shared memtable pressure выполняется не больше одного локального flush/retry до WAL append (включая transaction commit). Если budget заняла другая база, отказ может сохраниться; вызывающий код может освободить/flush другой handle и повторить новую операцию. Ошибка transaction commit сохраняет прежний Failed state. ResourceLimit при scan init/advance освобождает ресурсы при завершении/drop iterator; отказ при flush до установки SST сохраняет pending WAL/immutable data. Отказ из compaction может последовать после успешного flush; проверяйте результат и не повторяйте уже подтверждённые записи без идемпотентности.
 
 Пример и regression tests: `crates/forgedb/tests/resource_governor.rs`. Совместимость persisted formats не меняется; background worker можно opt-in подключить через `Database::open_background_with_resources`; один per-DB worker, не общий process-wide worker pool.
+
+## v1.4.0
+
+Pinned SST handles входят в cached_sst_handles; eviction не закрывает активный File. При всех pinned handles новых открытий нет, read ждёт Condvar. Cache shards суммарно не превышают общую byte capacity. При scan_prefetch один дополнительный encoded block резервирует iterator lease; при отказе выполняется обычное чтение. Подробнее: [Performance Engine II](PERFORMANCE_ENGINE_II.md).
