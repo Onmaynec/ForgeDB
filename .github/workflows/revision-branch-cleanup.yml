@@ -1,0 +1,107 @@
+name: Ревизия слитых веток
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/revision-branch-cleanup.yml']
+permissions:
+  contents: write
+  pull-requests: read
+  actions: read
+concurrency:
+  group: revision-branch-cleanup
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - name: Удалить только заранее проверенные ветки
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          skipped=0
+          deleted=0
+          while read -r branch expected; do
+            test "$branch" != main
+            git check-ref-format "refs/heads/$branch"
+            [[ "$expected" =~ ^[0-9a-f]{40}$ ]]
+            ref="refs/heads/$branch"
+            current="$(git ls-remote --heads origin "$ref" | cut -f1)"
+            if [[ -z "$current" ]]; then
+              echo "Already absent: $branch"
+              continue
+            fi
+            if [[ "$current" != "$expected" ]] || ! git merge-base --is-ancestor "$expected" origin/main; then
+              echo "Skipped changed or non-ancestor branch: $branch"
+              skipped=$((skipped+1))
+              continue
+            fi
+            encoded="$(jq -rn --arg ref "$branch" '$ref|@uri')"
+            protected="$(gh api "/repos/$GITHUB_REPOSITORY/branches/$encoded" --jq .protected)"
+            heads="$(gh api -X GET "/repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$branch" --jq length)"
+            bases="$(gh api -X GET "/repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "base=$branch" --jq length)"
+            active=0
+            for status in queued in_progress waiting pending requested; do
+              count="$(gh api -X GET "/repos/$GITHUB_REPOSITORY/actions/runs" -f "branch=$branch" -f "status=$status" --jq .total_count)"
+              active=$((active+count))
+            done
+            if [[ "$protected" != false || "$heads" != 0 || "$bases" != 0 || "$active" != 0 ]]; then
+              echo "Skipped protected/active branch: $branch"
+              skipped=$((skipped+1))
+              continue
+            fi
+            # Recheck the latest main and its tree, not the initial checkout.
+            git fetch origin main
+            if ! git merge-base --is-ancestor "$expected" origin/main; then
+              echo "Skipped: ancestry changed: $branch"
+              skipped=$((skipped+1))
+              continue
+            fi
+            if git grep -I -q -F "$branch" origin/main -- . ':!.github/workflows/revision-branch-cleanup.yml'; then
+              echo "Skipped reference in main: $branch"
+              skipped=$((skipped+1))
+              continue
+            else
+              test "$?" -eq 1
+            fi
+            git push --force-with-lease="$ref:$expected" origin ":$ref"
+            echo "Removed $branch ($expected); preserved by main"
+            deleted=$((deleted+1))
+          done <<'BRANCHES'
+          ci/install-v010-maintenance 83924649f18be4d08f278caef5f6b08169500ccd
+          ci/trigger-main-v010-maintenance ca52538ee59843dcd9961e0b3446087146564b67
+          ci/trigger-v010-maintenance-2 3e258d9ce7d66252aa2120868c902341a23825d1
+          ci/trigger-v010-normalize da7cf898bb944fe75f4bba03400876d4edf855ea
+          docs/v1.0.0-publication-record b216d71000dacaf154fa0febf337cc820ad011f9
+          feature/v0.1.0-durable-wal 7488ee560452ccdd39d661f76c9d4181299b1839
+          feature/v0.6.2-lazy-sst-readers 04bfd605b961d57447e3b9baed3b177228c60d8b
+          feature/v0.7.0-column-families 2f53fbaf72558093870275e1353d27b69f7c97fd
+          feature/v0.8.0-fql-shell 0d86143159ed35b07eaa43e2a789a6d2acefd9db
+          feature/v0.8.1-sst-handle-cache d3a39c211efb1865fd8dd10b92bdfcb63e97d58e
+          feature/v0.8.2-streaming-handle-pool 771f9a0feaf916e2ac9d53544364b60bf5bd6fb7
+          feature/v0.9.0-performance-engine 78e7025c9807f3d9015819bb30721ab556e69c50
+          feature/v1.0.0-stable-ga 3e49c667bf61f76cd2c483f962555d6cf91c972a
+          feature/v1.1.0-resource-governor ef23a463d76269bd69949f1c0449abdb278b7206
+          feature/v1.2.0-durability-recovery e890e32f6548c19a1b10693804f3dab8c9d74c4b
+          feature/v1.3.0-background-engine 5eaf7196388b95c9d82443b42f0d718237d855b7
+          feature/v1.4.0-performance-engine ef8598e17a51300155ae81154bf4939e7471116c
+          fix/v0.6.1-stability-recovery bea0b52ed9ccabcd144b91ad55f7e6130453f2b8
+          fix/v1.0.0-release-trigger 14a5d4575497f98de86faee381b60ba4dfa9b370
+          maintenance/v1.0.1 c8ec312d57c72ddfce698e1963ab24638bfb7661
+          release/v0.1.0 f8f15330983e77167b9365e4c316186c2a307862
+          release/v0.6.1-stability-recovery 0cf8fa0f7e09c802adc86e58f63bf98719d6a696
+          release/v0.6.2-memory-reliability 822ef5bc818d45945a4397de9edc586c47f75700
+          release/v0.7.0-column-families f6c72acd5836a15170885f5d1dff9b7c1f7d8425
+          release/v0.8.0-fql-shell d349f391c13705fc7fd0ea137871cf18e0ed3d98
+          release/v0.8.1-sst-handles 8d4f6d78aa5c457787f3532e75dc554357dd193d
+          release/v0.8.2-streaming-sst 78a1262dd6c8bac6fcb90db33f9b31d8d1a54374
+          release/v0.9.0-performance-engine a756ccf7ae8acf908999ab4d7600fa576fc1e29c
+          release/v1.0.0-ga 96f3edeb071148690e6d86a9f60698a81978e3c7
+          BRANCHES
+          echo "Deleted: $deleted; skipped: $skipped"
+          test "$skipped" -eq 0
