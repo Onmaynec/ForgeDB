@@ -1,4 +1,6 @@
-# Путь чтения ForgeDB v0.6.0
+# Путь чтения ForgeDB 1.x
+
+[Документация](README.md) · [ForgeDB](../README.md)
 
 ## Источники
 

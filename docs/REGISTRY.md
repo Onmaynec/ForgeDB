@@ -1,5 +1,7 @@
 # Публикация Rust-пакетов ForgeDB
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Результат проверки имён
 
 29.11.2026 проверены точные пути официального sparse index `https://index.crates.io/` (префиксы fo/rg и on/ma). HTTP 200 означает существующую запись, HTTP 404 — отсутствие записи на момент проверки (не резервирование имени).
@@ -56,4 +58,4 @@ forgedb = { package = "onmaynec-forgedb", version = "1.0.1" }
 forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.0.1" }
 ```
 
-Issue #27 остаётся открытой до реальной публикации и проверки установленного registry crate.
+[Задача #27](https://github.com/Onmaynec/ForgeDB/issues/27) закрыта как отложенная. Публикация и проверка установленного registry crate не выполнены; ограничение остаётся.

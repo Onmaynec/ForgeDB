@@ -1,5 +1,7 @@
 # Восстановление ForgeDB v1.2.0
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Авторитетное состояние
 
 `CURRENT` указывает на активный MANIFEST. `ManifestState` определяет current/previous WAL, номера файлов, последний sequence и live SSTables в L0/L1+. Существование SST на диске само по себе не делает его live.

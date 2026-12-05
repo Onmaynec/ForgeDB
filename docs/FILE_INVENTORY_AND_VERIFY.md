@@ -1,5 +1,7 @@
 # File inventory, recovery plan и verify ForgeDB v1.2.0
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Назначение
 
 Recovery и диагностика не должны удалять файлы только потому, что их назначение не удалось доказать. `FileInventory` классифицирует содержимое каталога без destructive cleanup, а `RecoveryPlan` показывает authoritative state и только предлагаемые действия.

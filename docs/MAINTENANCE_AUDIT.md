@@ -1,5 +1,7 @@
 # Аудит обслуживания v1.0.1
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Зависимости
 
 Cargo.lock содержит только семь собственных workspace crates. Внешние registry/git зависимости отсутствуют (проверяемая область — Rust dependency graph, не ОС, компилятор, Python или GitHub runner). Это не доказательство отсутствия всех уязвимостей. В рабочем исходнике запрещены `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo` и `unimplemented` через workspace lint policy. CI проверяет Clippy с `-D warnings`.

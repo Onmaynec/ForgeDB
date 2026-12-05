@@ -1,5 +1,7 @@
 # Cache and Performance — ForgeDB 1.x
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Назначение
 
 v0.6.0 ускоряет point reads и optimistic transaction conflict validation, не меняя WAL, SSTable и MANIFEST persisted layouts. Основной принцип: использовать проверенный индекс SSTable и Bloom filter вместо повторной материализации всех entries при каждом `get`.

@@ -1,5 +1,7 @@
 # Переход ForgeDB v0.9.x → v1.0.0
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Поддерживаемый путь
 
 Для **пользовательских persisted данных** переход с v0.9.0 на v1.0.0 не требует изменения WAL/SSTable/MANIFEST/CURRENT/IDENTITY/CF_REGISTRY на диске. Новая версия использует прежние WAL V1, SSTable V1, MANIFEST V1 reader/V2 writer, CURRENT V1, IDENTITY V1 и CF_REGISTRY V1. Новый LOGICAL_ARCHIVE V1 — самостоятельный формат переносимых логических данных; engine не начинает автоматически создавать такие файлы при normal open.

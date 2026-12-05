@@ -1,5 +1,7 @@
 # Resource Governor (v1.1.0)
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Подключение
 
 Один `Arc<ResourceGovernor>` передаётся всем `Database::open_with_resources` и `ColumnFamilies::open_with_resources` данного приложения. Фасад CF передаёт его default и всем создаваемым/lazy opened named families. `Database::resource_governor` возвращает тот же Arc. Для старого `Database::open` ничего менять не нужно.

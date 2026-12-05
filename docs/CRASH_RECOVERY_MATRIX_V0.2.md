@@ -1,5 +1,7 @@
 # Crash recovery matrix ForgeDB v0.2.0
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 Этот документ задаёт проверяемый контракт создания базы, WAL rotation, SSTable build и MANIFEST installation.
 Он не заменяет автоматические тесты: до зелёного Linux/Windows/MSRV gate все пункты имеют статус **draft**.
 

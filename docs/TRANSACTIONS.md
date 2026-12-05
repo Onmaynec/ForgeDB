@@ -1,5 +1,7 @@
 # Транзакции ForgeDB 1.x
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Область гарантий
 
 ForgeDB v0.5.0 реализует **optimistic snapshot isolation** для локальной embedded database. Это не serializable isolation.
@@ -174,7 +176,7 @@ forgedb tx ./db --put temporary value --rollback
 
 `--disable-wal` для transaction CLI отклоняется.
 
-Полный FQL lexer/parser и interactive shell остаются milestone v0.8.0; v0.5.0 не добавляет временный ad-hoc FQL parser, который пришлось бы затем поддерживать как случайный public contract.
+В v0.5.0 не добавлялся временный FQL parser. Настоящие FQL V1 и интерактивная консоль реализованы с v0.8.0; см. [FQL](FQL.md).
 
 ## Error semantics
 

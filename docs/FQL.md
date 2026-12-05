@@ -1,5 +1,7 @@
 # ForgeDB Query Language — FQL V1
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Назначение
 
 FQL V1 — командный язык над локальным key-value storage ForgeDB. Он не является SQL: нет JOIN, SELECT, таблиц и сервера. Исполнитель использует существующий ColumnFamilies API, без новых persisted-форматов или внешних зависимостей.

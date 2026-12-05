@@ -1,5 +1,7 @@
 # Performance Engine II — ForgeDB v1.4.0
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 Цель — ускорить hot paths без изменения публичных гарантий WAL/SST/MANIFEST. Старые форматы и способы открытия базы сохраняются.
 
 ## Групповой WAL commit

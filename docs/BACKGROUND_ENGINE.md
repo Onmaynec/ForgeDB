@@ -1,5 +1,7 @@
 # Фоновый движок ForgeDB v1.3.0
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Включение
 
 Новый режим opt-in, чтобы не менять поведение существующих приложений и CLI. Обычные `Database::open` и `open_with_resources` остаются synchronous. `ColumnFamilies` по-прежнему открывает синхронные базы; общий scheduler между families — отдельная будущая задача.

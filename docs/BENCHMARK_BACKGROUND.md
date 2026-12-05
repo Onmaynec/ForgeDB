@@ -1,5 +1,7 @@
 # Benchmark фонового движка v1.3.0
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Методика
 
 `scripts/benchmark_background.py` компилирует один и тот же Rust source против реального тега v1.0.0, текущего synchronous open и текущего background open. Каждый case получает новый каталог. 6000 отдельных put, 1024 повторяемых ключа, 512-byte values; 64 KiB memtable, WAL soft 48 KiB, 64 KiB target SST, L0 triggers 3/6/8, 32 MiB compaction budget. У всех один durability mode. После put измеряется полный explicit flush; deep verify и reference check каждого итогового ключа проверяют корректность, но не входят в latency. Background stats включают только worker tasks, не ручную финальную compaction.

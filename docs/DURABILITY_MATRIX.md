@@ -1,5 +1,7 @@
 # Матрица durability
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 Эта таблица дополняет нормативный документ [`DURABILITY.md`](DURABILITY.md).
 
 | Операция | Linux | Windows | Process crash | OS crash / power loss |

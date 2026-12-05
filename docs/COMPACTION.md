@@ -1,5 +1,7 @@
 # Leveled compaction ForgeDB v1.3.0
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Scope
 
 ForgeDB поддерживает synchronous и opt-in background leveled compaction поверх immutable SSTable V1. L0 допускает overlap; L1+ обязаны быть отсортированы по user-key range и не перекрываться внутри уровня.

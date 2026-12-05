@@ -1,5 +1,7 @@
 # Политика выпусков ForgeDB
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ForgeDB выпускается по milestone и использует Semantic Versioning.
 
 ## Стабильные релизы 1.x
@@ -21,7 +23,7 @@ ForgeDB выпускается по milestone и использует Semantic V
 9. Аннотированный Git tag, совпадающий с workspace version.
 10. GitHub Release или Pre-release, созданный из reviewable release notes.
 11. Для stable: после Linux validation обязательны отдельные Windows/Linux CLI binary smoke (put/doctor/export/restore/get), проверки SHA-256, и только затем перевод GitHub Release из Draft в публичный Stable.
-12. Известные ограничения (`#31`, `#35`, `#27`) остаются открытыми, пока не реализованы.
+12. Известные ограничения (`#31`, `#35`, `#27`) остаются явно документированными, пока не реализованы. Закрытие задачи как отложенной не означает выполнения технических критериев.
 
 Windows и MSRV — обязательные release checks, а не информационные сигналы.
 

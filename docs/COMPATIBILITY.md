@@ -1,5 +1,7 @@
 # Совместимость ForgeDB
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Версия библиотеки
 
 `v1.0.0` — первый стабильный контракт локального Rust API и CLI. Все persisted WAL/SSTable/MANIFEST/CURRENT/IDENTITY/CF_REGISTRY форматы v0.9.0 остаются совместимы; физическая миграция не требуется. Новый LOGICAL_ARCHIVE V1 — отдельный пользовательский формат логического переноса, его не следует считать WAL или MANIFEST. Incompatible API/storage changes после 1.0 требуют явного SemVer major либо отдельно документированного compatibility/migration path.

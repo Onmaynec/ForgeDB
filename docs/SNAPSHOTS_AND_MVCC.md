@@ -1,5 +1,7 @@
 # Snapshots и MVCC ForgeDB v0.3
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Модель sequence
 
 Каждая операция `WriteBatch` получает непрерывный диапазон глобальных ненулевых sequence numbers. Более новый sequence всегда логически новее более старого.

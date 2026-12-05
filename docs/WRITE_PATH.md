@@ -1,5 +1,7 @@
 # Путь записи ForgeDB 1.x
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Публичные операции
 
 `Database::put`, `delete` и `write` используют единый путь `WriteBatch`. Перед записью проверяются открытое состояние базы, режим read-only, ключи, значения, число операций, размер batch и ограничения памяти.
@@ -53,7 +55,7 @@ Compaction резервирует output file numbers durable edit, строит
 
 ## Текущие ограничения
 
-Group commit, range tombstones и автоматическое удаление unproven orphan SST отсутствуют. Background scheduler и durable journal-proven GC описаны отдельно. Optimistic snapshot-isolation transactions существуют с v0.5.0. Индексный point read и bounded decoded-block cache — с v0.6.0.
+Range tombstones и автоматическое удаление unproven orphan SST отсутствуют. Group commit доступен с v1.4.0 только при явном подключении; его контракт приведён ниже. Background scheduler и durable journal-proven GC описаны отдельно. Optimistic snapshot-isolation transactions существуют с v0.5.0. Индексный point read и bounded decoded-block cache — с v0.6.0.
 
 Пороги soft flush/WAL rotation и hard backpressure: [BACKGROUND_ENGINE.md](BACKGROUND_ENGINE.md).
 

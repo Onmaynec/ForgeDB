@@ -1,5 +1,7 @@
 # Benchmark Performance Engine II — v1.4.0
 
+[Документация](README.md) · [ForgeDB](../README.md)
+
 ## Воспроизведение
 
 Сравнение выполняется отдельным Cargo workspace `scripts/benchmarks/engines` с собственным Cargo.lock. External engine dependencies не входят в библиотеку, CLI, обычные workspace builds или published Rust packages.

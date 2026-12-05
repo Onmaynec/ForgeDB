@@ -1,13 +1,15 @@
-# Первый запуск ForgeDB CLI v1.0.0 (Stable)
+# Первый запуск ForgeDB CLI
 
-CLI нужен для работы с локальной key-value базой через консоль. Установка Rust и сборка проекта не обязательны: для x86-64 Windows и Linux выпускаются готовые архивы в [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.0.0). Архивы содержат одну программу `forgedb` / `forgedb.exe` и отдельный SHA-256 checksum.
+[Документация](README.md) · [ForgeDB](../README.md)
+
+CLI нужен для работы с локальной key-value базой через консоль. Установка Rust и сборка проекта не обязательны: для x86-64 Windows и Linux выпускаются готовые архивы в [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.4.0). Архивы содержат одну программу `forgedb` / `forgedb.exe` и отдельный SHA-256 checksum.
 
 ## Windows (PowerShell)
 
-Скачайте `forgedb-v1.0.1-windows-x86_64.zip` и одноимённый `.zip.sha256` из Assets релиза. Откройте PowerShell в каталоге загрузок.
+Скачайте `forgedb-v1.4.0-windows-x86_64.zip` и одноимённый `.zip.sha256` из Assets релиза. Откройте PowerShell в каталоге загрузок.
 
 ```powershell
-$archive = "forgedb-v1.0.1-windows-x86_64.zip"
+$archive = "forgedb-v1.4.0-windows-x86_64.zip"
 $expected = (Get-Content "$archive.sha256").Split(" ")[0]
 $actual = (Get-FileHash $archive -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw "SHA256 checksum mismatch" }
@@ -24,11 +26,11 @@ CLI создаёт каталог `data`, сохраняет ключ `hello` с
 
 ## Linux (x86-64)
 
-Скачайте `forgedb-v1.0.1-linux-x86_64.tar.gz` и `.tar.gz.sha256` из Assets релиза.
+Скачайте `forgedb-v1.4.0-linux-x86_64.tar.gz` и `.tar.gz.sha256` из Assets релиза.
 
 ```bash
-sha256sum -c forgedb-v1.0.1-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.0.1-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.4.0-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.4.0-linux-x86_64.tar.gz
 ./forgedb put ./data hello world
 ./forgedb get ./data hello
 ./forgedb scan ./data
@@ -61,7 +63,7 @@ forgedb cf list ./restored-data
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.0.1" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.4.0" }
 ```
 
 Пример:
@@ -126,7 +128,7 @@ forgedb inspect recovery-plan <каталог>
 
 Простые CLI `put/get/scan` принимают UTF-8 аргументы; для произвольных бинарных данных используйте Rust API, FQL V1 binary literals либо LOGICAL_ARCHIVE V1. Движок предназначен для локального встраивания и не предоставляет сетевой SQL-сервер.
 
-Прежние WAL V1, SSTable V1, MANIFEST V1/V2 и CF_REGISTRY V1 остаются совместимыми. Стабильный релиз ориентирован на локальное встраивание и доверенную файловую систему, но не включает шифрование, HA, репликацию или process-global FD limit. Для физической копии каталога закрывайте процесс; для переносимого **логического** экспорта используйте `export`.
+Прежние WAL V1, SSTable V1, MANIFEST V1/V2 и CF_REGISTRY V1 остаются совместимыми. Стабильный релиз ориентирован на локальное встраивание и доверенную файловую систему, но не включает шифрование, HA, репликацию или автоматический process-global FD limit. Общий добровольный бюджет участвующих баз описан в [Resource Governor](RESOURCE_GOVERNOR.md). Для физической копии каталога закрывайте процесс; для переносимого **логического** экспорта используйте `export`.
 
 Если в Assets релиза нет архива для вашей платформы, используйте сборку из исходников:
 

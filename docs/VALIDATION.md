@@ -1,4 +1,6 @@
-# Контракт проверки ForgeDB v1.0.0 Stable
+# Проверка и приёмка ForgeDB 1.x
+
+[Документация](README.md) · [ForgeDB](../README.md)
 
 Каждое изменение core, persisted-форматов или recovery обязано проходить GitHub Actions на Linux, Windows и минимально поддерживаемой версии Rust 1.89. Успешный compile не заменяет unit, model, integration и crash tests.
 
@@ -24,7 +26,7 @@ cargo +1.89 test --locked --workspace --all-features
 
 ## Stable GA v1.0.0 — дополнительные обязательные проверки
 
-- `crates/forgedb-cli/tests/stable_ga_cli.rs`: `forgedb version` возвращает 1.0.0; `doctor --deep` действительно проверяет существующую базу read-only; `get`/`scan` на отсутствующем каталоге не создают пустую базу.
+- `crates/forgedb-cli/tests/stable_ga_cli.rs`: `forgedb version` возвращал 1.0.0 при проверке первого Stable (в текущем релизе — его версию); `doctor --deep` действительно проверяет существующую базу read-only; `get`/`scan` на отсутствующем каталоге не создают пустую базу.
 - `export`/`restore`: три действующие families (в том числе цифровое имя), бинарный key с NUL/0xFF, value 128 KiB, удалённый key, проверка после reopen; попытка overwrite запрещена.
 - Архивы с повреждённой CRC, truncation или future version отклоняются; частично восстановленный destination не публикуется и временная папка не остаётся.
 - `crates/forgedb/tests/stable_range.rs`: L1+ binary range seek после forced compaction нескольких SST, проверка Included/Excluded/Unbounded bounds, старого snapshot, tombstone и reopen.
@@ -69,7 +71,7 @@ cargo +1.89 test --locked --workspace --all-features
 - Старый streaming iterator удерживает `VersionSet`/TableReader при compaction; cleanup откладывает физическое удаление до release reference и на Windows закрывает pooled handle перед remove_file.
 - MVCC snapshot и write-write optimistic transaction conflict не меняются после FD eviction.
 - Возможное понижение throughput при mutex contention не скрывается, бенчмарк smoke не является сравнительным proof ускорения.
-- Отдельные scan cursor, WAL, compaction, named CF FDs не объявляются частью process-wide бюджетирования; Issue #31 остаётся открытой.
+- Отдельные scan cursor, WAL, compaction, named CF FDs не объявляются частью process-wide бюджетирования; на этапе v0.8.1 это ограничение учитывалось в задаче #31; с v1.1.0 доступен добровольный общий Resource Governor.
 
 ## Проверки общего SST read pool v0.8.2
 
