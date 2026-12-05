@@ -1,6 +1,6 @@
 # ForgeDB
 
-![ForgeDB](docs/assets/forgedb-logo.svg)
+<img src="docs/assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
 **v1.4.0 — Performance Engine II** · встраиваемый движок хранения данных на Rust.
 

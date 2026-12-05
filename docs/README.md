@@ -1,6 +1,6 @@
 # Документация ForgeDB
 
-![ForgeDB](assets/forgedb-logo.svg)
+<img src="assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
 **v1.4.0 — Performance Engine II** · справочник по библиотеке и CLI.
 
