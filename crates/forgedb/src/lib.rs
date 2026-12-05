@@ -29,7 +29,7 @@ mod verify;
 mod version_set;
 mod write_options;
 
-pub use column_families::{ColumnFamilies, ColumnFamilyInfo};
+pub use column_families::{ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo};
 pub use database::{
     BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,
     StreamingDatabase as Database,

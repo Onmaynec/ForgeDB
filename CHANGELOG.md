@@ -4,6 +4,15 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
+## [1.5.0] — в разработке
+
+### Consistent Backup & Recovery
+
+- Согласованный MVCC-снимок всех Column Families через `snapshot_all`.
+- Защита snapshot registration и lifecycle; тесты конкурентных записей.
+- Планирование онлайн-архива, read-only проверки и staged restore.
+- Persisted-форматы без изменений. Stable-релиз ещё не опубликован.
+
 ## [1.4.0] — 2026-11-29
 
 ### Performance Engine II

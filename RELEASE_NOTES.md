@@ -1,12 +1,18 @@
-# ForgeDB v1.4.0 — Performance Engine II
+# ForgeDB v1.5.0 — Consistent Backup & Recovery
 
-- Opt-in GroupCommitOptions, bounded caller-led queue; Sync подтверждается после одного обычного persisted WAL V1 frame на группу.
-- Pin-aware SST LRU: parallel distinct-file reads на всех поддерживаемых ОС, Unix positional same-file reads. Строгий FD cap.
-- Segmented decoded-block cache, реальный fill_cache policy, B-tree memtable lookup, Bloom по уникальным user keys, binary seek внутри decoded block.
-- MultiGet, binary prefix scans, streaming reverse iterator, bounded adjacent prefetch, chunked bulk_load.
-- Тесты group sync failure, одновременных writers и MultiGet, snapshot/tombstones, pinned handles, cache policies и совместимости v1.0.0–v1.3.0.
-- Независимый benchmark workspace для ForgeDB, RocksDB, redb, Fjall; сравнительные измерения Sync workloads.
+> В разработке. Это проект release notes, не опубликованный выпуск.
 
-Существующие APIs и persisted layouts сохраняются. Grouping только opt-in, транзакции/NoSync/DisableWal не группируются; Windows per-file cursor lock остаётся. Bulk load атомарен по chunk, не по целому input. Read-ahead bounded synchronous; сравнения performance зависят от машины/FS/workload.
+## Реализовано в develop (этап 1)
 
-[Детали](https://github.com/Onmaynec/ForgeDB/blob/v1.4.0/docs/PERFORMANCE_ENGINE_II.md) · [Benchmark](https://github.com/Onmaynec/ForgeDB/blob/v1.4.0/docs/BENCHMARK_ENGINES.md) · [ADR 0025](https://github.com/Onmaynec/ForgeDB/blob/v1.4.0/docs/adr/0025-performance-engine-ii.md)
+- Согласованный `ColumnFamilies::snapshot_all` и snapshot-aware point/range reads.
+- Фиксация состава каталога, MVCC leases, защита group close/drop.
+- Регистрация обычного snapshot под state mutex.
+- Регрессии cross-family visibility, catalog lifecycle, flush и compaction.
+
+## Планируемые этапы
+
+- Library API онлайн-экспорта, проверка и staged restore LOGICAL_ARCHIVE V1.
+- CLI-диагностика, совместимость с v1.4.0, проверки ошибок и бенчмарки.
+- Полная приёмка Linux/Windows/MSRV до публикации.
+
+[Проект v1.5.0](docs/CONSISTENT_BACKUP.md) · [ADR 0026](docs/adr/0026-consistent-family-snapshots.md).

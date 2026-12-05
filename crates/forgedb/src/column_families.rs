@@ -36,6 +36,45 @@ pub struct ColumnFamilyInfo {
     pub name: String,
 }
 
+/// Согласованный логический снимок всех зарегистрированных families.
+#[derive(Debug)]
+pub struct ColumnFamiliesSnapshot {
+    entries: Vec<(ColumnFamilyInfo, Arc<Database>, Snapshot)>,
+    _catalog_pin: Arc<()>,
+}
+
+impl ColumnFamiliesSnapshot {
+    /// Состав каталога в момент снимка, в порядке ID (default первым).
+    pub fn families(&self) -> impl ExactSizeIterator<Item = &ColumnFamilyInfo> {
+        self.entries.iter().map(|(info, _, _)| info)
+    }
+
+    /// Читает ключ в зафиксированной версии выбранной family.
+    pub fn get(&self, id: ColumnFamilyId, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
+        let (_, database, snapshot) = self.entry(id)?;
+        database.get_with_options(key, ReadOptions::from_snapshot(snapshot))
+    }
+
+    /// Потоково читает диапазон на том же снимке; проверка checksum включена.
+    pub fn scan<R: RangeBounds<Vec<u8>>>(
+        &self,
+        id: ColumnFamilyId,
+        range: R,
+    ) -> Result<DbIterator> {
+        let (_, database, snapshot) = self.entry(id)?;
+        let mut options = ReadOptions::from_snapshot(snapshot);
+        options.fill_cache = false;
+        database.scan(range, options)
+    }
+
+    fn entry(&self, id: ColumnFamilyId) -> Result<&(ColumnFamilyInfo, Arc<Database>, Snapshot)> {
+        self.entries
+            .binary_search_by_key(&id.get(), |(info, _, _)| info.id.get())
+            .map(|index| &self.entries[index])
+            .map_err(|_| unknown_family(id))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RegistryData {
     next_id: u32,
@@ -67,6 +106,7 @@ pub struct ColumnFamilies {
     default: Arc<Database>,
     options: Options,
     registry: Mutex<RegistryState>,
+    snapshot_pin: Arc<()>,
     closed: AtomicBool,
 }
 
@@ -104,6 +144,7 @@ impl ColumnFamilies {
                 data,
                 opened: BTreeMap::new(),
             }),
+            snapshot_pin: Arc::new(()),
             closed: AtomicBool::new(false),
         })
     }
@@ -129,6 +170,38 @@ impl ColumnFamilies {
             });
         }
         Ok(entries)
+    }
+
+    /// Фиксирует каталог и видимость всех families в одну логическую точку.
+    ///
+    /// Запись может продолжаться после захвата. Созданные позже families не
+    /// входят в снимок. Пока снимок жив, drop_family и close группы возвращают
+    /// Busy. Прямой вызов close через default_database не поддерживается
+    /// во время работы со снимком.
+    pub fn snapshot_all(&self) -> Result<ColumnFamiliesSnapshot> {
+        let mut registry = self.lock_registry()?;
+        let mut infos = vec![ColumnFamilyInfo {
+            id: ColumnFamilyId::DEFAULT,
+            name: "default".to_owned(),
+        }];
+        infos.extend(registry.data.names.iter().map(|(&id, name)| ColumnFamilyInfo {
+            id: ColumnFamilyId::new(id),
+            name: name.clone(),
+        }));
+        let databases = infos
+            .iter()
+            .map(|info| self.resolve_locked(info.id, &mut registry))
+            .collect::<Result<Vec<_>>>()?;
+        let snapshots = Database::capture_family_snapshots(&databases)?;
+        Ok(ColumnFamiliesSnapshot {
+            entries: infos
+                .into_iter()
+                .zip(databases)
+                .zip(snapshots)
+                .map(|((info, database), snapshot)| (info, database, snapshot))
+                .collect(),
+            _catalog_pin: Arc::clone(&self.snapshot_pin),
+        })
     }
 
     /// Создаёт family с уникальным именем и невозобновляемым числовым ID.
@@ -200,6 +273,7 @@ impl ColumnFamilies {
             ));
         }
         let mut state = self.lock_registry()?;
+        self.ensure_no_group_snapshot()?;
         if !state.data.names.contains_key(&id.get()) {
             return Err(unknown_family(id));
         }
@@ -318,6 +392,7 @@ impl ColumnFamilies {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
+        self.ensure_no_group_snapshot()?;
         for child in state.opened.values() {
             child.close()?;
         }
@@ -332,6 +407,13 @@ impl ColumnFamilies {
             return Ok(Arc::clone(&self.default));
         }
         let mut state = self.lock_registry()?;
+        self.resolve_locked(id, &mut state)
+    }
+
+    fn resolve_locked(&self, id: ColumnFamilyId, state: &mut RegistryState) -> Result<Arc<Database>> {
+        if id == ColumnFamilyId::DEFAULT {
+            return Ok(Arc::clone(&self.default));
+        }
         if !state.data.names.contains_key(&id.get()) {
             return Err(unknown_family(id));
         }
@@ -362,6 +444,17 @@ impl ColumnFamilies {
             Some(resources) => Database::open_with_resources(path, options, resources),
             None => Database::open(path, options),
         }
+    }
+
+    // Called while holding the registry mutex: no new group snapshot can
+    // acquire a catalog pin until this lifecycle operation finishes.
+    fn ensure_no_group_snapshot(&self) -> Result<()> {
+        if Arc::strong_count(&self.snapshot_pin) > 1 {
+            return Err(Error::Busy {
+                reason: "активен согласованный снимок Column Families".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     fn ensure_open(&self) -> Result<()> {

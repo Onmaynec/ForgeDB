@@ -362,6 +362,26 @@ impl StreamingDatabase {
         self.inner.snapshot()
     }
 
+    /// Caller supplies unique databases in ascending family ID order, with
+    /// the registry locked. No disk I/O or public write gate is acquired here.
+    pub(crate) fn capture_family_snapshots(databases: &[Arc<Self>]) -> Result<Vec<Snapshot>> {
+        let states = databases
+            .iter()
+            .map(|database| database.inner.lock_state())
+            .collect::<Result<Vec<_>>>()?;
+        databases
+            .iter()
+            .zip(states.iter())
+            .map(|(database, state)| {
+                database.inner.snapshots.register(
+                    database.inner.identity,
+                    database.inner.handle_id,
+                    state.last_sequence,
+                )
+            })
+            .collect()
+    }
+
     /// Начинает optimistic transaction на snapshot текущего visible sequence.
     pub fn begin_transaction(&self) -> Result<crate::Transaction> {
         crate::Transaction::begin(self)

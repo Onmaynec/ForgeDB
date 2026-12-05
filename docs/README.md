@@ -2,7 +2,7 @@
 
 <img src="assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.4.0 — Performance Engine II** · справочник по библиотеке и CLI.
+**v1.5.0 — Consistent Backup & Recovery (в разработке)** · справочник по библиотеке и CLI.
 
 [README проекта](../README.md) · [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases) · [История изменений](../CHANGELOG.md)
 
@@ -40,6 +40,8 @@
 - [Сравнение с RocksDB, redb и Fjall](BENCHMARK_ENGINES.md)
 
 ## Надёжность и обслуживание
+
+- [Consistent Backup & Recovery: план v1.5.0](CONSISTENT_BACKUP.md)
 
 - [Гарантии записи и режимы durability](DURABILITY.md)
 - [Матрица гарантий](DURABILITY_MATRIX.md)
@@ -94,10 +96,13 @@ ADR описывают контекст, решение и последстви�
 - [ADR 0024 — Один ограниченный фоновый maintenance worker](adr/0024-bounded-background-worker.md)
 - [ADR 0025 — Bounded group commit и parallel SST reads](adr/0025-performance-engine-ii.md)
 
+- [ADR 0026 — Согласованный снимок всех Column Families](adr/0026-consistent-family-snapshots.md)
+
 ## История выпусков
 
 Исторические заметки сохранены в исходном виде.
 
+- [ForgeDB v1.5.0 — проект release notes](releases/V1.5.0.md)
 - [ForgeDB v1.4.0 — Performance Engine II](releases/V1.4.0.md)
 - [ForgeDB v1.3.0 — Background Engine](releases/V1.3.0.md)
 - [ForgeDB v1.2.0 — Durability & Recovery](releases/V1.2.0.md)
