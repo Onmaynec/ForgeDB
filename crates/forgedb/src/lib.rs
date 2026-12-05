@@ -30,7 +30,9 @@ mod verify;
 mod version_set;
 mod write_options;
 
-pub use archive::{ArchiveReport, export_archive, export_snapshot, restore_archive, verify_archive};
+pub use archive::{
+    ArchiveReport, export_archive, export_snapshot, restore_archive, verify_archive,
+};
 pub use column_families::{ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo};
 pub use database::{
     BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,

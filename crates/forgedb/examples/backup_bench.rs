@@ -12,9 +12,11 @@ struct Directory(PathBuf);
 
 impl Directory {
     fn new() -> Result<Self> {
-        let path = std::env::temp_dir().join(format!("forgedb-backup-bench-{}", DatabaseId::random()));
-        std::fs::create_dir(&path)
-            .map_err(|source| Error::io("create_benchmark_directory", Some(path.clone()), source))?;
+        let path =
+            std::env::temp_dir().join(format!("forgedb-backup-bench-{}", DatabaseId::random()));
+        std::fs::create_dir(&path).map_err(|source| {
+            Error::io("create_benchmark_directory", Some(path.clone()), source)
+        })?;
         Ok(Self(path))
     }
 }

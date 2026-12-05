@@ -192,7 +192,12 @@ fn archive_verify_and_restore_reject_damage_without_writing_target() -> Result<(
     future[8..12].copy_from_slice(&2_u32.to_le_bytes());
     let mut trailing = valid.clone();
     trailing.push(0);
-    for bytes in [invalid_crc, future, trailing, valid[..valid.len() - 3].to_vec()] {
+    for bytes in [
+        invalid_crc,
+        future,
+        trailing,
+        valid[..valid.len() - 3].to_vec(),
+    ] {
         std::fs::write(&corrupted, bytes)
             .map_err(|source| Error::io("write_archive", Some(corrupted.clone()), source))?;
         let target = dir.0.join("target");
@@ -219,4 +224,44 @@ fn archive_verify_and_restore_reject_damage_without_writing_target() -> Result<(
         assert!(!entry.file_name().to_string_lossy().starts_with(".forgedb-"));
     }
     Ok(())
+}
+
+#[test]
+fn concurrent_export_never_overwrites_a_published_archive() -> Result<()> {
+    let dir = Directory::new()?;
+    let families = Arc::new(ColumnFamilies::open(
+        dir.0.join("source"),
+        Options::default(),
+    )?);
+    families.put(
+        ColumnFamilyId::DEFAULT,
+        b"key",
+        b"value",
+        WriteOptions::sync(),
+    )?;
+    let archive = dir.0.join("shared.fdbk");
+    let barrier = Arc::new(Barrier::new(2));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let families = Arc::clone(&families);
+        let archive = archive.clone();
+        let barrier = Arc::clone(&barrier);
+        workers.push(std::thread::spawn(move || {
+            barrier.wait();
+            export_archive(&families, archive)
+        }));
+    }
+    let mut successes = 0;
+    for worker in workers {
+        let result = worker.join().map_err(|_| Error::InternalInvariant {
+            invariant: "I-BACKUP-TEST",
+            reason: "export worker panic".to_owned(),
+        })?;
+        if result.is_ok() {
+            successes += 1;
+        }
+    }
+    assert_eq!(successes, 1);
+    assert_eq!(verify_archive(&archive, Limits::default())?.entries, 1);
+    families.close()
 }

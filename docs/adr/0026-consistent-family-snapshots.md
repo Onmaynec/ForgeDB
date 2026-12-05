@@ -28,8 +28,8 @@
 6. Регистрация одиночного snapshot также выполняется до освобождения
    state mutex, чтобы исключить разрыв с выбором compaction retention horizon.
 7. Сохранить LOGICAL_ARCHIVE V1 и все persisted layouts. Экспорт из
-   открытого handle и проверку архива вынести в library API на втором
-   и третьем этапах.
+   открытого handle и проверка архива используют общий library codec
+   (этапы 2–3).
 
 ## Последствия
 

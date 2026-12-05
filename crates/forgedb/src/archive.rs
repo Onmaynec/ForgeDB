@@ -260,8 +260,10 @@ impl ArchiveReport {
     fn record(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.entries = add_count(self.entries, 1)?;
         self.key_bytes = add_count(self.key_bytes, u64::try_from(key.len()).unwrap_or(u64::MAX))?;
-        self.value_bytes =
-            add_count(self.value_bytes, u64::try_from(value.len()).unwrap_or(u64::MAX))?;
+        self.value_bytes = add_count(
+            self.value_bytes,
+            u64::try_from(value.len()).unwrap_or(u64::MAX),
+        )?;
         Ok(())
     }
 }
@@ -276,17 +278,17 @@ fn add_count(total: u64, add: u64) -> Result<u64> {
 
 fn require_new_path(path: &Path) -> Result<()> {
     if path_present(path)? {
-        return Err(Error::invalid_argument("destination", "путь уже существует"));
+        return Err(Error::invalid_argument(
+            "destination",
+            "путь уже существует",
+        ));
     }
     Ok(())
 }
 
 /// Экспортирует согласованный срез из открытой группы, не останавливая
 /// запись на время сканирования. Существующий файл не заменяется.
-pub fn export_archive(
-    families: &ColumnFamilies,
-    path: impl AsRef<Path>,
-) -> Result<ArchiveReport> {
+pub fn export_archive(families: &ColumnFamilies, path: impl AsRef<Path>) -> Result<ArchiveReport> {
     let path = path.as_ref();
     require_new_path(path)?;
     export_snapshot(&families.snapshot_all()?, path)
@@ -384,7 +386,10 @@ fn read_contents(
     let mut names = std::collections::BTreeSet::new();
     for index in 0..count {
         if archive.u8()? != FAMILY_START {
-            return Err(Error::corruption("logical archive", "ожидалась запись family"));
+            return Err(Error::corruption(
+                "logical archive",
+                "ожидалась запись family",
+            ));
         }
         let name_size = usize::from(archive.u16()?);
         let name = archive.vector(name_size, MAX_FAMILY_NAME_BYTES)?;
@@ -433,7 +438,12 @@ fn read_contents(
                     previous_key = Some(key);
                 }
                 FAMILY_END => break,
-                _ => return Err(Error::corruption("logical archive", "неизвестный тип записи")),
+                _ => {
+                    return Err(Error::corruption(
+                        "logical archive",
+                        "неизвестный тип записи",
+                    ));
+                }
             }
         }
     }
@@ -506,6 +516,40 @@ pub fn restore_archive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_crc_does_not_make_invalid_records_valid() -> Result<()> {
+        // Construct syntactically invalid data with a correct CRC: the
+        // verifier must reject independently of checksum.
+        for keys in [[b"b", b"a"], [b"a", b"a"]] {
+            let path =
+                std::env::temp_dir().join(format!("forgedb-archive-test-{}", DatabaseId::random()));
+            let mut writer = ArchiveWriter::new(exclusive_file(&path)?);
+            let result = (|| -> Result<()> {
+                writer.bytes(MAGIC)?;
+                writer.u32(FORMAT_VERSION)?;
+                writer.u32(1)?;
+                writer.u8(FAMILY_START)?;
+                writer.u16(7)?;
+                writer.bytes(b"default")?;
+                for key in keys {
+                    writer.u8(ENTRY)?;
+                    writer.u32(record_length(key.len())?)?;
+                    writer.u32(0)?;
+                    writer.bytes(key)?;
+                }
+                writer.u8(FAMILY_END)?;
+                writer.finish()?;
+                Ok(())
+            })();
+            let checked = verify_archive(&path, Limits::default());
+            let cleanup = fs::remove_file(&path);
+            result?;
+            cleanup.map_err(|source| Error::io("test_archive_cleanup", Some(path), source))?;
+            assert!(matches!(checked, Err(Error::Corruption { .. })));
+        }
+        Ok(())
+    }
 
     #[test]
     fn crc32c_castagnoli_known_vector() {
