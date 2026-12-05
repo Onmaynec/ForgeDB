@@ -114,6 +114,11 @@ fn export_restore_roundtrip_all_families_binary_and_large_values()
     let export = cli(&["export", as_text(&source), as_text(&output)])?;
     assert!(export.status.success(), "{}", message(&export));
     assert!(fs::metadata(&output)?.len() > 128 * 1024);
+    let original = fs::read(&output)?;
+    let checked = cli(&["archive-verify", as_text(&output)])?;
+    assert!(checked.status.success(), "{}", message(&checked));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("entries: 3"));
+    assert_eq!(fs::read(&output)?, original);
     let restore = cli(&["restore", as_text(&output), as_text(&restored)])?;
     assert!(restore.status.success(), "{}", message(&restore));
 
@@ -179,6 +184,11 @@ fn restore_rejects_corruption_truncation_and_future_format_without_publishing()
     modified[index] ^= 1;
     fs::write(&corrupted, modified)?;
     let destination = root.join("invalid-restore");
+    assert!(
+        !cli(&["archive-verify", as_text(&corrupted)])?
+            .status
+            .success()
+    );
     let wrong_checksum = cli(&["restore", as_text(&corrupted), as_text(&destination)])?;
     assert!(!wrong_checksum.status.success());
     assert!(!destination.exists());

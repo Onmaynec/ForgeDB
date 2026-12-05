@@ -67,6 +67,61 @@ fn main() -> forgedb::Result<()> {
 - Снимок отражает видимые данные независимо от durability mode. Он не
   усиливает гарантию WAL и не означает, что исходная запись переживёт сбой.
 
+## Онлайн-архив и проверка
+
+```rust
+use forgedb::{ColumnFamilies, Limits, Options, export_archive, restore_archive, verify_archive};
+
+fn main() -> forgedb::Result<()> {
+    let families = ColumnFamilies::open("./data", Options::default())?;
+    let report = export_archive(&families, "./backup.fdbk")?;
+    assert_eq!(verify_archive("./backup.fdbk", Limits::default())?, report);
+    restore_archive("./backup.fdbk", "./restored", Options::default())?;
+    families.close()
+}
+```
+
+`export_snapshot` экспортирует конкретный ранее захваченный снимок.
+`ArchiveReport`: число families, видимых пар и суммарный размер
+ключей/значений; не размер файла. Метаданные сохраняют имена, но не
+numeric ID, sequences или историю версий.
+
+```sh
+forgedb export ./data ./backup.fdbk
+forgedb archive-verify ./backup.fdbk
+forgedb restore ./backup.fdbk ./restored
+forgedb doctor ./restored --deep
+```
+
+CLI открывает отдельный read-only handle и по-прежнему требует
+доступный process lock. Для online backup используйте библиотеку из
+того же процесса. Запись потоковая, без удержания общего mutex;
+сканирование не заполняет decoded-block cache. Отдельный archive
+file и память parser не учитываются в Resource Governor.
+Валидация и восстановление используют один codec, с ограничениями
+`Limits` до выделения памяти, строгими ASCII-именами, непустыми
+ключами, упорядочиванием, CRC32C и EOF. `archive-verify` не создаёт БД
+и не обещает, что конкретные memtable/disk limits достаточны для restore.
+
+Экспорт — exclusive staging file, sync, hard link без перезаписи.
+Restore — уникальный staging-каталог, полная проверка, close, rename.
+Проверяйте отсутствие target; не создавайте его параллельно с restore.
+Не заявляется переносимая гарантия no-replace при гонке rename
+каталогов или гарантированная сохранность parent metadata при power loss.
+При ошибках очистки может остаться staging, а после успешного hard link
+при ошибке удаления temp архив уже может существовать.
+
+## Измерения
+
+```sh
+cargo run --locked --release -p forgedb --example backup_bench -- 8192
+```
+
+Две families, указанное число бинарных ключей в каждой, 256-байтные
+значения, flush, capture/export/verify/restore. Сверяются отчёты;
+выводятся capture_us, export_ms, verify_ms и restore_ms.
+CI запускает smoke на 128 ключах на family; это не SLA.
+
 ## Условия публикации
 
 - Не публиковать tag/Release, пока остаются невыполненные проверки.

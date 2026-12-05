@@ -16,7 +16,7 @@ ForgeDB — локальное key-value хранилище с собствен�
 
 [План четырёх этапов](docs/CONSISTENT_BACKUP.md) · [Проект release notes](docs/releases/V1.5.0.md)
 
-Ветка develop: согласованный логический MVCC-снимок всех Column Families.
+Ветка develop: согласованные логические MVCC-снимки, онлайн-архив из Rust API, read-only проверка и staged restore.
 Stable download по-прежнему v1.4.0; тег v1.5.0 ещё не опубликован.
 
 ## Что работает
@@ -209,7 +209,8 @@ ForgeDB 1.x сохраняет прежние форматы WAL V1, SSTable V1,
 - Транзакции предоставляют snapshot isolation, но не serializable isolation;
   нет predicate/range locks, savepoints и защиты от write skew.
 - У Column Families отдельные sequence timelines: mixed-family batch,
-  транзакции и глобальный snapshot отсутствуют.
+  транзакции отсутствуют. `snapshot_all` даёт согласованный логический срез,
+  но не единый sequence number.
 - Range tombstones отсутствуют.
 - Один maintenance worker на writable open; общая очередь для всех семей
   и параллельная установка compaction не поддерживаются.

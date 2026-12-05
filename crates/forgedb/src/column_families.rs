@@ -184,10 +184,16 @@ impl ColumnFamilies {
             id: ColumnFamilyId::DEFAULT,
             name: "default".to_owned(),
         }];
-        infos.extend(registry.data.names.iter().map(|(&id, name)| ColumnFamilyInfo {
-            id: ColumnFamilyId::new(id),
-            name: name.clone(),
-        }));
+        infos.extend(
+            registry
+                .data
+                .names
+                .iter()
+                .map(|(&id, name)| ColumnFamilyInfo {
+                    id: ColumnFamilyId::new(id),
+                    name: name.clone(),
+                }),
+        );
         let databases = infos
             .iter()
             .map(|info| self.resolve_locked(info.id, &mut registry))
@@ -410,7 +416,11 @@ impl ColumnFamilies {
         self.resolve_locked(id, &mut state)
     }
 
-    fn resolve_locked(&self, id: ColumnFamilyId, state: &mut RegistryState) -> Result<Arc<Database>> {
+    fn resolve_locked(
+        &self,
+        id: ColumnFamilyId,
+        state: &mut RegistryState,
+    ) -> Result<Arc<Database>> {
         if id == ColumnFamilyId::DEFAULT {
             return Ok(Arc::clone(&self.default));
         }

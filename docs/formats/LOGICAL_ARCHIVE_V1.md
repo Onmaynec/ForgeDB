@@ -2,6 +2,11 @@
 
 Статус: публичный формат с релиза **v1.0.0**. Область: CLI `forgedb export` / `forgedb restore`. Это **НЕ** WAL, SSTable, MANIFEST, файл физического checkpoint или сетевой протокол.
 
+> Дополнение v1.5.0 (в разработке): библиотечный `export_archive`
+> использует согласованный срез families; `archive-verify` проверяет V1
+> без восстановления. Бинарная спецификация ниже неизменна. Ограничения
+> прежнего CLI и новая API: [Consistent Backup & Recovery](../CONSISTENT_BACKUP.md).
+
 ## Назначение и границы
 
 Экспортирует **только логические видимые пары key/value** из действующих `ColumnFamilies` (включая `default`) в переносимый двоичный архив `.fdbk`. Все значения бинарно точные, в том числе NUL и UTF-8-некорректные байты. Удалённые tombstone-записи не переносятся как отдельные события: после restore соответствующие ключи отсутствуют. Архив не переносит историю MVCC, исходные WAL/MANIFEST file numbers, sequence numbers, физический layout SST или идентификаторы открытых database handles.
@@ -40,6 +45,7 @@ CRC32C: reflected polynomial `0x82F63B78`, initial `0xFFFFFFFF`, final XOR `0xFF
 
 ```bash
 forgedb export ./data ./data-backup.fdbk
+forgedb archive-verify ./data-backup.fdbk
 forgedb restore ./data-backup.fdbk ./data-restored
 forgedb doctor ./data-restored --deep
 forgedb cf list ./data-restored

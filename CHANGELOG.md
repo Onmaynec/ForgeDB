@@ -10,7 +10,9 @@
 
 - Согласованный MVCC-снимок всех Column Families через `snapshot_all`.
 - Защита snapshot registration и lifecycle; тесты конкурентных записей.
-- Планирование онлайн-архива, read-only проверки и staged restore.
+- Библиотечные `export_archive`, `export_snapshot`, `verify_archive`, `restore_archive` и `ArchiveReport`.
+- CLI `archive-verify`, общий потоковый codec, сохранение прежних команд и формата V1.
+- Тесты повреждений/ограничений/round-trip и smoke benchmark backup.
 - Persisted-форматы без изменений. Stable-релиз ещё не опубликован.
 
 ## [1.4.0] — 2026-11-29

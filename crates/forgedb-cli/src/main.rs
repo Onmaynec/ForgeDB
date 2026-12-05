@@ -38,6 +38,11 @@ fn run() -> Result<()> {
             ensure_no_extra(arguments)?;
             archive::export(&database, &output)
         }
+        "archive-verify" => {
+            let input = PathBuf::from(required(&mut arguments, "archive")?);
+            ensure_no_extra(arguments)?;
+            archive::verify(&input)
+        }
         "restore" => {
             let input = PathBuf::from(required(&mut arguments, "archive")?);
             let target = PathBuf::from(required(&mut arguments, "new_database")?);
@@ -754,6 +759,7 @@ fn usage() -> String {
         "  forgedb version",
         "  forgedb doctor <каталог> [--deep]",
         "  forgedb export <каталог> <new-archive.fdbk>",
+        "  forgedb archive-verify <archive.fdbk>",
         "  forgedb restore <archive.fdbk> <new-каталог>",
         "  forgedb put <каталог> <ключ> <значение> [--sync|--no-sync|--disable-wal]",
         "  forgedb get <каталог> <ключ>",

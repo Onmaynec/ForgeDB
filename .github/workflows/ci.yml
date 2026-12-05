@@ -66,6 +66,8 @@ jobs:
           python3 scripts/prepare_registry.py --out "$RUNNER_TEMP/forgedb-registry"
           cd "$RUNNER_TEMP/forgedb-registry"
           cargo test --locked --offline --workspace --all-features
+      - name: Consistent backup smoke (metrics only)
+        run: cargo run --locked --release -p forgedb --example backup_bench -- 128
       - run: cargo run --locked --release -p forgedb --example point_lookup_bench -- 256 1024
       - run: cargo run --locked --release -p forgedb --example performance_bench -- 256 1024
       - name: Full SST eviction benchmark (Linux, metrics only)

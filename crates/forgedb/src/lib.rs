@@ -6,6 +6,7 @@
 //! Column Family имеет собственный локальный WAL/LSM и registry V1.
 //! FQL V1 реализован в `forgedb-cli` поверх публичных API; persisted format не меняется.
 
+mod archive;
 mod column_families;
 mod database;
 mod entry_cursor;
@@ -29,6 +30,7 @@ mod verify;
 mod version_set;
 mod write_options;
 
+pub use archive::{ArchiveReport, export_archive, export_snapshot, restore_archive, verify_archive};
 pub use column_families::{ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo};
 pub use database::{
     BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,
