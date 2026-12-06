@@ -49,7 +49,10 @@ Outputs делятся около `target_sst_size`, но никогда не р
 
 Для каждого user key compaction всегда сохраняет newest version, если она не является безопасно удаляемым bottommost tombstone.
 
-При active snapshots используется `oldest_active_snapshot_sequence`:
+При active snapshots используется горизонт удержания. С v1.4.1 нулевая
+последовательность активного пустого снимка не равна отсутствию снимков:
+все положительные версии и tombstones сохраняются, пока это необходимо
+для корректности снимков и конфликтов транзакций.
 
 - сохраняются все версии новее oldest snapshot;
 - сохраняется первая версия с `sequence <= oldest snapshot`;

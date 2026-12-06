@@ -305,7 +305,7 @@ fn run_doctor(path: PathBuf, deep: bool) -> Result<()> {
             ),
         ));
     }
-    let database = Database::open(
+    let families = ColumnFamilies::open(
         &path,
         Options {
             read_only: true,
@@ -313,22 +313,40 @@ fn run_doctor(path: PathBuf, deep: bool) -> Result<()> {
             ..Options::default()
         },
     )?;
-    let report = database.verify(if deep {
-        VerifyOptions::deep()
-    } else {
-        VerifyOptions::quick()
-    });
-    // Закрываем reader даже при ошибке глубокого чтения.
-    let closing = database.close();
-    let report = report?;
+    let result = (|| -> Result<()> {
+        let options = if deep {
+            VerifyOptions::deep()
+        } else {
+            VerifyOptions::quick()
+        };
+        println!("verification: {}", if deep { "deep" } else { "quick" });
+        for family in families.list()? {
+            println!("family {}: {}", family.id.get(), family.name);
+            let report = families.verify(family.id, options).map_err(|error| {
+                eprintln!(
+                    "blocker: family {} ({}): {error}",
+                    family.id.get(),
+                    family.name
+                );
+                error
+            })?;
+            println!("levels: {}", report.level_count);
+            println!("live SSTables: {}", report.live_sstables);
+            println!("entries checked: {}", report.entries_checked);
+            for warning in &report.warnings {
+                eprintln!(
+                    "warning: family {} ({}): {warning}",
+                    family.id.get(),
+                    family.name
+                );
+            }
+        }
+        Ok(())
+    })();
+    // Закрываем группу даже при ошибке проверки дочерней family.
+    let closing = families.close();
+    result?;
     closing?;
-    println!("verification: {}", if deep { "deep" } else { "quick" });
-    println!("levels: {}", report.level_count);
-    println!("live SSTables: {}", report.live_sstables);
-    println!("entries checked: {}", report.entries_checked);
-    for warning in &report.warnings {
-        eprintln!("warning: {warning}");
-    }
     println!("status: OK");
     Ok(())
 }

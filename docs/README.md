@@ -104,6 +104,7 @@ ADR описывают контекст, решение и последстви�
 Исторические заметки сохранены в исходном виде.
 
 - [ForgeDB v1.5.0 — проект release notes](releases/V1.5.0.md)
+- [ForgeDB v1.4.1 — Critical Reliability Patch](releases/V1.4.1.md)
 - [ForgeDB v1.4.0 — Performance Engine II](releases/V1.4.0.md)
 - [ForgeDB v1.3.0 — Background Engine](releases/V1.3.0.md)
 - [ForgeDB v1.2.0 — Durability & Recovery](releases/V1.2.0.md)
