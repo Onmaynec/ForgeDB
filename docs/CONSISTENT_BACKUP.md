@@ -3,7 +3,7 @@
 [Документация](README.md) · [ForgeDB](../README.md) · [ADR 0026](adr/0026-consistent-family-snapshots.md)
 
 > В разработке в ветке `develop`. Последний опубликованный stable — v1.4.0.
-> Все этапы должны пройти приёмку до выпуска v1.5.0.
+> Backup — первый блок крупного v1.5.0. Разработка продолжается в [Transaction Engine II](TRANSACTION_ENGINE_II.md) (этапы 5–7); окончательный выпуск отдельно согласовывается.
 
 ## Цель и границы
 
@@ -24,7 +24,7 @@ Rust 1.89, Windows/Linux x86-64, отсутствие внешних завис�
 | 1. Coordinated MVCC | `ColumnFamilies::snapshot_all`, point/range read, защита жизненного цикла | Снимок соответствует одной точке видимости, сохраняет старые версии, учитывает прямой default API и транзакции |
 | 2. Online logical archive | Экспорт из открытого Rust handle, общий потоковый codec, `ArchiveReport`, CLI-адаптер | Не держать блокировки записи на время обхода; bounded память, бинарные ключи, tombstones, пустые families, no-overwrite |
 | 3. Verification & restore | Проверка архива без БД, staged restore, единый валидатор и диагностика | CRC, длины, порядок, имена, EOF и future version проверяются; сбой не публикует неполный результат |
-| 4. Release gate | Linux/Windows stable и MSRV 1.89; обратная совместимость v1.0–1.4; crash/corruption/fault тесты; smoke и документация | Зелёный CI на точном финальном commit, проверенные release-артефакты и только затем слияние в main |
+| 4. Backup acceptance gate | Linux/Windows stable и MSRV 1.89; обратная совместимость v1.0–1.4; crash/corruption/fault тесты; smoke и документация | Зелёный CI для блока backup; переход к следующим этапам без слияния в main |
 
 ## Согласованный MVCC-снимок
 

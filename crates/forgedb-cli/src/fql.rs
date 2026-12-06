@@ -1,10 +1,11 @@
 //! FQL V1 — строгий, bounded язык запросов CLI поверх ColumnFamilies.
-//! Не SQL: нет joins, общего WAL, range-reads внутри транзакций.
+//! Не SQL: нет joins, общей WAL или межсемейных транзакций.
 
 use std::io::Write;
+use std::ops::Bound;
 
 use forgedb::{
-    ColumnFamilies, ColumnFamilyId, Error, ReadOptions, Result, Transaction, WriteOptions,
+    ColumnFamilies, ColumnFamilyId, Error, ReadOptions, Result, Transaction, TransactionIsolation, TransactionSavepoint, WriteOptions,
 };
 
 pub(crate) const MAX_STATEMENT_BYTES: usize = 64 * 1024;
@@ -33,9 +34,12 @@ pub(crate) enum Statement {
         to: Option<Vec<u8>>,
         limit: usize,
     },
-    Begin,
+    Begin(TransactionIsolation),
     Commit,
     Rollback,
+    Savepoint(String),
+    RollbackTo(String),
+    Release(String),
     Help,
     Exit,
 }
@@ -253,6 +257,17 @@ impl<'a> Cursor<'a> {
     }
 }
 
+fn savepoint_name(cursor: &mut Cursor<'_>) -> Result<String> {
+    let name = cursor.word()?;
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(syntax("savepoint name: 1..64 ASCII letters, digits or underscores"));
+    }
+    Ok(name)
+}
+
 fn parse_tokens(tokens: &[Token]) -> Result<Statement> {
     let mut cursor = Cursor::new(tokens);
     let command = cursor.word()?.to_ascii_uppercase();
@@ -314,9 +329,20 @@ fn parse_tokens(tokens: &[Token]) -> Result<Statement> {
             }
             Statement::Scan { from, to, limit }
         }
-        "BEGIN" => Statement::Begin,
+        "BEGIN" => {
+            let isolation = if cursor.eat("SERIALIZABLE") {
+                TransactionIsolation::Serializable
+            } else {
+                cursor.eat("SNAPSHOT");
+                TransactionIsolation::Snapshot
+            };
+            Statement::Begin(isolation)
+        }
         "COMMIT" => Statement::Commit,
+        "ROLLBACK" if cursor.eat("TO") => Statement::RollbackTo(savepoint_name(&mut cursor)?),
         "ROLLBACK" => Statement::Rollback,
+        "SAVEPOINT" => Statement::Savepoint(savepoint_name(&mut cursor)?),
+        "RELEASE" => Statement::Release(savepoint_name(&mut cursor)?),
         "HELP" => Statement::Help,
         "EXIT" | "QUIT" => Statement::Exit,
         _ => return Err(syntax(format!("неизвестная FQL команда: {command}"))),
@@ -363,16 +389,18 @@ FQL V1 — одна команда в строке; финальная ';' не�
   USE <name|id>
   PUT <key> <value>              GET <key>                DELETE <key>
   SCAN [FROM <key>] [TO <key>] [LIMIT <0..10000>]
-  BEGIN                          COMMIT                   ROLLBACK
+  BEGIN [SNAPSHOT|SERIALIZABLE]    COMMIT                   ROLLBACK
+  SAVEPOINT <name>                ROLLBACK TO <name>        RELEASE <name>
   HELP                           EXIT
   Literals: 'text with spaces', '\\x00\\xFF', X'00ff'
-  Ограничения: транзакции только внутри одной family; SCAN запрещён до COMMIT.
+  Ограничения: транзакции только внутри одной family; SCAN видит buffered writes.
   Script: команды выполняются последовательно; файл целиком не атомарен.";
 
 pub(crate) struct Session {
     database: ColumnFamilies,
     active: ColumnFamilyId,
     transaction: Option<Transaction>,
+    savepoints: Vec<(String, TransactionSavepoint)>,
     readonly: bool,
 }
 
@@ -382,6 +410,7 @@ impl Session {
             database,
             active: ColumnFamilyId::DEFAULT,
             transaction: None,
+            savepoints: Vec::new(),
             readonly,
         }
     }
@@ -509,27 +538,66 @@ impl Session {
                 }
             }
             Statement::Scan { from, to, limit } => {
-                self.deny_active_transaction()?;
-                let options = ReadOptions::default().with_limit(limit);
-                let iterator = match (from, to) {
-                    (None, None) => self.database.scan(self.active, .., options)?,
-                    (Some(start), None) => self.database.scan(self.active, start.., options)?,
-                    (None, Some(end)) => self.database.scan(self.active, ..end, options)?,
-                    (Some(start), Some(end)) => {
-                        self.database.scan(self.active, start..end, options)?
+                let range = (
+                    from.map_or(Bound::Unbounded, Bound::Included),
+                    to.map_or(Bound::Unbounded, Bound::Excluded),
+                );
+                if let Some(transaction) = &mut self.transaction {
+                    for (key, value) in transaction.scan(range, limit)? {
+                        writeln!(output, "{}\t{}", display_bytes(&key), display_bytes(&value))
+                            .map_err(|source| Error::io("write_fql_output", None, source))?;
                     }
-                };
-                for entry in iterator {
-                    let (key, value) = entry?;
-                    writeln!(output, "{}\t{}", display_bytes(&key), display_bytes(&value))
-                        .map_err(|source| Error::io("write_fql_output", None, source))?;
+                } else {
+                    let options = ReadOptions::default().with_limit(limit);
+                    for entry in self.database.scan(self.active, range, options)? {
+                        let (key, value) = entry?;
+                        writeln!(output, "{}\t{}", display_bytes(&key), display_bytes(&value))
+                            .map_err(|source| Error::io("write_fql_output", None, source))?;
+                    }
                 }
             }
-            Statement::Begin => {
+            Statement::Begin(isolation) => {
                 self.deny_active_transaction()?;
                 self.writable()?;
-                self.transaction = Some(self.database.begin_transaction(self.active)?);
+                self.transaction = Some(
+                    self.database.begin_transaction_with_isolation(self.active, isolation)?,
+                );
+                self.savepoints.clear();
                 writeln!(output, "BEGIN")
+                    .map_err(|source| Error::io("write_fql_output", None, source))?;
+            }
+            Statement::Savepoint(name) => {
+                let transaction = self.transaction.as_mut().ok_or_else(|| {
+                    syntax("SAVEPOINT без активной транзакции")
+                })?;
+                if self.savepoints.iter().any(|(existing, _)| existing == &name) {
+                    return Err(syntax("имя savepoint уже используется"));
+                }
+                let token = transaction.savepoint()?;
+                self.savepoints.push((name.clone(), token));
+                writeln!(output, "SAVEPOINT\t{name}")
+                    .map_err(|source| Error::io("write_fql_output", None, source))?;
+            }
+            Statement::RollbackTo(name) => {
+                let transaction = self.transaction.as_mut().ok_or_else(|| {
+                    syntax("ROLLBACK TO без активной транзакции")
+                })?;
+                let index = self.savepoints.iter().position(|(existing, _)| existing == &name)
+                    .ok_or_else(|| syntax("неизвестный savepoint"))?;
+                transaction.rollback_to_savepoint(self.savepoints[index].1)?;
+                self.savepoints.truncate(index + 1);
+                writeln!(output, "ROLLBACK TO\t{name}")
+                    .map_err(|source| Error::io("write_fql_output", None, source))?;
+            }
+            Statement::Release(name) => {
+                let transaction = self.transaction.as_mut().ok_or_else(|| {
+                    syntax("RELEASE без активной транзакции")
+                })?;
+                let index = self.savepoints.iter().position(|(existing, _)| existing == &name)
+                    .ok_or_else(|| syntax("неизвестный savepoint"))?;
+                transaction.release_savepoint(self.savepoints[index].1)?;
+                self.savepoints.truncate(index);
+                writeln!(output, "RELEASE\t{name}")
                     .map_err(|source| Error::io("write_fql_output", None, source))?;
             }
             Statement::Commit => {
@@ -537,6 +605,7 @@ impl Session {
                     .transaction
                     .take()
                     .ok_or_else(|| syntax("COMMIT без активной транзакции"))?;
+                self.savepoints.clear();
                 transaction.commit(WriteOptions::sync())?;
                 writeln!(output, "COMMIT")
                     .map_err(|source| Error::io("write_fql_output", None, source))?;
@@ -546,6 +615,7 @@ impl Session {
                     .transaction
                     .take()
                     .ok_or_else(|| syntax("ROLLBACK без активной транзакции"))?;
+                self.savepoints.clear();
                 transaction.rollback()?;
                 writeln!(output, "ROLLBACK")
                     .map_err(|source| Error::io("write_fql_output", None, source))?;
@@ -615,6 +685,11 @@ mod tests {
             "SCAN TO z TO y",
             "SCAN LIMIT 2 LIMIT 3",
             "BEGIN unexpected",
+            "BEGIN SNAPSHOT SERIALIZABLE",
+            "SAVEPOINT 'bad name'",
+            "SAVEPOINT bad-name",
+            "ROLLBACK TO",
+            "RELEASE a b",
             "SHOW TABLES",
             "CREATE FAMILY",
             "GET 'unfinished",

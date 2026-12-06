@@ -358,6 +358,15 @@ impl ColumnFamilies {
         self.resolve(id)?.begin_transaction()
     }
 
+    /// Выбирает isolation level для транзакции одной family.
+    pub fn begin_transaction_with_isolation(
+        &self,
+        id: ColumnFamilyId,
+        isolation: crate::TransactionIsolation,
+    ) -> Result<Transaction> {
+        self.resolve(id)?.begin_transaction_with_isolation(isolation)
+    }
+
     /// Forward scan одной family, не объединяет unrelated keyspaces.
     pub fn scan<R>(&self, id: ColumnFamilyId, range: R, options: ReadOptions) -> Result<DbIterator>
     where

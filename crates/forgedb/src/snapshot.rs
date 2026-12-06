@@ -94,12 +94,19 @@ impl SnapshotRegistry {
         })
     }
 
-    pub(crate) fn oldest_active_sequence(&self) -> Result<Option<SequenceNumber>> {
+    /// Compaction retention distinguishes an active empty snapshot (0) from
+    /// absence of snapshots (None). A tombstone newer than any active snapshot
+    /// must remain available for sequence conflict validation.
+    pub(crate) fn oldest_active_horizon(&self) -> Result<Option<u64>> {
         let active = self.active.lock().map_err(|_| Error::InternalInvariant {
             invariant: "I-SNAPSHOT-REGISTRY-MUTEX",
             reason: "mutex registry snapshots poisoned".to_owned(),
         })?;
-        match active.keys().next().copied() {
+        Ok(active.keys().next().copied())
+    }
+
+    pub(crate) fn oldest_active_sequence(&self) -> Result<Option<SequenceNumber>> {
+        match self.oldest_active_horizon()? {
             None | Some(0) => Ok(None),
             Some(value) => SequenceNumber::new(value).map(Some),
         }

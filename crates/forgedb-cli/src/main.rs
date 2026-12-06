@@ -603,10 +603,17 @@ fn parse_column_family_id(arguments: &mut impl Iterator<Item = String>) -> Resul
     Ok(ColumnFamilyId::new(id))
 }
 
-fn run_transaction_command(mut arguments: impl Iterator<Item = String>) -> Result<()> {
+fn run_transaction_command(arguments: impl Iterator<Item = String>) -> Result<()> {
+    let mut arguments = arguments.peekable();
     let path = required(&mut arguments, "path")?;
     let database = Database::open(PathBuf::from(path), Options::default())?;
-    let mut transaction = database.begin_transaction()?;
+    let isolation = if arguments.peek().is_some_and(|argument| argument == "--serializable") {
+        let _ = arguments.next();
+        forgedb::TransactionIsolation::Serializable
+    } else {
+        forgedb::TransactionIsolation::Snapshot
+    };
+    let mut transaction = database.begin_transaction_with_isolation(isolation)?;
     let mut write_options = WriteOptions::sync();
 
     while let Some(argument) = arguments.next() {
@@ -773,7 +780,7 @@ fn usage() -> String {
         "  forgedb cf delete <каталог> <id> <ключ> [--sync|--no-sync|--disable-wal]",
         "  forgedb cf scan <каталог> <id> [start] [end-exclusive]",
         "  forgedb delete <каталог> <ключ> [--sync|--no-sync|--disable-wal]",
-        "  forgedb transaction <каталог> [--sync|--no-sync] [--put <ключ> <значение>] [--delete <ключ>] [--get <ключ>] [--rollback] ...",
+        "  forgedb transaction <каталог> [--serializable] [--sync|--no-sync] [--put <ключ> <значение>] [--delete <ключ>] [--get <ключ>] [--rollback] ...",
         "  forgedb scan <каталог> [start] [end-exclusive]",
         "  forgedb compact <каталог> [start] [end-exclusive]",
         "  forgedb inventory <каталог>",

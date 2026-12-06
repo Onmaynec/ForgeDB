@@ -1,6 +1,6 @@
 <img src="docs/assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.5.0 — Consistent Backup & Recovery (в разработке)** · встраиваемый движок хранения данных на Rust.
+**v1.5.0 — Consistent Backup & Transaction Engine II (в разработке)** · встраиваемый движок хранения данных на Rust.
 
 ForgeDB — локальное key-value хранилище с собственной LSM-структурой,
 журналом записи и многоверсионным чтением (MVCC). Библиотека не использует
@@ -14,9 +14,11 @@ ForgeDB — локальное key-value хранилище с собствен�
 
 ## Разработка v1.5.0
 
-[План четырёх этапов](docs/CONSISTENT_BACKUP.md) · [Проект release notes](docs/releases/V1.5.0.md)
+[Consistent Backup](docs/CONSISTENT_BACKUP.md) · [Transaction Engine II](docs/TRANSACTION_ENGINE_II.md) · [Проект release notes](docs/releases/V1.5.0.md)
 
 Ветка develop: согласованные логические MVCC-снимки, онлайн-архив из Rust API, read-only проверка и staged restore.
+Следующие этапы: Serializable transactions, transactional range/prefix/reverse scans, savepoints и расширение FQL.
+
 Stable download по-прежнему v1.4.0; тег v1.5.0 ещё не опубликован.
 
 ## Что работает

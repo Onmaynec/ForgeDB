@@ -2,7 +2,7 @@
 
 <img src="assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.5.0 — Consistent Backup & Recovery (в разработке)** · справочник по библиотеке и CLI.
+**v1.5.0 — Consistent Backup & Transaction Engine II (в разработке)** · справочник по библиотеке и CLI.
 
 [README проекта](../README.md) · [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases) · [История изменений](../CHANGELOG.md)
 
@@ -27,6 +27,7 @@
 - [Исторический обзор LSM read path](LSM_READ_PATH_V1.md)
 - [Снимки и многоверсионность](SNAPSHOTS_AND_MVCC.md)
 - [Оптимистичные транзакции](TRANSACTIONS.md)
+- [Transaction Engine II: Serializable, scans, savepoints](TRANSACTION_ENGINE_II.md)
 - [Leveled compaction и сохранение версий](COMPACTION.md)
 - [Блочный и дескрипторный кэш](CACHE_AND_PERFORMANCE.md)
 

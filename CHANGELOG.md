@@ -15,6 +15,15 @@
 - Тесты повреждений/ограничений/round-trip и smoke benchmark backup.
 - Persisted-форматы без изменений. Stable-релиз ещё не опубликован.
 
+### Transaction Engine II
+
+- Opt-in Serializable isolation: point read/write validation, включая отсутствующие ключи и read-only commit.
+- Transactional range/reverse/prefix scan с last-write-wins overlay, tombstones и bounded results.
+- Консервативный family sequence fence для защиты от phantom reads.
+- Savepoints, частичный rollback, освобождение точек; точный WAL batch byte accounting.
+- FQL: BEGIN SERIALIZABLE, SCAN в транзакции, SAVEPOINT / ROLLBACK TO / RELEASE.
+- Исправление compaction retention для пустого активного MVCC snapshot.
+
 ## [1.4.0] — 2026-11-29
 
 ### Performance Engine II

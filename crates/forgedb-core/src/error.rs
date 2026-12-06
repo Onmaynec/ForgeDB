@@ -51,7 +51,8 @@ pub enum Error {
     },
     /// Optimistic transaction обнаружила конфликты.
     Conflict {
-        /// Конфликтующие бинарные ключи; caller не должен безусловно писать их в log.
+        /// Конфликтующие бинарные ключи; пустой список — predicate conflict.
+        /// Caller не должен безусловно писать ключи в log.
         keys: Vec<Vec<u8>>,
     },
     /// Настроенный или структурный resource limit превышен.
@@ -166,7 +167,11 @@ impl fmt::Display for Error {
             }
             Self::Busy { reason } => write!(formatter, "ресурс занят: {reason}"),
             Self::Conflict { keys } => {
-                write!(formatter, "конфликт transaction для {} ключей", keys.len())
+                if keys.is_empty() {
+                    formatter.write_str("конфликт transaction: изменился диапазон видимости")
+                } else {
+                    write!(formatter, "конфликт transaction для {} ключей", keys.len())
+                }
             }
             Self::ResourceLimit {
                 resource,
