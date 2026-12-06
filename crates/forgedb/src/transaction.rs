@@ -357,7 +357,12 @@ impl Transaction {
     /// через обычный WAL protocol. Доступны `Sync` и `NoSync` с теми же гарантиями, что у
     /// `Database::write`.
     pub fn commit(&mut self, write_options: WriteOptions) -> Result<()> {
-        self.ensure_active()?;
+        self.ensure_state_active()?;
+        if let Err(error) = self.database.ensure_catalog_open() {
+            self.state = TransactionState::Failed;
+            self.clear_buffers();
+            return Err(error);
+        }
         if write_options.durability() == Durability::DisableWal {
             self.state = TransactionState::Failed;
             self.clear_buffers();
@@ -398,7 +403,7 @@ impl Transaction {
 
     /// Отбрасывает buffered writes. На disk ничего не записывается.
     pub fn rollback(&mut self) -> Result<()> {
-        self.ensure_active()?;
+        self.ensure_state_active()?;
         self.clear_buffers();
         self.state = TransactionState::RolledBack;
         Ok(())
@@ -431,6 +436,11 @@ impl Transaction {
     }
 
     fn ensure_active(&self) -> Result<()> {
+        self.ensure_state_active()?;
+        self.database.ensure_catalog_open()
+    }
+
+    fn ensure_state_active(&self) -> Result<()> {
         if self.state != TransactionState::Active {
             return Err(Error::invalid_argument(
                 "transaction",

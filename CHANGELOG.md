@@ -4,7 +4,7 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
-## [1.5.0] — в разработке
+## [1.5.0] — 2026-12-06
 
 ### Consistent Backup & Recovery
 
@@ -13,7 +13,7 @@
 - Библиотечные `export_archive`, `export_snapshot`, `verify_archive`, `restore_archive` и `ArchiveReport`.
 - CLI `archive-verify`, общий потоковый codec, сохранение прежних команд и формата V1.
 - Тесты повреждений/ограничений/round-trip и smoke benchmark backup.
-- Persisted-форматы без изменений. Stable-релиз ещё не опубликован.
+- Persisted-форматы без изменений.
 
 ### Transaction Engine II
 
@@ -23,6 +23,13 @@
 - Savepoints, частичный rollback, освобождение точек; точный WAL batch byte accounting.
 - FQL: BEGIN SERIALIZABLE, SCAN в транзакции, SAVEPOINT / ROLLBACK TO / RELEASE.
 - Исправление compaction retention для пустого активного MVCC snapshot.
+
+### Надёжность и приёмка
+
+- Атомарное no-replace переименование архивов и восстановленных баз, sync каталога, явная диагностика ошибок после публикации.
+- Отчёт по семействам, сверка после повторного открытия, ресурсные лимиты, прогресс и отмена.
+- Единый контракт операций транзакции после close; запрет одноразового CLI DisableWal.
+- JSON-диагностика, модель MVCC, детерминированные мутации форматов и fault/crash-тесты реестра и архивов.
 
 ## [1.4.1] — 2026-12-06
 

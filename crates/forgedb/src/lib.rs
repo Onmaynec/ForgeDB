@@ -31,7 +31,10 @@ mod version_set;
 mod write_options;
 
 pub use archive::{
-    ArchiveReport, export_archive, export_snapshot, restore_archive, verify_archive,
+    ArchiveControl, ArchiveDetails, ArchiveFamilyReport, ArchiveLimits, ArchivePhase,
+    ArchiveProgress, ArchiveReport, export_archive, export_archive_controlled, export_snapshot,
+    export_snapshot_controlled, restore_archive, restore_archive_controlled, verify_archive,
+    verify_archive_against, verify_archive_controlled,
 };
 pub use column_families::{ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo};
 pub use database::{

@@ -4,7 +4,7 @@
 
 ## Область гарантий
 
-ForgeDB сохраняет **optimistic snapshot isolation** как режим по умолчанию. В v1.5.0 (develop) добавлен opt-in режим **Serializable** для транзакций одной Column Family. Подробнее: [Transaction Engine II](TRANSACTION_ENGINE_II.md).
+ForgeDB сохраняет **optimistic snapshot isolation** как режим по умолчанию. В v1.5.0 добавлен opt-in режим **Serializable** для транзакций одной Column Family. Подробнее: [Transaction Engine II](TRANSACTION_ENGINE_II.md).
 
 Каждая transaction:
 
@@ -202,3 +202,5 @@ CLI использует exit code `9` для `Conflict`.
 | CURRENT | V1 |
 
 Transaction commit не создаёт отдельного transaction-log формата: атомарность строится на существующем one-frame-per-`WriteBatch` WAL contract.
+
+После `close` любая активная транзакция отклоняет операции с данными, включая собственные записи и пустой commit. Rollback активной транзакции остаётся доступен; см. [жизненный цикл](TRANSACTION_ENGINE_II.md#закрытие-базы).

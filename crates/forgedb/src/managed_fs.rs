@@ -92,6 +92,29 @@ impl ManagedFs {
         )
     }
 
+    pub(crate) fn publish_new(&self, from: &Path, to: &Path) -> Result<()> {
+        #[cfg(test)]
+        if let Some(faults) = &self.1 {
+            return faults.fs(crate::fault::Op::Rename, to, || {
+                forgedb_fs::rename_no_replace(from, to)
+            });
+        }
+        forgedb_fs::rename_no_replace(from, to)
+    }
+
+    pub(crate) fn remove_stage(&self, path: &Path) -> Result<()> {
+        let remove = || {
+            std::fs::remove_dir_all(path).map_err(|source| {
+                forgedb_core::Error::io("cleanup_restore_stage", Some(path.to_owned()), source)
+            })
+        };
+        #[cfg(test)]
+        if let Some(faults) = &self.1 {
+            return faults.fs(crate::fault::Op::Remove, path, remove);
+        }
+        remove()
+    }
+
     fn permit(&self, critical: bool) -> Result<Option<Lease>> {
         self.0
             .as_ref()

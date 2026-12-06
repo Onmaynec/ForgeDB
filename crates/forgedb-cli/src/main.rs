@@ -3,6 +3,7 @@ use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::PathBuf;
 
 mod archive;
+mod diagnostics_json;
 mod fql;
 
 use forgedb::{
@@ -51,13 +52,20 @@ fn run() -> Result<()> {
         }
         "doctor" => {
             let path = PathBuf::from(required(&mut arguments, "path")?);
-            let deep = match arguments.next().as_deref() {
-                None => false,
-                Some("--deep") => true,
-                Some(_) => return Err(Error::invalid_argument("doctor_option", usage())),
-            };
-            ensure_no_extra(arguments)?;
-            run_doctor(path, deep)
+            let mut deep = false;
+            let mut json = false;
+            for argument in arguments {
+                match argument.as_str() {
+                    "--deep" if !deep => deep = true,
+                    "--json" if !json => json = true,
+                    _ => return Err(Error::invalid_argument("doctor_option", usage())),
+                }
+            }
+            if json {
+                diagnostics_json::doctor(&path, deep)
+            } else {
+                run_doctor(path, deep)
+            }
         }
         "put" => {
             let path = required(&mut arguments, "path")?;
@@ -535,6 +543,19 @@ fn execute_fql_repl(session: &mut fql::Session) -> Result<()> {
 fn run_column_family_command(mut arguments: impl Iterator<Item = String>) -> Result<()> {
     let subcommand = required(&mut arguments, "cf_command")?;
     let path = required(&mut arguments, "path")?;
+    let arguments: Vec<_> = arguments.collect();
+    if matches!(subcommand.as_str(), "put" | "delete")
+        && arguments
+            .last()
+            .is_some_and(|value| value == "--disable-wal")
+    {
+        // Only reject if this is an option, not the key/value itself.
+        let expected = if subcommand == "put" { 4 } else { 3 };
+        if arguments.len() == expected {
+            parse_write_options(Some("--disable-wal"))?;
+        }
+    }
+    let mut arguments = arguments.into_iter();
     let readonly = matches!(subcommand.as_str(), "list" | "get" | "scan");
     let options = Options {
         create_if_missing: !readonly,
@@ -685,7 +706,10 @@ fn parse_write_options(argument: Option<&str>) -> Result<WriteOptions> {
     match argument {
         None | Some("--sync") => Ok(WriteOptions::sync()),
         Some("--no-sync") => Ok(WriteOptions::no_sync()),
-        Some("--disable-wal") => Ok(WriteOptions::disable_wal()),
+        Some("--disable-wal") => Err(Error::invalid_argument(
+            "durability",
+            "--disable-wal запрещён для одноразовых CLI-команд: используйте --sync или --no-sync",
+        )),
         Some(_) => Err(Error::invalid_argument("durability", usage())),
     }
 }
@@ -785,22 +809,22 @@ fn usage() -> String {
     [
         "Использование:",
         "  forgedb version",
-        "  forgedb doctor <каталог> [--deep]",
+        "  forgedb doctor <каталог> [--deep] [--json]",
         "  forgedb export <каталог> <new-archive.fdbk>",
         "  forgedb archive-verify <archive.fdbk>",
         "  forgedb restore <archive.fdbk> <new-каталог>",
-        "  forgedb put <каталог> <ключ> <значение> [--sync|--no-sync|--disable-wal]",
+        "  forgedb put <каталог> <ключ> <значение> [--sync|--no-sync]",
         "  forgedb get <каталог> <ключ>",
         "  forgedb fql <каталог> \"<одна FQL команда>\" [--read-only]",
         "  forgedb shell <каталог> [--read-only] [--file <script.fql>]",
         "  forgedb cf list <каталог>",
         "  forgedb cf create <каталог> <имя>",
         "  forgedb cf drop <каталог> <id>",
-        "  forgedb cf put <каталог> <id> <ключ> <значение> [--sync|--no-sync|--disable-wal]",
+        "  forgedb cf put <каталог> <id> <ключ> <значение> [--sync|--no-sync]",
         "  forgedb cf get <каталог> <id> <ключ>",
-        "  forgedb cf delete <каталог> <id> <ключ> [--sync|--no-sync|--disable-wal]",
+        "  forgedb cf delete <каталог> <id> <ключ> [--sync|--no-sync]",
         "  forgedb cf scan <каталог> <id> [start] [end-exclusive]",
-        "  forgedb delete <каталог> <ключ> [--sync|--no-sync|--disable-wal]",
+        "  forgedb delete <каталог> <ключ> [--sync|--no-sync]",
         "  forgedb transaction <каталог> [--serializable] [--sync|--no-sync] [--put <ключ> <значение>] [--delete <ключ>] [--get <ключ>] [--rollback] ...",
         "  forgedb scan <каталог> [start] [end-exclusive]",
         "  forgedb compact <каталог> [start] [end-exclusive]",

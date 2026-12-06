@@ -2,14 +2,14 @@
 
 [Документация](README.md) · [ForgeDB](../README.md)
 
-CLI нужен для работы с локальной key-value базой через консоль. Установка Rust и сборка проекта не обязательны: для x86-64 Windows и Linux выпускаются готовые архивы в [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.4.1). Архивы содержат одну программу `forgedb` / `forgedb.exe` и отдельный SHA-256 checksum.
+CLI нужен для работы с локальной key-value базой через консоль. Установка Rust и сборка проекта не обязательны: для x86-64 Windows и Linux выпускаются готовые архивы в [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.5.0). Архивы содержат одну программу `forgedb` / `forgedb.exe` и отдельный SHA-256 checksum.
 
 ## Windows (PowerShell)
 
-Скачайте `forgedb-v1.4.1-windows-x86_64.zip` и одноимённый `.zip.sha256` из Assets релиза. Откройте PowerShell в каталоге загрузок.
+Скачайте `forgedb-v1.5.0-windows-x86_64.zip` и одноимённый `.zip.sha256` из Assets релиза. Откройте PowerShell в каталоге загрузок.
 
 ```powershell
-$archive = "forgedb-v1.4.1-windows-x86_64.zip"
+$archive = "forgedb-v1.5.0-windows-x86_64.zip"
 $expected = (Get-Content "$archive.sha256").Split(" ")[0]
 $actual = (Get-FileHash $archive -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw "SHA256 checksum mismatch" }
@@ -26,11 +26,11 @@ CLI создаёт каталог `data`, сохраняет ключ `hello` с
 
 ## Linux (x86-64)
 
-Скачайте `forgedb-v1.4.1-linux-x86_64.tar.gz` и `.tar.gz.sha256` из Assets релиза.
+Скачайте `forgedb-v1.5.0-linux-x86_64.tar.gz` и `.tar.gz.sha256` из Assets релиза.
 
 ```bash
-sha256sum -c forgedb-v1.4.1-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.4.1-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.5.0-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.5.0-linux-x86_64.tar.gz
 ./forgedb put ./data hello world
 ./forgedb get ./data hello
 ./forgedb scan ./data
@@ -51,11 +51,21 @@ forgedb cf list ./restored-data
 
 Если CLI находится в текущем каталоге Linux, используйте `./forgedb`; в Windows PowerShell — `.\\forgedb.exe`. `GET`, `SCAN` и `doctor` открывают только существующую базу в read-only режиме: ошибка в пути не создаёт новый каталог. `doctor` никогда не выполняет cleanup или repair.
 
-Архив `.fdbk` хранит бинарные ключи и значения из **всех действующих** Column Families, каждую на собственном MVCC snapshot. Он содержит CRC32C, но не шифрование и не криптографическую подпись. `restore` принимает **только новый** каталог и не перезаписывает работающую базу. Числовые family ID могут измениться; после восстановления определите их по имени через `cf list`. Данные разных families не имеют общей атомарной точки (Issue #35), поэтому при необходимости согласованного multi-family checkpoint остановите запись приложения до экспорта.
+Архив `.fdbk` хранит бинарные ключи и значения всех действующих семейств
+на одном согласованном логическом снимке. CRC32C не является шифрованием или
+криптографической подписью. Восстановление возможно только в новый каталог,
+без перезаписи даже при конкурирующем создании пути. Числовые ID после
+восстановления определяйте по имени командой `cf list`.
 
-В разрабатываемой v1.5.0 появляется библиотечный онлайн-экспорт
-с согласованным срезом families и команда `forgedb archive-verify`.
-Они отсутствуют в опубликованном v1.4.1; см. [проект v1.5.0](CONSISTENT_BACKUP.md).
+```sh
+forgedb archive-verify ./my-backup.fdbk
+forgedb doctor ./restored-data --deep --json
+```
+
+CLI требует свободную блокировку базы. Онлайн-операции с лимитами и
+отменой доступны через [Rust API](CONSISTENT_BACKUP.md).
+Для одноразовых put/delete используйте `--sync` или `--no-sync`;
+`--disable-wal` отклоняется. API библиотеки сохраняет все режимы.
 
 Формат архива и риски: [LOGICAL_ARCHIVE_V1.md](formats/LOGICAL_ARCHIVE_V1.md), [GA_READINESS.md](GA_READINESS.md). При обновлении с v0.9 прочитайте [MIGRATION_TO_V1.md](MIGRATION_TO_V1.md).
 
@@ -67,7 +77,7 @@ forgedb cf list ./restored-data
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.4.1" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.5.0" }
 ```
 
 Пример:

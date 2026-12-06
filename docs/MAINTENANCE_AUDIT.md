@@ -4,7 +4,7 @@
 
 ## Зависимости
 
-Cargo.lock содержит только семь собственных workspace crates. Внешние registry/git зависимости отсутствуют (проверяемая область — Rust dependency graph, не ОС, компилятор, Python или GitHub runner). Это не доказательство отсутствия всех уязвимостей. В рабочем исходнике запрещены `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo` и `unimplemented` через workspace lint policy. CI проверяет Clippy с `-D warnings`.
+Cargo.lock содержит только семь собственных workspace crates. Внешние registry/git зависимости отсутствуют (проверяемая область — Rust dependency graph, не ОС, компилятор, Python или GitHub runner). Это не доказательство отсутствия всех уязвимостей. С v1.5.0 единственное исключение из запрета `unsafe_code` — малый платформенный модуль атомарного no-replace rename (см. [ADR 0028](adr/0028-archive-publication.md)). В остальном рабочем исходнике запрещены `unsafe_code`, `unwrap_used`, `expect_used`, `panic`, `todo` и `unimplemented` через workspace lint policy. CI проверяет Clippy с `-D warnings`.
 
 ## Проверка ошибок и lifetime
 

@@ -67,6 +67,19 @@ impl StreamingDatabase {
         Self::with_background(Database::open(path, options)?, background)
     }
 
+    pub(crate) fn open_with_managed_fs(
+        path: impl AsRef<Path>,
+        options: Options,
+        filesystem: crate::managed_fs::ManagedFs,
+    ) -> Result<Self> {
+        Database::open_with_filesystem(path, options, filesystem).map(|inner| Self {
+            inner: Arc::new(inner),
+            write_gate: Arc::new(Mutex::new(())),
+            background: None,
+            group_commit: None,
+        })
+    }
+
     /// Фоновый режим с общим ResourceGovernor.
     pub fn open_background_with_resources(
         path: impl AsRef<Path>,
@@ -678,15 +691,16 @@ impl StreamingDatabase {
         }
         let limits = self.inner.options.limits()?;
         batch.validate_against(&limits)?;
-        if batch.is_empty() && read_set.is_none() && !range_fence {
-            return Ok(());
-        }
         if !batch.is_empty() && self.inner.options.read_only {
             return Err(Error::ReadOnly);
         }
 
         // All public mutation paths share the gate, including group commit.
         let _write_guard = self.lock_write_gate()?;
+        self.inner.ensure_open()?;
+        if batch.is_empty() && read_set.is_none() && !range_fence {
+            return Ok(());
+        }
         if !batch.is_empty() {
             self.apply_write_stall()?;
         }

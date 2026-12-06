@@ -67,6 +67,12 @@ impl ColumnFamiliesSnapshot {
         database.scan(range, options)
     }
 
+    pub(crate) fn resources(&self) -> Option<Arc<ResourceGovernor>> {
+        self.entries
+            .first()
+            .and_then(|(_, database, _)| database.resource_governor())
+    }
+
     fn entry(&self, id: ColumnFamilyId) -> Result<&(ColumnFamilyInfo, Arc<Database>, Snapshot)> {
         self.entries
             .binary_search_by_key(&id.get(), |(info, _, _)| info.id.get())
@@ -108,6 +114,7 @@ pub struct ColumnFamilies {
     root: PathBuf,
     default: Arc<Database>,
     options: Options,
+    filesystem: ManagedFs,
     registry: Mutex<RegistryState>,
     snapshot_pin: Arc<()>,
     closed: AtomicBool,
@@ -133,17 +140,27 @@ impl ColumnFamilies {
         options: Options,
         resources: Option<Arc<ResourceGovernor>>,
     ) -> Result<Self> {
-        let default = Arc::new(match &resources {
-            Some(r) => Database::open_with_resources(path, options.clone(), Arc::clone(r))?,
-            None => Database::open(path, options.clone())?,
-        });
+        Self::open_managed(path, options, ManagedFs::new(resources))
+    }
+
+    pub(crate) fn open_managed(
+        path: impl AsRef<Path>,
+        options: Options,
+        filesystem: ManagedFs,
+    ) -> Result<Self> {
+        let default = Arc::new(Database::open_with_managed_fs(
+            path,
+            options.clone(),
+            filesystem.clone(),
+        )?);
         let root = default.path().to_path_buf();
-        let data = load_registry(&root, &ManagedFs::new(resources))?;
+        let data = load_registry(&root, &filesystem)?;
         let root_lock = default.catalog_lock_lease()?;
         Ok(Self {
             root,
             default,
             options,
+            filesystem,
             registry: Mutex::new(RegistryState {
                 data,
                 opened: BTreeMap::new(),
@@ -187,7 +204,20 @@ impl ColumnFamilies {
     /// Busy. Прямой вызов close через default_database не поддерживается
     /// во время работы со снимком.
     pub fn snapshot_all(&self) -> Result<ColumnFamiliesSnapshot> {
+        self.snapshot_all_bounded(MAX_FAMILIES + 1)
+    }
+
+    /// Проверяет число семейств до открытия дочерних баз.
+    pub fn snapshot_all_bounded(&self, max_families: usize) -> Result<ColumnFamiliesSnapshot> {
         let mut registry = self.lock_registry()?;
+        let count = registry.data.names.len() + 1;
+        if count > max_families {
+            return Err(Error::ResourceLimit {
+                resource: "archive_families",
+                limit: max_families as u64,
+                observed: count as u64,
+            });
+        }
         let mut infos = vec![ColumnFamilyInfo {
             id: ColumnFamilyId::DEFAULT,
             name: "default".to_owned(),
@@ -202,11 +232,26 @@ impl ColumnFamilies {
                     name: name.clone(),
                 }),
         );
-        let databases = infos
-            .iter()
-            .map(|info| self.resolve_locked(info.id, &mut registry))
-            .collect::<Result<Vec<_>>>()?;
-        let snapshots = Database::capture_family_snapshots(&databases)?;
+        let previously_open: BTreeSet<_> = registry.opened.keys().copied().collect();
+        let captured = (|| {
+            let databases = infos
+                .iter()
+                .map(|info| self.resolve_locked(info.id, &mut registry))
+                .collect::<Result<Vec<_>>>()?;
+            let snapshots = Database::capture_family_snapshots(&databases)?;
+            Ok((databases, snapshots))
+        })();
+        let (databases, snapshots) = match captured {
+            Ok(captured) => captured,
+            Err(error) => {
+                // An unsuccessful capture must not retain newly opened handles.
+                // Keep a handle only if its close itself failed, for safe retry.
+                registry.opened.retain(|id, database| {
+                    previously_open.contains(id) || database.close().is_err()
+                });
+                return Err(error);
+            }
+        };
         Ok(ColumnFamiliesSnapshot {
             entries: infos
                 .into_iter()
@@ -243,10 +288,10 @@ impl ColumnFamilies {
 
         // Публикуем пустой каталог ДО первого создания child. После сбоя
         // незарегистрированный child можно однозначно считать orphan.
-        let filesystem = ManagedFs::new(self.default.resource_governor());
+        let filesystem = &self.filesystem;
         if state.data.next_id == 1
             && !entry_exists(&registry_dir(&self.root).join(REGISTRY_NAME))?
-            && let Err(error) = persist_registry(&self.root, &state.data, &filesystem)
+            && let Err(error) = persist_registry(&self.root, &state.data, filesystem)
         {
             state.registry_uncertain = true;
             return Err(error);
@@ -273,7 +318,7 @@ impl ColumnFamilies {
                 let child = self.open_child(&family_path(&self.root, candidate), child_options)?;
                 child.close()?;
                 drop(child);
-                if let Err(error) = persist_registry(&self.root, &proposed, &filesystem) {
+                if let Err(error) = persist_registry(&self.root, &proposed, filesystem) {
                     // rename мог завершиться до ошибки sync. Не позволяем
                     // следующей операции использовать устаревший каталог.
                     state.registry_uncertain = true;
@@ -310,11 +355,7 @@ impl ColumnFamilies {
         state.opened.remove(&id.get());
         let mut proposed = state.data.clone();
         proposed.names.remove(&id.get());
-        if let Err(error) = persist_registry(
-            &self.root,
-            &proposed,
-            &ManagedFs::new(self.default.resource_governor()),
-        ) {
+        if let Err(error) = persist_registry(&self.root, &proposed, &self.filesystem) {
             state.registry_uncertain = true;
             return Err(error);
         }
@@ -501,10 +542,7 @@ impl ColumnFamilies {
     }
 
     fn open_child(&self, path: &Path, options: Options) -> Result<Database> {
-        match self.default.resource_governor() {
-            Some(resources) => Database::open_with_resources(path, options, resources),
-            None => Database::open(path, options),
-        }
+        Database::open_with_managed_fs(path, options, self.filesystem.clone())
     }
 
     // Called while holding the registry mutex: no new group snapshot can
@@ -836,6 +874,97 @@ mod tests {
         ));
         assert!(validate_name("../escape").is_err());
         assert!(validate_name("тест").is_err());
+        Ok(())
+    }
+    #[test]
+    fn registry_publication_failures_require_reopen() -> Result<()> {
+        use crate::fault::{Action, Faults, Op};
+        use std::io::ErrorKind;
+        for (op, prefix, kind) in [
+            (Op::Write, REGISTRY_TEMP, ErrorKind::StorageFull),
+            (Op::Sync, REGISTRY_TEMP, ErrorKind::Other),
+            (Op::Rename, REGISTRY_NAME, ErrorKind::Other),
+            (Op::DirectorySync, REGISTRY_DIRECTORY, ErrorKind::Other),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "forgedb-registry-fault-{}",
+                crate::DatabaseId::random()
+            ));
+            let faults = Arc::new(Faults::default());
+            let group = ColumnFamilies::open_managed(
+                &path,
+                Options::default(),
+                ManagedFs(None, Some(faults.clone())),
+            )?;
+            let first = group.create("first")?;
+            group.put(first, b"k", b"v", WriteOptions::sync())?;
+            faults.arm(op, prefix, 0, Action::Fail(kind));
+            assert!(group.create("second").is_err());
+            assert!(group.create("third").is_err());
+            assert!(group.list().is_err());
+            assert!(
+                group
+                    .put(first, b"unsafe", b"no", WriteOptions::sync())
+                    .is_err()
+            );
+            group.close()?;
+            drop(group);
+            let reopened = ColumnFamilies::open(&path, Options::default())?;
+            assert_eq!(reopened.get(first, b"k")?, Some(b"v".to_vec()));
+            assert_eq!(reopened.get(first, b"unsafe")?, None);
+            let list = reopened.list()?;
+            assert_eq!(list.len(), if op == Op::DirectorySync { 3 } else { 2 });
+            let next = reopened.create("third")?;
+            assert!(next.get() > first.get());
+            reopened.close()?;
+            drop(reopened);
+            fs::remove_dir_all(&path)
+                .map_err(|source| Error::io("test_cleanup", Some(path), source))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registry_rename_process_crash_recovers_published_catalog() -> Result<()> {
+        use crate::fault::{Action, Faults, Op};
+        const PATH: &str = "FORGEDB_TEST_REGISTRY_CRASH_PATH";
+        if let Some(path) = std::env::var_os(PATH) {
+            let faults = Arc::new(Faults::default());
+            let group = ColumnFamilies::open_managed(
+                PathBuf::from(path),
+                Options::default(),
+                ManagedFs(None, Some(faults.clone())),
+            )?;
+            faults.arm(Op::Rename, REGISTRY_NAME, 0, Action::ExitAfter);
+            group.create("second")?;
+            return Err(Error::corruption("test", "fault not reached"));
+        }
+        let path = std::env::temp_dir().join(format!(
+            "forgedb-registry-crash-{}",
+            crate::DatabaseId::random()
+        ));
+        let group = ColumnFamilies::open(&path, Options::default())?;
+        let first = group.create("first")?;
+        group.put(first, b"k", b"v", WriteOptions::sync())?;
+        group.close()?;
+        drop(group);
+        let exe = std::env::current_exe().map_err(|source| Error::io("test_exe", None, source))?;
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "column_families::tests::registry_rename_process_crash_recovers_published_catalog",
+            ])
+            .env(PATH, &path)
+            .status()
+            .map_err(|source| Error::io("test_child", None, source))?;
+        assert_eq!(status.code(), Some(91));
+        let group = ColumnFamilies::open(&path, Options::default())?;
+        assert_eq!(group.list()?.len(), 3);
+        assert_eq!(group.get(first, b"k")?, Some(b"v".to_vec()));
+        group.close()?;
+        drop(group);
+        fs::remove_dir_all(&path)
+            .map_err(|source| Error::io("test_cleanup", Some(path), source))?;
         Ok(())
     }
 }

@@ -1,35 +1,34 @@
 # ForgeDB v1.5.0 — Consistent Backup & Transaction Engine II
 
-> В разработке. Это проект release notes, не опубликованный выпуск.
+Крупный стабильный выпуск: согласованное резервное копирование, расширенные
+транзакции и исправления технического аудита.
 
-## Реализовано в develop (этапы 1–3)
+## Согласованное резервное копирование
 
-- Согласованный `ColumnFamilies::snapshot_all` и snapshot-aware point/range reads.
-- Фиксация состава каталога, MVCC leases, защита group close/drop.
-- Регистрация обычного snapshot под state mutex.
-- Регрессии cross-family visibility, catalog lifecycle, flush и compaction.
+- `ColumnFamilies::snapshot_all`: один логический срез семейств при продолжающейся записи.
+- `export_archive`, `export_snapshot`, `verify_archive`, `restore_archive`; CLI `archive-verify`.
+- Подробный `ArchiveDetails`, сверка ожидаемого каталога и логических данных; readback восстановленной базы после закрытия.
+- Лимиты архива/записей/семейств/стадии восстановления, общий Resource Governor, progress/cancel.
+- Атомарный no-replace rename на Linux/Windows и sync родителя. Никакой перезаписи существующей цели.
 
-- Library API онлайн-экспорта, проверки и staged restore LOGICAL_ARCHIVE V1.
-- `archive-verify`, статистика записей/байтов, единый валидатор и защита staging.
-- Round-trip, corruption, лимиты, lifecycle regression и backup smoke.
+## Transaction Engine II
 
-## Этап 4 — приёмка backup
+- Opt-in Serializable isolation в одной семье, защита от write skew и phantom reads.
+- Ограниченные forward/reverse/prefix scans с собственными puts/deletes.
+- Savepoints, частичный rollback, FQL-команды и CLI flag.
+- После close операции транзакции отклоняются; пустой commit больше не выдаёт ложный успех.
 
-- Первый блок прошёл полный CI; финального релиза не было.
+## Диагностика и надёжность
 
-## Этапы 5–7 — Transaction Engine II
+- `doctor --json` — версионированный машиночитаемый отчёт.
+- Одноразовые CLI put/delete отклоняют `--disable-wal`; библиотечный режим сохранён.
+- Регрессии каталога и архивов: write/sync/rename/disk-full, process crash, гонки назначения, отмена и ресурсные отказы.
+- Эталонная MVCC-модель и воспроизводимые мутации WAL/MANIFEST/SST/CF/Archive.
+- Совместимость с предыдущими стабильными релизами, включая v1.4.1.
 
-- Serializable isolation в пределах одной family, point read-write validation и защита от write skew.
-- Bounded transaction scans: forward, reverse, binary prefix; собственные puts/deletes имеют приоритет.
-- Защита от phantom reads через консервативный family sequence fence; при изменении даже другого ключа требуется retry.
-- Savepoints и частичный rollback без WAL до COMMIT; FQL-команды и CLI flag.
-- Регрессии empty snapshot, ABA, compaction, resource limits и script execution.
+Без новых внешних зависимостей и без изменений форматов хранения.
+Поддерживаемые цели публикации — Linux и Windows x86-64, Rust 1.89+.
+Атомарные межсемейные транзакции, PITR, шифрование и репликация не входят в выпуск.
+Перед обновлением сохраните физическую копию закрытой базы и проверьте её.
 
-## Финальная приёмка (после завершения разработки)
-
-- Linux/Windows/MSRV, совместимость v1.0–1.4, повторная ревизия release scope.
-- Не публиковать v1.5.0 до отдельного решения о выпуске.
-
-[Проект v1.5.0](docs/CONSISTENT_BACKUP.md) · [ADR 0026](docs/adr/0026-consistent-family-snapshots.md).
-
-[Transaction Engine II](docs/TRANSACTION_ENGINE_II.md) · [ADR 0027](docs/adr/0027-transaction-engine-ii.md).
+[Руководство](docs/CONSISTENT_BACKUP.md) · [Транзакции](docs/TRANSACTION_ENGINE_II.md) · [Диагностика](docs/DIAGNOSTICS_JSON.md).

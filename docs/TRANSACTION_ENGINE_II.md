@@ -2,7 +2,7 @@
 
 [Документация](README.md) · [ForgeDB](../README.md) · [ADR 0027](adr/0027-transaction-engine-ii.md)
 
-> Второй крупный блок develop. v1.5.0 ещё не опубликован.
+> Стабильный API ForgeDB v1.5.0.
 
 | Этап | Результат | Критерии |
 |---|---|---|
@@ -51,3 +51,7 @@ Commit point dependencies: объединение read и write sets; любое
 ## Совместимость и ограничения
 
 Нет новых persisted formats, зависимостей, межсемейной атомарности, автоматического retry или изменений default isolation. DisableWal по-прежнему запрещён. Snapshot leases до terminal state сохраняют конфликтные tombstones, включая horizon 0 для пустой базы.
+
+## Закрытие базы
+
+После `Database::close` чтение (включая собственные буферизованные записи), запись, скан и savepoint возвращают `Error::Closed`. Commit, включая пустой, завершается `Closed` и переводит транзакцию в Failed; публикации нет. Обычный rollback активной транзакции остаётся возможным для освобождения ресурсов.
