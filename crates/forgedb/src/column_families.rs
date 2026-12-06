@@ -36,6 +36,51 @@ pub struct ColumnFamilyInfo {
     pub name: String,
 }
 
+/// Согласованный логический снимок всех зарегистрированных families.
+#[derive(Debug)]
+pub struct ColumnFamiliesSnapshot {
+    entries: Vec<(ColumnFamilyInfo, Arc<Database>, Snapshot)>,
+    _catalog_pin: Arc<()>,
+}
+
+impl ColumnFamiliesSnapshot {
+    /// Состав каталога в момент снимка, в порядке ID (default первым).
+    pub fn families(&self) -> impl ExactSizeIterator<Item = &ColumnFamilyInfo> {
+        self.entries.iter().map(|(info, _, _)| info)
+    }
+
+    /// Читает ключ в зафиксированной версии выбранной family.
+    pub fn get(&self, id: ColumnFamilyId, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
+        let (_, database, snapshot) = self.entry(id)?;
+        database.get_with_options(key, ReadOptions::from_snapshot(snapshot))
+    }
+
+    /// Потоково читает диапазон на том же снимке; проверка checksum включена.
+    pub fn scan<R: RangeBounds<Vec<u8>>>(
+        &self,
+        id: ColumnFamilyId,
+        range: R,
+    ) -> Result<DbIterator> {
+        let (_, database, snapshot) = self.entry(id)?;
+        let mut options = ReadOptions::from_snapshot(snapshot);
+        options.fill_cache = false;
+        database.scan(range, options)
+    }
+
+    pub(crate) fn resources(&self) -> Option<Arc<ResourceGovernor>> {
+        self.entries
+            .first()
+            .and_then(|(_, database, _)| database.resource_governor())
+    }
+
+    fn entry(&self, id: ColumnFamilyId) -> Result<&(ColumnFamilyInfo, Arc<Database>, Snapshot)> {
+        self.entries
+            .binary_search_by_key(&id.get(), |(info, _, _)| info.id.get())
+            .map(|index| &self.entries[index])
+            .map_err(|_| unknown_family(id))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RegistryData {
     next_id: u32,
@@ -69,7 +114,9 @@ pub struct ColumnFamilies {
     root: PathBuf,
     default: Arc<Database>,
     options: Options,
+    filesystem: ManagedFs,
     registry: Mutex<RegistryState>,
+    snapshot_pin: Arc<()>,
     closed: AtomicBool,
 }
 
@@ -93,23 +140,34 @@ impl ColumnFamilies {
         options: Options,
         resources: Option<Arc<ResourceGovernor>>,
     ) -> Result<Self> {
-        let default = Arc::new(match &resources {
-            Some(r) => Database::open_with_resources(path, options.clone(), Arc::clone(r))?,
-            None => Database::open(path, options.clone())?,
-        });
+        Self::open_managed(path, options, ManagedFs::new(resources))
+    }
+
+    pub(crate) fn open_managed(
+        path: impl AsRef<Path>,
+        options: Options,
+        filesystem: ManagedFs,
+    ) -> Result<Self> {
+        let default = Arc::new(Database::open_with_managed_fs(
+            path,
+            options.clone(),
+            filesystem.clone(),
+        )?);
         let root = default.path().to_path_buf();
-        let data = load_registry(&root, &ManagedFs::new(resources))?;
+        let data = load_registry(&root, &filesystem)?;
         let root_lock = default.catalog_lock_lease()?;
         Ok(Self {
             root,
             default,
             options,
+            filesystem,
             registry: Mutex::new(RegistryState {
                 data,
                 opened: BTreeMap::new(),
                 root_lock: Some(root_lock),
                 registry_uncertain: false,
             }),
+            snapshot_pin: Arc::new(()),
             closed: AtomicBool::new(false),
         })
     }
@@ -139,6 +197,72 @@ impl ColumnFamilies {
         Ok(entries)
     }
 
+    /// Фиксирует каталог и видимость всех families в одну логическую точку.
+    ///
+    /// Запись может продолжаться после захвата. Созданные позже families не
+    /// входят в снимок. Пока снимок жив, drop_family и close группы возвращают
+    /// Busy. Прямой вызов close через default_database не поддерживается
+    /// во время работы со снимком.
+    pub fn snapshot_all(&self) -> Result<ColumnFamiliesSnapshot> {
+        self.snapshot_all_bounded(MAX_FAMILIES + 1)
+    }
+
+    /// Проверяет число семейств до открытия дочерних баз.
+    pub fn snapshot_all_bounded(&self, max_families: usize) -> Result<ColumnFamiliesSnapshot> {
+        let mut registry = self.lock_registry()?;
+        let count = registry.data.names.len() + 1;
+        if count > max_families {
+            return Err(Error::ResourceLimit {
+                resource: "archive_families",
+                limit: max_families as u64,
+                observed: count as u64,
+            });
+        }
+        let mut infos = vec![ColumnFamilyInfo {
+            id: ColumnFamilyId::DEFAULT,
+            name: "default".to_owned(),
+        }];
+        infos.extend(
+            registry
+                .data
+                .names
+                .iter()
+                .map(|(&id, name)| ColumnFamilyInfo {
+                    id: ColumnFamilyId::new(id),
+                    name: name.clone(),
+                }),
+        );
+        let previously_open: BTreeSet<_> = registry.opened.keys().copied().collect();
+        let captured = (|| {
+            let databases = infos
+                .iter()
+                .map(|info| self.resolve_locked(info.id, &mut registry))
+                .collect::<Result<Vec<_>>>()?;
+            let snapshots = Database::capture_family_snapshots(&databases)?;
+            Ok((databases, snapshots))
+        })();
+        let (databases, snapshots) = match captured {
+            Ok(captured) => captured,
+            Err(error) => {
+                // An unsuccessful capture must not retain newly opened handles.
+                // Keep a handle only if its close itself failed, for safe retry.
+                registry.opened.retain(|id, database| {
+                    previously_open.contains(id) || database.close().is_err()
+                });
+                return Err(error);
+            }
+        };
+        Ok(ColumnFamiliesSnapshot {
+            entries: infos
+                .into_iter()
+                .zip(databases)
+                .zip(snapshots)
+                .map(|((info, database), snapshot)| (info, database, snapshot))
+                .collect(),
+            _catalog_pin: Arc::clone(&self.snapshot_pin),
+        })
+    }
+
     /// Создаёт family с уникальным именем и невозобновляемым числовым ID.
     ///
     /// До публикации registry сначала полностью инициализируется дочерняя база.
@@ -164,10 +288,10 @@ impl ColumnFamilies {
 
         // Публикуем пустой каталог ДО первого создания child. После сбоя
         // незарегистрированный child можно однозначно считать orphan.
-        let filesystem = ManagedFs::new(self.default.resource_governor());
+        let filesystem = &self.filesystem;
         if state.data.next_id == 1
             && !entry_exists(&registry_dir(&self.root).join(REGISTRY_NAME))?
-            && let Err(error) = persist_registry(&self.root, &state.data, &filesystem)
+            && let Err(error) = persist_registry(&self.root, &state.data, filesystem)
         {
             state.registry_uncertain = true;
             return Err(error);
@@ -194,7 +318,7 @@ impl ColumnFamilies {
                 let child = self.open_child(&family_path(&self.root, candidate), child_options)?;
                 child.close()?;
                 drop(child);
-                if let Err(error) = persist_registry(&self.root, &proposed, &filesystem) {
+                if let Err(error) = persist_registry(&self.root, &proposed, filesystem) {
                     // rename мог завершиться до ошибки sync. Не позволяем
                     // следующей операции использовать устаревший каталог.
                     state.registry_uncertain = true;
@@ -220,6 +344,7 @@ impl ColumnFamilies {
             ));
         }
         let mut state = self.lock_registry()?;
+        self.ensure_no_group_snapshot()?;
         if !state.data.names.contains_key(&id.get()) {
             return Err(unknown_family(id));
         }
@@ -230,11 +355,7 @@ impl ColumnFamilies {
         state.opened.remove(&id.get());
         let mut proposed = state.data.clone();
         proposed.names.remove(&id.get());
-        if let Err(error) = persist_registry(
-            &self.root,
-            &proposed,
-            &ManagedFs::new(self.default.resource_governor()),
-        ) {
+        if let Err(error) = persist_registry(&self.root, &proposed, &self.filesystem) {
             state.registry_uncertain = true;
             return Err(error);
         }
@@ -301,6 +422,16 @@ impl ColumnFamilies {
         self.resolve(id)?.begin_transaction()
     }
 
+    /// Выбирает isolation level для транзакции одной family.
+    pub fn begin_transaction_with_isolation(
+        &self,
+        id: ColumnFamilyId,
+        isolation: crate::TransactionIsolation,
+    ) -> Result<Transaction> {
+        self.resolve(id)?
+            .begin_transaction_with_isolation(isolation)
+    }
+
     /// Forward scan одной family, не объединяет unrelated keyspaces.
     pub fn scan<R>(&self, id: ColumnFamilyId, range: R, options: ReadOptions) -> Result<DbIterator>
     where
@@ -358,6 +489,7 @@ impl ColumnFamilies {
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
+        self.ensure_no_group_snapshot()?;
         for child in state.opened.values() {
             child.close()?;
         }
@@ -369,13 +501,21 @@ impl ColumnFamilies {
 
     fn resolve(&self, id: ColumnFamilyId) -> Result<Arc<Database>> {
         let mut state = self.lock_registry()?;
+        self.resolve_locked(id, &mut state)
+    }
+
+    fn resolve_locked(
+        &self,
+        id: ColumnFamilyId,
+        state: &mut RegistryState,
+    ) -> Result<Arc<Database>> {
         if id == ColumnFamilyId::DEFAULT {
             return Ok(Arc::clone(&self.default));
         }
         if let Some(database) = state.opened.get(&id.get()) {
             return Ok(Arc::clone(database));
         }
-        let database = Arc::new(self.open_registered_child(id, &state)?);
+        let database = Arc::new(self.open_registered_child(id, state)?);
         state.opened.insert(id.get(), Arc::clone(&database));
         Ok(database)
     }
@@ -402,10 +542,18 @@ impl ColumnFamilies {
     }
 
     fn open_child(&self, path: &Path, options: Options) -> Result<Database> {
-        match self.default.resource_governor() {
-            Some(resources) => Database::open_with_resources(path, options, resources),
-            None => Database::open(path, options),
+        Database::open_with_managed_fs(path, options, self.filesystem.clone())
+    }
+
+    // Called while holding the registry mutex: no new group snapshot can
+    // acquire a catalog pin until this lifecycle operation finishes.
+    fn ensure_no_group_snapshot(&self) -> Result<()> {
+        if Arc::strong_count(&self.snapshot_pin) > 1 {
+            return Err(Error::Busy {
+                reason: "активен согласованный снимок Column Families".to_owned(),
+            });
         }
+        Ok(())
     }
 
     fn ensure_open(&self) -> Result<()> {
@@ -726,6 +874,97 @@ mod tests {
         ));
         assert!(validate_name("../escape").is_err());
         assert!(validate_name("тест").is_err());
+        Ok(())
+    }
+    #[test]
+    fn registry_publication_failures_require_reopen() -> Result<()> {
+        use crate::fault::{Action, Faults, Op};
+        use std::io::ErrorKind;
+        for (op, prefix, kind) in [
+            (Op::Write, REGISTRY_TEMP, ErrorKind::StorageFull),
+            (Op::Sync, REGISTRY_TEMP, ErrorKind::Other),
+            (Op::Rename, REGISTRY_NAME, ErrorKind::Other),
+            (Op::DirectorySync, REGISTRY_DIRECTORY, ErrorKind::Other),
+        ] {
+            let path = std::env::temp_dir().join(format!(
+                "forgedb-registry-fault-{}",
+                crate::DatabaseId::random()
+            ));
+            let faults = Arc::new(Faults::default());
+            let group = ColumnFamilies::open_managed(
+                &path,
+                Options::default(),
+                ManagedFs(None, Some(faults.clone())),
+            )?;
+            let first = group.create("first")?;
+            group.put(first, b"k", b"v", WriteOptions::sync())?;
+            faults.arm(op, prefix, 0, Action::Fail(kind));
+            assert!(group.create("second").is_err());
+            assert!(group.create("third").is_err());
+            assert!(group.list().is_err());
+            assert!(
+                group
+                    .put(first, b"unsafe", b"no", WriteOptions::sync())
+                    .is_err()
+            );
+            group.close()?;
+            drop(group);
+            let reopened = ColumnFamilies::open(&path, Options::default())?;
+            assert_eq!(reopened.get(first, b"k")?, Some(b"v".to_vec()));
+            assert_eq!(reopened.get(first, b"unsafe")?, None);
+            let list = reopened.list()?;
+            assert_eq!(list.len(), if op == Op::DirectorySync { 3 } else { 2 });
+            let next = reopened.create("third")?;
+            assert!(next.get() > first.get());
+            reopened.close()?;
+            drop(reopened);
+            fs::remove_dir_all(&path)
+                .map_err(|source| Error::io("test_cleanup", Some(path), source))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn registry_rename_process_crash_recovers_published_catalog() -> Result<()> {
+        use crate::fault::{Action, Faults, Op};
+        const PATH: &str = "FORGEDB_TEST_REGISTRY_CRASH_PATH";
+        if let Some(path) = std::env::var_os(PATH) {
+            let faults = Arc::new(Faults::default());
+            let group = ColumnFamilies::open_managed(
+                PathBuf::from(path),
+                Options::default(),
+                ManagedFs(None, Some(faults.clone())),
+            )?;
+            faults.arm(Op::Rename, REGISTRY_NAME, 0, Action::ExitAfter);
+            group.create("second")?;
+            return Err(Error::corruption("test", "fault not reached"));
+        }
+        let path = std::env::temp_dir().join(format!(
+            "forgedb-registry-crash-{}",
+            crate::DatabaseId::random()
+        ));
+        let group = ColumnFamilies::open(&path, Options::default())?;
+        let first = group.create("first")?;
+        group.put(first, b"k", b"v", WriteOptions::sync())?;
+        group.close()?;
+        drop(group);
+        let exe = std::env::current_exe().map_err(|source| Error::io("test_exe", None, source))?;
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "column_families::tests::registry_rename_process_crash_recovers_published_catalog",
+            ])
+            .env(PATH, &path)
+            .status()
+            .map_err(|source| Error::io("test_child", None, source))?;
+        assert_eq!(status.code(), Some(91));
+        let group = ColumnFamilies::open(&path, Options::default())?;
+        assert_eq!(group.list()?.len(), 3);
+        assert_eq!(group.get(first, b"k")?, Some(b"v".to_vec()));
+        group.close()?;
+        drop(group);
+        fs::remove_dir_all(&path)
+            .map_err(|source| Error::io("test_cleanup", Some(path), source))?;
         Ok(())
     }
 }

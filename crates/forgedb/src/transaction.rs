@@ -1,8 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Bound, RangeBounds};
 
-use forgedb_core::{BatchOperation, Error, Result, WriteBatch};
+use forgedb_core::{BatchOperation, DatabaseId, Error, Result, WriteBatch};
 
 use crate::database::StreamingDatabase;
+use crate::iterator::{OwnedRange, prefix_range};
 use crate::{Durability, ReadOptions, Snapshot, WriteOptions};
 
 /// Состояние optimistic transaction.
@@ -20,11 +22,27 @@ pub enum TransactionState {
     Failed,
 }
 
-/// Optimistic transaction с snapshot isolation и buffered own writes.
-///
-/// Reads видят сначала собственные buffered mutations, затем snapshot базы на момент `BEGIN`.
-/// Commit валидирует только write-write conflicts: если любой записываемый ключ получил более
-/// новую committed version после transaction snapshot, commit отклоняется целиком.
+/// Isolation mode for a single-family optimistic transaction.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TransactionIsolation {
+    /// Snapshot isolation with write-write conflict detection (legacy default).
+    #[default]
+    Snapshot,
+    /// Validate point reads as well as writes; range reads use a conservative family fence.
+    Serializable,
+}
+
+/// Opaque, transaction-scoped savepoint. Never persisted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TransactionSavepoint {
+    owner: DatabaseId,
+    id: u64,
+}
+
+/// One visible key/value pair returned by a transaction scan.
+pub type TransactionRow = (Vec<u8>, Vec<u8>);
+
+/// Optimistic single-family transaction with read-your-writes and optional serializability.
 #[derive(Debug)]
 pub struct Transaction {
     database: StreamingDatabase,
@@ -35,10 +53,22 @@ pub struct Transaction {
     state: TransactionState,
     max_tracked_reads: usize,
     max_tracked_bytes: usize,
+    isolation: TransactionIsolation,
+    range_fence: bool,
+    savepoint_owner: DatabaseId,
+    next_savepoint: u64,
+    savepoints: Vec<(TransactionSavepoint, usize)>,
 }
 
 impl Transaction {
     pub(crate) fn begin(database: &StreamingDatabase) -> Result<Self> {
+        Self::begin_with_isolation(database, TransactionIsolation::Snapshot)
+    }
+
+    pub(crate) fn begin_with_isolation(
+        database: &StreamingDatabase,
+        isolation: TransactionIsolation,
+    ) -> Result<Self> {
         let snapshot = database.snapshot()?;
         let (write_batch, max_tracked_reads, max_tracked_bytes) =
             database.new_transaction_batch()?;
@@ -51,6 +81,11 @@ impl Transaction {
             state: TransactionState::Active,
             max_tracked_reads,
             max_tracked_bytes,
+            isolation,
+            range_fence: false,
+            savepoint_owner: DatabaseId::random(),
+            next_savepoint: 0,
+            savepoints: Vec::new(),
         })
     }
 
@@ -58,6 +93,207 @@ impl Transaction {
     #[must_use]
     pub const fn state(&self) -> TransactionState {
         self.state
+    }
+
+    /// Returns the selected isolation mode.
+    #[must_use]
+    pub const fn isolation(&self) -> TransactionIsolation {
+        self.isolation
+    }
+
+    /// Bounded ascending range scan, merging the snapshot with buffered writes.
+    pub fn scan<R: RangeBounds<Vec<u8>>>(
+        &mut self,
+        range: R,
+        limit: usize,
+    ) -> Result<Vec<TransactionRow>> {
+        self.scan_direction(range, limit, false)
+    }
+
+    /// Bounded descending range scan with the same visibility rules as scan.
+    pub fn scan_reverse<R: RangeBounds<Vec<u8>>>(
+        &mut self,
+        range: R,
+        limit: usize,
+    ) -> Result<Vec<TransactionRow>> {
+        self.scan_direction(range, limit, true)
+    }
+
+    /// Bounded binary prefix scan, including empty and all-FF prefixes.
+    pub fn scan_prefix(
+        &mut self,
+        prefix: impl AsRef<[u8]>,
+        limit: usize,
+    ) -> Result<Vec<TransactionRow>> {
+        self.ensure_active()?;
+        let prefix = prefix.as_ref();
+        if !prefix.is_empty() {
+            self.database.validate_transaction_key(prefix)?;
+        }
+        self.scan(prefix_range(prefix), limit)
+    }
+
+    fn scan_direction<R: RangeBounds<Vec<u8>>>(
+        &mut self,
+        range: R,
+        limit: usize,
+        reverse: bool,
+    ) -> Result<Vec<TransactionRow>> {
+        self.ensure_active()?;
+        for bound in [range.start_bound(), range.end_bound()] {
+            if let Bound::Included(key) | Bound::Excluded(key) = bound
+                && !key.is_empty()
+            {
+                self.database.validate_transaction_key(key)?;
+            }
+        }
+        let owned = OwnedRange::from_range(&range)?;
+        if limit > self.max_tracked_reads {
+            return Err(Error::ResourceLimit {
+                resource: "transaction_scan_rows",
+                limit: u64::try_from(self.max_tracked_reads).unwrap_or(u64::MAX),
+                observed: u64::try_from(limit).unwrap_or(u64::MAX),
+            });
+        }
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        // Last operation wins; retain references rather than copying all mutations.
+        let mut overlay = BTreeMap::<&[u8], Option<&[u8]>>::new();
+        for operation in self.write_batch.operations() {
+            let (key, value) = match operation {
+                BatchOperation::Put { key, value, .. } => (key.as_slice(), Some(value.as_slice())),
+                BatchOperation::Delete { key, .. } => (key.as_slice(), None),
+            };
+            if owned.contains(key) {
+                overlay.insert(key, value);
+            }
+        }
+        let mut pending: Vec<_> = overlay.into_iter().collect();
+        if reverse {
+            pending.reverse();
+        }
+        let mut pending = pending.into_iter().peekable();
+        let snapshot = self.snapshot.as_ref().ok_or(Error::InternalInvariant {
+            invariant: "I-TRANSACTION-ACTIVE-SNAPSHOT",
+            reason: "active transaction не содержит snapshot".to_owned(),
+        })?;
+        let options = ReadOptions::from_snapshot(snapshot);
+        let mut iterator = if reverse {
+            self.database.scan_reverse(range, options)?
+        } else {
+            self.database.scan(range, options)?
+        };
+        let mut base = iterator.next().transpose()?;
+        let mut rows = Vec::new();
+        let mut bytes = 0_usize;
+
+        while rows.len() < limit {
+            let choose_pending = match (pending.peek(), base.as_ref()) {
+                (Some((key, _)), Some((base_key, _))) => {
+                    if reverse {
+                        *key >= base_key.as_slice()
+                    } else {
+                        *key <= base_key.as_slice()
+                    }
+                }
+                (Some(_), None) => true,
+                _ => false,
+            };
+
+            if choose_pending {
+                let (key, value) = pending.next().ok_or(Error::InternalInvariant {
+                    invariant: "I-TRANSACTION-SCAN-OVERLAY",
+                    reason: "missing pending row".to_owned(),
+                })?;
+                let replace_base = base.as_ref().is_some_and(|(k, _)| k.as_slice() == key);
+                if let Some(value) = value {
+                    self.charge_scan_bytes(&mut bytes, key.len(), value.len())?;
+                    rows.push((key.to_vec(), value.to_vec()));
+                }
+                if replace_base && rows.len() < limit {
+                    base = iterator.next().transpose()?;
+                }
+            } else if let Some((key, value)) = base.take() {
+                self.charge_scan_bytes(&mut bytes, key.len(), value.len())?;
+                rows.push((key, value));
+                if rows.len() < limit {
+                    base = iterator.next().transpose()?;
+                }
+            } else {
+                break;
+            }
+        }
+
+        if self.isolation == TransactionIsolation::Serializable {
+            self.range_fence = true;
+        }
+        Ok(rows)
+    }
+
+    fn charge_scan_bytes(&self, bytes: &mut usize, key: usize, value: usize) -> Result<()> {
+        let next = bytes.saturating_add(key).saturating_add(value);
+        if next > self.max_tracked_bytes {
+            return Err(Error::ResourceLimit {
+                resource: "transaction_scan_bytes",
+                limit: u64::try_from(self.max_tracked_bytes).unwrap_or(u64::MAX),
+                observed: u64::try_from(next).unwrap_or(u64::MAX),
+            });
+        }
+        *bytes = next;
+        Ok(())
+    }
+
+    /// Marks the current buffered write position. Savepoints are bounded by batch operation limits.
+    pub fn savepoint(&mut self) -> Result<TransactionSavepoint> {
+        self.ensure_active()?;
+        if self.savepoints.len() >= self.max_tracked_reads {
+            return Err(Error::ResourceLimit {
+                resource: "transaction_savepoints",
+                limit: u64::try_from(self.max_tracked_reads).unwrap_or(u64::MAX),
+                observed: u64::try_from(self.savepoints.len().saturating_add(1))
+                    .unwrap_or(u64::MAX),
+            });
+        }
+        self.next_savepoint =
+            self.next_savepoint
+                .checked_add(1)
+                .ok_or(Error::InternalInvariant {
+                    invariant: "I-TRANSACTION-SAVEPOINT-ID",
+                    reason: "savepoint ID overflow".to_owned(),
+                })?;
+        let token = TransactionSavepoint {
+            owner: self.savepoint_owner,
+            id: self.next_savepoint,
+        };
+        self.savepoints.push((token, self.write_batch.len()));
+        Ok(token)
+    }
+
+    /// Drops mutations and descendant savepoints after the specified mark.
+    /// Read dependencies remain tracked for conservative serializable validation.
+    pub fn rollback_to_savepoint(&mut self, token: TransactionSavepoint) -> Result<()> {
+        self.ensure_active()?;
+        let index = self.savepoint_index(token)?;
+        self.write_batch.truncate(self.savepoints[index].1)?;
+        self.savepoints.truncate(index + 1);
+        Ok(())
+    }
+
+    /// Releases the specified mark and all descendants, preserving buffered writes.
+    pub fn release_savepoint(&mut self, token: TransactionSavepoint) -> Result<()> {
+        self.ensure_active()?;
+        let index = self.savepoint_index(token)?;
+        self.savepoints.truncate(index);
+        Ok(())
+    }
+
+    fn savepoint_index(&self, token: TransactionSavepoint) -> Result<usize> {
+        self.savepoints
+            .iter()
+            .position(|(existing, _)| *existing == token)
+            .ok_or_else(|| Error::invalid_argument("savepoint", "unknown or stale savepoint"))
     }
 
     /// Читает ключ: own writes имеют приоритет над зафиксированным snapshot.
@@ -115,35 +351,40 @@ impl Transaction {
         self.write_batch.delete(key)
     }
 
-    /// Валидирует write set под single-writer serialization и атомарно записывает batch.
+    /// Validates conflicts according to the isolation mode, then atomically commits the batch.
     ///
     /// `DisableWal` для transaction commit запрещён: transaction durability должна проходить
     /// через обычный WAL protocol. Доступны `Sync` и `NoSync` с теми же гарантиями, что у
     /// `Database::write`.
     pub fn commit(&mut self, write_options: WriteOptions) -> Result<()> {
-        self.ensure_active()?;
+        self.ensure_state_active()?;
+        if let Err(error) = self.database.ensure_catalog_open() {
+            self.state = TransactionState::Failed;
+            self.clear_buffers();
+            return Err(error);
+        }
         if write_options.durability() == Durability::DisableWal {
             self.state = TransactionState::Failed;
-            self.snapshot.take();
+            self.clear_buffers();
             return Err(Error::invalid_argument(
                 "durability",
                 "DisableWal запрещён для transaction commit",
             ));
-        }
-        if self.write_batch.is_empty() {
-            self.state = TransactionState::Committed;
-            self.snapshot.take();
-            return Ok(());
         }
         let snapshot = self.snapshot.as_ref().ok_or(Error::InternalInvariant {
             invariant: "I-TRANSACTION-ACTIVE-SNAPSHOT",
             reason: "active transaction не содержит snapshot".to_owned(),
         })?;
         let batch = std::mem::take(&mut self.write_batch);
-        let result = self
-            .database
-            .commit_transaction(snapshot, batch, write_options);
-        self.snapshot.take();
+        let serializable = self.isolation == TransactionIsolation::Serializable;
+        let result = self.database.commit_transaction(
+            snapshot,
+            batch,
+            write_options,
+            serializable.then_some(&self.read_set),
+            serializable && self.range_fence,
+        );
+        self.clear_buffers();
         match result {
             Ok(()) => {
                 self.state = TransactionState::Committed;
@@ -162,13 +403,18 @@ impl Transaction {
 
     /// Отбрасывает buffered writes. На disk ничего не записывается.
     pub fn rollback(&mut self) -> Result<()> {
-        self.ensure_active()?;
+        self.ensure_state_active()?;
+        self.clear_buffers();
+        self.state = TransactionState::RolledBack;
+        Ok(())
+    }
+
+    fn clear_buffers(&mut self) {
         self.write_batch = WriteBatch::new();
         self.read_set.clear();
         self.read_set_bytes = 0;
+        self.savepoints.clear();
         self.snapshot.take();
-        self.state = TransactionState::RolledBack;
-        Ok(())
     }
 
     fn own_write(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
@@ -190,6 +436,11 @@ impl Transaction {
     }
 
     fn ensure_active(&self) -> Result<()> {
+        self.ensure_state_active()?;
+        self.database.ensure_catalog_open()
+    }
+
+    fn ensure_state_active(&self) -> Result<()> {
         if self.state != TransactionState::Active {
             return Err(Error::invalid_argument(
                 "transaction",
@@ -224,6 +475,223 @@ mod tests {
         fs::create_dir_all(&path)
             .map_err(|source| Error::io("create_test_directory", Some(path.clone()), source))?;
         Ok(path)
+    }
+
+    #[test]
+    fn serializable_prevents_write_skew_and_read_only_conflicts() -> Result<()> {
+        let directory = temporary_directory("serializable-skew")?;
+        let database = Database::open(&directory, Options::default())?;
+        database.put(b"a", b"on", WriteOptions::sync())?;
+        database.put(b"b", b"on", WriteOptions::sync())?;
+        let mut first =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut second =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut reader =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        assert_eq!(first.get(b"b")?, Some(b"on".to_vec()));
+        assert_eq!(second.get(b"a")?, Some(b"on".to_vec()));
+        assert_eq!(reader.get(b"a")?, Some(b"on".to_vec()));
+        first.put(b"a", b"off")?;
+        second.put(b"b", b"off")?;
+        first.commit(WriteOptions::sync())?;
+        assert!(
+            matches!(second.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys == vec![b"a".to_vec()])
+        );
+        assert!(matches!(
+            reader.commit(WriteOptions::sync()),
+            Err(Error::Conflict { .. })
+        ));
+        assert_eq!(second.state(), TransactionState::Conflicted);
+        assert_eq!(database.get(b"b")?, Some(b"on".to_vec()));
+
+        let mut one =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut two =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        assert_eq!(one.get(b"x")?, None);
+        assert_eq!(two.get(b"y")?, None);
+        one.put(b"x", b"1")?;
+        two.put(b"y", b"2")?;
+        one.commit(WriteOptions::sync())?;
+        two.commit(WriteOptions::sync())?;
+        database.close()?;
+        fs::remove_dir_all(&directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn empty_snapshot_detects_absent_key_aba_after_compaction() -> Result<()> {
+        let directory = temporary_directory("serializable-empty-aba")?;
+        let database = Database::open(&directory, Options::default())?;
+        let mut transaction =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        assert_eq!(transaction.get(b"key")?, None);
+        database.put(b"key", b"new", WriteOptions::sync())?;
+        database.flush()?;
+        database.delete(b"key", WriteOptions::sync())?;
+        database.flush()?;
+        database.compact_range(None, None)?;
+        assert_eq!(transaction.get(b"key")?, None);
+        transaction.put(b"other", b"should-not-commit")?;
+        assert!(
+            matches!(transaction.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys == vec![b"key".to_vec()])
+        );
+        assert_eq!(database.get(b"other")?, None);
+        database.close()?;
+        fs::remove_dir_all(&directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_scan_merges_snapshot_and_own_writes_in_both_directions() -> Result<()> {
+        let directory = temporary_directory("scan-overlay")?;
+        let database = Database::open(&directory, Options::default())?;
+        for key in [b"p:a", b"p:b", b"p:d"] {
+            database.put(key, b"old", WriteOptions::sync())?;
+        }
+        database.put([255], b"old", WriteOptions::sync())?;
+        database.flush()?;
+        let mut transaction = database.begin_transaction()?;
+        database.put(b"p:c", b"external", WriteOptions::sync())?;
+        transaction.delete(b"p:a")?;
+        transaction.put(b"p:b", b"new")?;
+        transaction.put(b"p:c", b"own")?;
+        transaction.put(b"p:e", b"temporary")?;
+        transaction.delete(b"p:e")?;
+        transaction.put([255, 0], b"binary")?;
+        let expected = vec![
+            (b"p:b".to_vec(), b"new".to_vec()),
+            (b"p:c".to_vec(), b"own".to_vec()),
+            (b"p:d".to_vec(), b"old".to_vec()),
+        ];
+        assert_eq!(transaction.scan_prefix(b"p:", 10)?, expected);
+        assert_eq!(
+            transaction.scan(b"p:b".to_vec()..b"p:d".to_vec(), 1)?,
+            expected[..1]
+        );
+        assert_eq!(
+            transaction.scan_reverse(b"p:".to_vec()..b"p;".to_vec(), 2)?,
+            vec![expected[2].clone(), expected[1].clone()]
+        );
+        assert_eq!(
+            transaction.scan_prefix([255], 3)?,
+            vec![
+                (vec![255], b"old".to_vec()),
+                (vec![255, 0], b"binary".to_vec())
+            ]
+        );
+        assert_eq!(
+            transaction.scan_prefix(b"", 0)?,
+            Vec::<TransactionRow>::new()
+        );
+        transaction.rollback()?;
+        database.close()?;
+        fs::remove_dir_all(&directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn serializable_range_fence_prevents_phantoms_and_disjoint_writes() -> Result<()> {
+        let directory = temporary_directory("range-fence")?;
+        let database = Database::open(&directory, Options::default())?;
+        for key in [b"p:phantom".as_slice(), b"other"] {
+            let mut reader =
+                database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+            let scan = reader.scan_prefix(b"p:", 10)?;
+            assert!(scan.len() <= 1);
+            database.put(key, b"new", WriteOptions::sync())?;
+            assert!(
+                matches!(reader.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys.is_empty())
+            );
+        }
+        let mut reader =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        assert!(reader.scan(.., 0)?.is_empty());
+        database.put(b"elsewhere", b"new", WriteOptions::sync())?;
+        reader.commit(WriteOptions::sync())?;
+        database.close()?;
+        fs::remove_dir_all(&directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn savepoints_restore_batch_and_keep_read_dependencies() -> Result<()> {
+        let directory = temporary_directory("savepoints")?;
+        let database = Database::open(&directory, Options::default())?;
+        let mut transaction =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut other = database.begin_transaction()?;
+        let foreign = other.savepoint()?;
+        transaction.put(b"keep", b"first")?;
+        let mark = transaction.savepoint()?;
+        let size = transaction.write_batch.encoded_size();
+        transaction.put(b"keep", b"second")?;
+        let child = transaction.savepoint()?;
+        transaction.delete(b"keep")?;
+        assert_eq!(transaction.get(b"dependency")?, None);
+        assert!(transaction.rollback_to_savepoint(foreign).is_err());
+        transaction.rollback_to_savepoint(mark)?;
+        assert_eq!(transaction.write_batch.encoded_size(), size);
+        assert!(transaction.rollback_to_savepoint(child).is_err());
+        assert_eq!(transaction.get(b"keep")?, Some(b"first".to_vec()));
+        let child = transaction.savepoint()?;
+        transaction.put(b"released", b"value")?;
+        transaction.release_savepoint(mark)?;
+        assert!(transaction.release_savepoint(child).is_err());
+        assert_eq!(transaction.get(b"released")?, Some(b"value".to_vec()));
+        database.put(b"dependency", b"new", WriteOptions::sync())?;
+        assert!(matches!(
+            transaction.commit(WriteOptions::sync()),
+            Err(Error::Conflict { .. })
+        ));
+        assert_eq!(database.get(b"keep")?, None);
+        other.rollback()?;
+        database.close()?;
+        fs::remove_dir_all(&directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_scans_report_row_and_byte_limits() -> Result<()> {
+        let directory = temporary_directory("scan-budget")?;
+        let options = Options {
+            max_key_size: 128,
+            max_value_size: 128,
+            max_batch_size: 300,
+            max_batch_operations: 8,
+            ..Options::default()
+        };
+        let database = Database::open(&directory, options)?;
+        for key in *b"ab" {
+            database.put([key; 100], [b'v'; 100], WriteOptions::sync())?;
+        }
+        let mut transaction = database.begin_transaction()?;
+        assert!(matches!(
+            transaction.scan(.., 9),
+            Err(Error::ResourceLimit {
+                resource: "transaction_scan_rows",
+                ..
+            })
+        ));
+        assert!(matches!(
+            transaction.scan(.., 2),
+            Err(Error::ResourceLimit {
+                resource: "transaction_scan_bytes",
+                ..
+            })
+        ));
+        assert_eq!(transaction.scan(.., 1)?.len(), 1);
+        transaction.rollback()?;
+        database.close()?;
+        fs::remove_dir_all(&directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
+        Ok(())
     }
 
     #[test]

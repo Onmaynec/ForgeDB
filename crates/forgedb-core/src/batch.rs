@@ -137,6 +137,37 @@ impl WriteBatch {
         Ok(())
     }
 
+    /// Удаляет операции после указанной длины, сохраняя исходные limits.
+    /// При неверной длине batch не изменяется.
+    pub fn truncate(&mut self, len: usize) -> Result<()> {
+        if len > self.len() {
+            return Err(Error::invalid_argument(
+                "batch_length",
+                "длина больше размера batch",
+            ));
+        }
+        let mut size = self.encoded_size;
+        for operation in &self.operations[len..] {
+            let removed = match operation {
+                BatchOperation::Put {
+                    column_family,
+                    key,
+                    value,
+                } => put_encoded_size(*column_family, key.len(), value.len())?,
+                BatchOperation::Delete { column_family, key } => {
+                    delete_encoded_size(*column_family, key.len())?
+                }
+            };
+            size = size.checked_sub(removed).ok_or(Error::InternalInvariant {
+                invariant: "I-BATCH-ENCODED-SIZE",
+                reason: "невозможно уменьшить encoded_size".to_owned(),
+            })?;
+        }
+        self.operations.truncate(len);
+        self.encoded_size = size;
+        Ok(())
+    }
+
     /// Возвращает очередь операций.
     #[must_use]
     pub fn operations(&self) -> &[BatchOperation] {

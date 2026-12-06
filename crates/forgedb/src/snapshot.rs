@@ -94,8 +94,9 @@ impl SnapshotRegistry {
         })
     }
 
-    /// Горизонт удержания: Some(0) — активный снимок пустой базы,
-    /// None — снимков нет. Не смешивать эти состояния при compaction.
+    /// Compaction retention distinguishes an active empty snapshot (0) from
+    /// absence of snapshots (None). A tombstone newer than any active snapshot
+    /// must remain available for sequence conflict validation.
     pub(crate) fn oldest_active_horizon(&self) -> Result<Option<u64>> {
         let active = self.active.lock().map_err(|_| Error::InternalInvariant {
             invariant: "I-SNAPSHOT-REGISTRY-MUTEX",

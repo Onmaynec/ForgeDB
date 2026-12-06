@@ -780,17 +780,28 @@ mod compaction_tests {
     }
 
     #[test]
+    fn empty_snapshot_retains_newer_tombstone_at_bottommost() -> Result<()> {
+        let group = [
+            entry(b"k", 10, ValueType::Deletion)?,
+            entry(b"k", 8, ValueType::Value)?,
+        ];
+        let mut retention = Retention::new(&group[0].internal_key, Some(0), true);
+        assert!(
+            group
+                .iter()
+                .all(|entry| retention.keep(&entry.internal_key))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn retention_never_discards_versions_newer_than_snapshot() -> Result<()> {
         let entries = [
             entry(b"a", 3, ValueType::Value)?,
             entry(b"a", 2, ValueType::Value)?,
             entry(b"a", 1, ValueType::Value)?,
         ];
-        let mut retention = Retention::new(
-            &entries[0].internal_key,
-            Some(SequenceNumber::FIRST.get()),
-            false,
-        );
+        let mut retention = Retention::new(&entries[0].internal_key, Some(1), false);
         assert!(
             entries
                 .iter()

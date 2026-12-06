@@ -12,7 +12,7 @@
 
 ## Patch v1.0.1
 
-Физические и логические форматы v1.0.0 не меняются. `scripts/check_compatibility.py` собирает старый CLI из аннотированных тегов v1.0.0, v1.0.1, v1.1.0, v1.2.0, v1.3.0, создаёт тестовую базу с WAL, SST, tombstone и named CF, читает/обновляет её текущим CLI и проверяет обратное открытие и перенос архивов в обе стороны. Для реальных данных сохраняйте offline backup перед обновлением. API сигнатуры сохраняются; завершите или удалите активный iterator перед повторным открытием закрытой базы, иначе вернётся Busy.
+Физические и логические форматы v1.0.0 не меняются. `scripts/check_compatibility.py` собирает старый CLI из аннотированных тегов v1.0.0, v1.0.1, v1.1.0, v1.2.0, v1.3.0, v1.4.0, v1.4.1, создаёт тестовую базу с WAL, SST, tombstone и named CF, читает/обновляет её текущим CLI и проверяет обратное открытие и перенос архивов в обе стороны. Для реальных данных сохраняйте offline backup перед обновлением. API сигнатуры сохраняются; завершите или удалите активный iterator перед повторным открытием закрытой базы, иначе вернётся Busy.
 
 ## Persisted-форматы ForgeDB 1.x
 
@@ -27,7 +27,7 @@
 
 Reader не пытается интерпретировать future version как текущий layout.
 
-LOGICAL_ARCHIVE V1 — отдельный переносимый формат: magic FGDBBK01, u32 version=1, framed family names и бинарные key/value, итоговая CRC32C. Restore отклоняет future version, повреждения, truncation, duplicate/unsorted keys. Он переносит только видимые логические данные; исходные numeric family IDs, file numbers, MVCC history не сохраняются, cross-family consistent snapshot отсутствует. Подробности: [LOGICAL_ARCHIVE_V1.md](formats/LOGICAL_ARCHIVE_V1.md).
+LOGICAL_ARCHIVE V1 — отдельный переносимый формат: magic FGDBBK01, u32 version=1, framed family names и бинарные key/value, итоговая CRC32C. Restore отклоняет future version, повреждения, truncation, duplicate/unsorted keys. Он переносит только видимые логические данные; исходные numeric family IDs, file numbers, MVCC history не сохраняются, в v1.5.0 библиотечный экспорт использует согласованный cross-family snapshot без изменения архивного формата. Подробности: [LOGICAL_ARCHIVE_V1.md](formats/LOGICAL_ARCHIVE_V1.md).
 
 Оптимизации v0.9.0 затрагивают только runtime: два согласованных LRU индекса, объём копируемых данных при MVCC iterator merge и стратегию поиска SST кандидата для optimistic transaction validation. WAL V1, SSTable V1, MANIFEST V2, CURRENT/IDENTITY V1 и CF_REGISTRY V1 не меняются; существующие базы открываются без миграции. См. [ADR 0019](adr/0019-performance-engine.md).
 
@@ -37,7 +37,7 @@ SST handle-cache v0.8.1 меняет только lifetime OS read handles, не
 
 FQL V1 добавлен **только в CLI**: это не новая версия on-disk WAL/SST/MANIFEST/CF_REGISTRY и не сетевой протокол. Старые базы v0.7.0 и более ранние default databases открываются прежними storage readers, без миграции. Дополнительная синтаксическая грамматика и scope транзакций описаны в [FQL.md](FQL.md).
 
-С v0.7.0 появился отдельный `CF_REGISTRY V1` для ID↔name под `.forgedb-column-families`. Он имеет CRC32C, strict version/length validation и атомарную публикацию. Старые single-family базы без файла registry остаются valid default-only. Каждая named CF хранит собственные legacy WAL V1/SST V1/MANIFEST V2/CURRENT V1. `ColumnFamilies` не имеет общей WAL atomicity или общего snapshot для нескольких families. Подробности: [CF_REGISTRY_V1.md](formats/CF_REGISTRY_V1.md).
+С v0.7.0 появился отдельный `CF_REGISTRY V1` для ID↔name под `.forgedb-column-families`. Он имеет CRC32C, strict version/length validation и атомарную публикацию. Старые single-family базы без файла registry остаются valid default-only. Каждая named CF хранит собственные legacy WAL V1/SST V1/MANIFEST V2/CURRENT V1. `ColumnFamilies` не имеет общей WAL atomicity. В v1.5.0 `snapshot_all` фиксирует согласованный срез нескольких families, не смешивая их sequence numbers. Подробности: [CF_REGISTRY_V1.md](formats/CF_REGISTRY_V1.md).
 
 ## Transaction compatibility v0.5.0–v0.6.0
 
@@ -98,10 +98,4 @@ Persisted integers имеют фиксированную ширину и little-
 
 В v1.4.0 совместимый grouped WAL frame и SST после background flush проверяются старым CLI; Bloom V1 encoding сохраняется при построении по distinct user keys.
 
-
-### v1.4.1
-
-Патч не изменяет WAL V1, SSTable V1, MANIFEST V1/V2, CF_REGISTRY V1 или LOGICAL_ARCHIVE V1.
-Корректные базы v1.4.0 читаются без миграции. Неоднозначный каталог без REGISTRY
-при наличии артефактов families теперь отклоняется вместо молчаливого сброса.
-Сохраняются существующие публичные сигнатуры; добавлен `ColumnFamilies::verify`.
+В v1.5.0 byte encoding архива V1 не изменён. Отчёт и лимиты вычисляются во время обхода; CLI DisableWal больше не принимается для одноразовых команд.

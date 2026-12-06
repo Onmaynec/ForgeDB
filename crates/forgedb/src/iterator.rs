@@ -52,6 +52,10 @@ impl OwnedRange {
         }
     }
 
+    pub(crate) fn contains(&self, key: &[u8]) -> bool {
+        self.position(key) == RangePosition::Inside
+    }
+
     fn position(&self, key: &[u8]) -> RangePosition {
         let before_start = match &self.start {
             Bound::Included(start) => key < start.as_slice(),
@@ -119,6 +123,19 @@ impl OwnedRange {
         }
         Ok(())
     }
+}
+
+/// Binary prefix bounds shared by database and transactional scans.
+pub(crate) fn prefix_range(prefix: &[u8]) -> (Bound<Vec<u8>>, Bound<Vec<u8>>) {
+    let mut upper = prefix.to_vec();
+    let end = if let Some(index) = upper.iter().rposition(|byte| *byte != u8::MAX) {
+        upper[index] += 1;
+        upper.truncate(index + 1);
+        Bound::Excluded(upper)
+    } else {
+        Bound::Unbounded
+    };
+    (Bound::Included(prefix.to_vec()), end)
 }
 
 #[derive(Debug)]

@@ -6,6 +6,7 @@
 //! Column Family имеет собственный локальный WAL/LSM и registry V1.
 //! FQL V1 реализован в `forgedb-cli` поверх публичных API; persisted format не меняется.
 
+mod archive;
 mod column_families;
 mod database;
 mod entry_cursor;
@@ -29,7 +30,13 @@ mod verify;
 mod version_set;
 mod write_options;
 
-pub use column_families::{ColumnFamilies, ColumnFamilyInfo};
+pub use archive::{
+    ArchiveControl, ArchiveDetails, ArchiveFamilyReport, ArchiveLimits, ArchivePhase,
+    ArchiveProgress, ArchiveReport, export_archive, export_archive_controlled, export_snapshot,
+    export_snapshot_controlled, restore_archive, restore_archive_controlled, verify_archive,
+    verify_archive_against, verify_archive_controlled,
+};
+pub use column_families::{ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo};
 pub use database::{
     BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,
     StreamingDatabase as Database,
@@ -47,6 +54,8 @@ pub use read_options::ReadOptions;
 pub use recovery_plan::{RecoveryDiagnostics, RecoveryPlan, WalDiagnostics};
 pub use resources::{BudgetStats, ResourceGovernor, ResourceLimits, ResourceStats};
 pub use snapshot::Snapshot;
-pub use transaction::{Transaction, TransactionState};
+pub use transaction::{
+    Transaction, TransactionIsolation, TransactionRow, TransactionSavepoint, TransactionState,
+};
 pub use verify::{VerifyOptions, VerifyReport};
 pub use write_options::{Durability, WriteOptions};

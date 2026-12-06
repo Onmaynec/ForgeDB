@@ -241,3 +241,36 @@ fn changing_families_during_transaction_is_rejected_and_not_applied()
     fs::remove_dir_all(path)?;
     Ok(())
 }
+
+#[test]
+fn serializable_script_scans_and_rolls_back_to_named_savepoints()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path = temporary_directory("transaction-range-savepoint")?;
+    let result = file_script(
+        &path,
+        "PUT a old
+BEGIN SERIALIZABLE
+SAVEPOINT before
+PUT a changed
+PUT b transient
+SCAN FROM a TO c
+ROLLBACK TO before
+PUT c committed
+RELEASE before
+SCAN LIMIT 10
+COMMIT
+",
+    )?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let output = String::from_utf8(result.stdout)?;
+    assert!(output.contains("'a'\t'changed'\n'b'\t'transient'\n"));
+    assert!(output.contains("'a'\t'old'\n'c'\t'committed'\n"));
+    assert_eq!(fql(&path, "GET b", true)?.stdout, b"NULL\n");
+    assert_eq!(fql(&path, "GET c", true)?.stdout, b"'committed'\n");
+    fs::remove_dir_all(path)?;
+    Ok(())
+}

@@ -67,6 +67,19 @@ impl StreamingDatabase {
         Self::with_background(Database::open(path, options)?, background)
     }
 
+    pub(crate) fn open_with_managed_fs(
+        path: impl AsRef<Path>,
+        options: Options,
+        filesystem: crate::managed_fs::ManagedFs,
+    ) -> Result<Self> {
+        Database::open_with_filesystem(path, options, filesystem).map(|inner| Self {
+            inner: Arc::new(inner),
+            write_gate: Arc::new(Mutex::new(())),
+            background: None,
+            group_commit: None,
+        })
+    }
+
     /// Фоновый режим с общим ResourceGovernor.
     pub fn open_background_with_resources(
         path: impl AsRef<Path>,
@@ -362,9 +375,37 @@ impl StreamingDatabase {
         self.inner.snapshot()
     }
 
+    /// Caller supplies unique databases in ascending family ID order, with
+    /// the registry locked. No disk I/O or public write gate is acquired here.
+    pub(crate) fn capture_family_snapshots(databases: &[Arc<Self>]) -> Result<Vec<Snapshot>> {
+        let states = databases
+            .iter()
+            .map(|database| database.inner.lock_state())
+            .collect::<Result<Vec<_>>>()?;
+        databases
+            .iter()
+            .zip(states.iter())
+            .map(|(database, state)| {
+                database.inner.snapshots.register(
+                    database.inner.identity,
+                    database.inner.handle_id,
+                    state.last_sequence,
+                )
+            })
+            .collect()
+    }
+
     /// Начинает optimistic transaction на snapshot текущего visible sequence.
     pub fn begin_transaction(&self) -> Result<crate::Transaction> {
         crate::Transaction::begin(self)
+    }
+
+    /// Выбирает isolation level без изменения режима по умолчанию.
+    pub fn begin_transaction_with_isolation(
+        &self,
+        isolation: crate::TransactionIsolation,
+    ) -> Result<crate::Transaction> {
+        crate::Transaction::begin_with_isolation(self, isolation)
     }
 
     /// Создаёт forward iterator; SSTable sources держат index и один data block,
@@ -392,19 +433,7 @@ impl StreamingDatabase {
         prefix: impl AsRef<[u8]>,
         read_options: ReadOptions,
     ) -> Result<DbIterator> {
-        let prefix = prefix.as_ref();
-        let mut upper = prefix.to_vec();
-        let end = if let Some(index) = upper.iter().rposition(|byte| *byte != u8::MAX) {
-            upper[index] += 1;
-            upper.truncate(index + 1);
-            std::ops::Bound::Excluded(upper)
-        } else {
-            std::ops::Bound::Unbounded
-        };
-        self.scan(
-            (std::ops::Bound::Included(prefix.to_vec()), end),
-            read_options,
-        )
+        self.scan(crate::iterator::prefix_range(prefix.as_ref()), read_options)
     }
 
     /// Forward scan with bounded adjacent-block read-ahead.
@@ -645,6 +674,8 @@ impl StreamingDatabase {
         snapshot: &Snapshot,
         batch: WriteBatch,
         write_options: WriteOptions,
+        read_set: Option<&std::collections::BTreeSet<Vec<u8>>>,
+        range_fence: bool,
     ) -> Result<()> {
         if write_options.durability() == Durability::DisableWal {
             return Err(Error::invalid_argument(
@@ -660,30 +691,45 @@ impl StreamingDatabase {
         }
         let limits = self.inner.options.limits()?;
         batch.validate_against(&limits)?;
-        if batch.is_empty() {
-            return Ok(());
+        if !batch.is_empty() && self.inner.options.read_only {
+            return Err(Error::ReadOnly);
         }
 
-        // Gate охватывает validation и последующий WAL append: ни один другой public write не
-        // может вклиниться между проверкой write set и atomic Database::write.
+        // All public mutation paths share the gate, including group commit.
         let _write_guard = self.lock_write_gate()?;
-        self.apply_write_stall()?;
+        self.inner.ensure_open()?;
+        if batch.is_empty() && read_set.is_none() && !range_fence {
+            return Ok(());
+        }
+        if !batch.is_empty() {
+            self.apply_write_stall()?;
+        }
         let snapshot_sequence = snapshot.sequence();
-        let threshold = snapshot_sequence.map(SequenceNumber::get).unwrap_or(0);
-        let mut write_keys = std::collections::BTreeSet::<Vec<u8>>::new();
+        let threshold = snapshot_sequence.map_or(0, SequenceNumber::get);
+        // Borrow keys from the bounded sets; copy only reported conflicts.
+        let mut keys = std::collections::BTreeSet::<&[u8]>::new();
         for operation in batch.operations() {
             let key = match operation {
                 forgedb_core::BatchOperation::Put { key, .. }
                 | forgedb_core::BatchOperation::Delete { key, .. } => key,
             };
-            write_keys.insert(key.clone());
+            keys.insert(key.as_slice());
         }
-
+        if let Some(read_set) = read_set {
+            keys.extend(read_set.iter().map(Vec::as_slice));
+        }
         let (version, mut conflicts) = {
             let state = self.inner.lock_state()?;
-            ensure_writer_healthy(&state)?;
-            let mut conflicts = Vec::new();
-            for key in &write_keys {
+            if !batch.is_empty() {
+                ensure_writer_healthy(&state)?;
+            }
+            // Conservative predicate validation: even a disjoint write after
+            // the snapshot forces a retry. No phantom or ABA can escape it.
+            if range_fence && state.last_sequence != snapshot_sequence {
+                return Err(Error::Conflict { keys: Vec::new() });
+            }
+            let mut conflicts = std::collections::BTreeSet::new();
+            for &key in &keys {
                 let mutable_conflict = state
                     .mutable
                     .latest_sequence(key)
@@ -694,28 +740,29 @@ impl StreamingDatabase {
                     .and_then(|pending| pending.memtable.latest_sequence(key))
                     .is_some_and(|sequence| sequence.get() > threshold);
                 if mutable_conflict || immutable_conflict {
-                    conflicts.push(key.clone());
+                    conflicts.insert(key);
                 }
             }
             (Arc::clone(&state.version), conflicts)
         };
 
-        for key in &write_keys {
-            if conflicts.binary_search(key).is_ok() {
-                continue;
-            }
-            if version
-                .latest_sequence_after(key, snapshot_sequence, &limits, true)?
-                .is_some()
+        for key in keys {
+            if !conflicts.contains(key)
+                && version
+                    .latest_sequence_after(key, snapshot_sequence, &limits, true)?
+                    .is_some()
             {
-                conflicts.push(key.clone());
-                conflicts.sort();
+                conflicts.insert(key);
             }
         }
         if !conflicts.is_empty() {
-            return Err(Error::Conflict { keys: conflicts });
+            return Err(Error::Conflict {
+                keys: conflicts.into_iter().map(<[u8]>::to_vec).collect(),
+            });
         }
-
+        if batch.is_empty() {
+            return Ok(());
+        }
         self.retry_after_memtable_full(|| self.inner.write_ref(&batch, write_options))
     }
 

@@ -2,7 +2,7 @@
 
 <img src="assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.4.1 — Critical Reliability Patch** · справочник по библиотеке и CLI.
+**v1.5.0 — Consistent Backup & Transaction Engine II** · справочник по библиотеке и CLI.
 
 [README проекта](../README.md) · [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases) · [История изменений](../CHANGELOG.md)
 
@@ -27,6 +27,7 @@
 - [Исторический обзор LSM read path](LSM_READ_PATH_V1.md)
 - [Снимки и многоверсионность](SNAPSHOTS_AND_MVCC.md)
 - [Оптимистичные транзакции](TRANSACTIONS.md)
+- [Transaction Engine II: Serializable, scans, savepoints](TRANSACTION_ENGINE_II.md)
 - [Leveled compaction и сохранение версий](COMPACTION.md)
 - [Блочный и дескрипторный кэш](CACHE_AND_PERFORMANCE.md)
 
@@ -40,6 +41,8 @@
 - [Сравнение с RocksDB, redb и Fjall](BENCHMARK_ENGINES.md)
 
 ## Надёжность и обслуживание
+
+- [Consistent Backup & Recovery: руководство v1.5.0](CONSISTENT_BACKUP.md)
 
 - [Гарантии записи и режимы durability](DURABILITY.md)
 - [Матрица гарантий](DURABILITY_MATRIX.md)
@@ -94,10 +97,14 @@ ADR описывают контекст, решение и последстви�
 - [ADR 0024 — Один ограниченный фоновый maintenance worker](adr/0024-bounded-background-worker.md)
 - [ADR 0025 — Bounded group commit и parallel SST reads](adr/0025-performance-engine-ii.md)
 
+- [ADR 0026 — Согласованный снимок всех Column Families](adr/0026-consistent-family-snapshots.md)
+
 ## История выпусков
 
 Исторические заметки сохранены в исходном виде.
 
+- [JSON-диагностика doctor](DIAGNOSTICS_JSON.md)
+- [ForgeDB v1.5.0 — Consistent Backup & Transaction Engine II](releases/V1.5.0.md)
 - [ForgeDB v1.4.1 — Critical Reliability Patch](releases/V1.4.1.md)
 - [ForgeDB v1.4.0 — Performance Engine II](releases/V1.4.0.md)
 - [ForgeDB v1.3.0 — Background Engine](releases/V1.3.0.md)

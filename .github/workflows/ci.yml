@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, develop]
   pull_request:
   workflow_call:
 
@@ -53,6 +53,10 @@ jobs:
         run: python scripts/check_compatibility.py --baseline v1.3.0
       - name: Проверка совместимости v1.4.0
         run: python scripts/check_compatibility.py --baseline v1.4.0
+      - name: Проверка совместимости v1.4.1
+        run: python scripts/check_compatibility.py --baseline v1.4.1
+      - run: python scripts/check_docs.py
+      - run: python scripts/check_diagnostics.py
       - name: Background latency benchmark (Linux, metrics only)
         if: runner.os == 'Linux'
         run: python scripts/benchmark_background.py --writes 1200 --current-only
@@ -66,6 +70,8 @@ jobs:
           python3 scripts/prepare_registry.py --out "$RUNNER_TEMP/forgedb-registry"
           cd "$RUNNER_TEMP/forgedb-registry"
           cargo test --locked --offline --workspace --all-features
+      - name: Consistent backup smoke (metrics only)
+        run: cargo run --locked --release -p forgedb --example backup_bench -- 128
       - run: cargo run --locked --release -p forgedb --example point_lookup_bench -- 256 1024
       - run: cargo run --locked --release -p forgedb --example performance_bench -- 256 1024
       - name: Full SST eviction benchmark (Linux, metrics only)

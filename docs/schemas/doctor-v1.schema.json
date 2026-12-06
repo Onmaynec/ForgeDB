@@ -1,0 +1,372 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ForgeDB doctor JSON v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "version",
+    "database",
+    "deep",
+    "status",
+    "recovery",
+    "families",
+    "error"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "version": {
+      "type": "string"
+    },
+    "database": {
+      "type": "string"
+    },
+    "deep": {
+      "type": "boolean"
+    },
+    "status": {
+      "enum": [
+        "OK",
+        "ERROR"
+      ]
+    },
+    "recovery": {
+      "anyOf": [
+        {
+          "type": "object",
+          "required": [
+            "selected_manifest",
+            "replay_wals",
+            "live_sstables",
+            "obsolete_files",
+            "orphan_files",
+            "temporary_files",
+            "backup_artifacts",
+            "user_files",
+            "unknown_files",
+            "planned_safe_cleanup",
+            "warnings",
+            "blockers",
+            "manifest_bytes",
+            "manifest_valid_bytes",
+            "manifest_edits",
+            "retirement_records",
+            "manifest_truncated_tail",
+            "wals"
+          ],
+          "properties": {
+            "selected_manifest": {
+              "type": "string"
+            },
+            "replay_wals": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "live_sstables": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "obsolete_files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "orphan_files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "temporary_files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "backup_artifacts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "user_files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "unknown_files": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "planned_safe_cleanup": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "warnings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "blockers": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "manifest_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "manifest_valid_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "manifest_edits": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "retirement_records": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "manifest_truncated_tail": {
+              "type": "boolean"
+            },
+            "wals": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "name",
+                  "previous",
+                  "physical_bytes",
+                  "valid_bytes",
+                  "frames",
+                  "operations",
+                  "first_sequence",
+                  "last_sequence",
+                  "truncated_tail"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "previous": {
+                    "type": "boolean"
+                  },
+                  "physical_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "valid_bytes": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "frames": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "operations": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "first_sequence": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "last_sequence": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "truncated_tail": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "families": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "report",
+          "error"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "report": {
+            "anyOf": [
+              {
+                "type": "object",
+                "required": [
+                  "deep",
+                  "level_count",
+                  "live_sstables",
+                  "entries_checked",
+                  "oldest_active_snapshot",
+                  "inventory",
+                  "warnings"
+                ],
+                "properties": {
+                  "deep": {
+                    "type": "boolean"
+                  },
+                  "level_count": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "live_sstables": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "entries_checked": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "oldest_active_snapshot": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 0
+                  },
+                  "inventory": {
+                    "type": "object",
+                    "required": [
+                      "live_metadata",
+                      "live_wal",
+                      "live_sst",
+                      "obsolete",
+                      "orphan_sst",
+                      "temporary",
+                      "backup_artifacts",
+                      "user_files",
+                      "unknown",
+                      "blockers"
+                    ],
+                    "properties": {
+                      "live_metadata": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "live_wal": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "live_sst": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "obsolete": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "orphan_sst": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "temporary": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "backup_artifacts": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "user_files": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "unknown": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      },
+                      "blockers": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  },
+                  "warnings": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  }
+}

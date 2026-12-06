@@ -2,6 +2,8 @@
 
 [Документация](README.md) · [ForgeDB](../README.md)
 
+> Исторический контракт v0.3. Современный согласованный снимок семей см. в [Consistent Backup & Recovery](CONSISTENT_BACKUP.md).
+
 ## Модель sequence
 
 Каждая операция `WriteBatch` получает непрерывный диапазон глобальных ненулевых sequence numbers. Более новый sequence всегда логически новее более старого.

@@ -107,3 +107,5 @@ Sync SST и directory sync предшествуют MANIFEST installation. GC т
 - group commit, cross-family atomic commit, автоматический salvage;
 - криптографическая защита от подмены данных;
 - единый атомарный snapshot всех families в logical archive.
+
+С v1.5.0 одноразовые CLI put/delete (включая cf) отклоняют `--disable-wal`, чтобы не подтверждать исчезающую после close запись. Rust API сохраняет явный режим `WriteOptions::disable_wal()`.

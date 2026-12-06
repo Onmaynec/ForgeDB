@@ -464,9 +464,11 @@ impl Database {
     /// Фиксирует latest visible sequence и регистрирует active snapshot.
     pub fn snapshot(&self) -> Result<Snapshot> {
         self.ensure_open()?;
-        let sequence = self.lock_state()?.last_sequence;
+        // Register while holding state: compaction must not choose a retention
+        // horizon between reading the visible sequence and registering its lease.
+        let state = self.lock_state()?;
         self.snapshots
-            .register(self.identity, self.handle_id, sequence)
+            .register(self.identity, self.handle_id, state.last_sequence)
     }
 
     /// Создаёт forward iterator по user keys в заданном range.

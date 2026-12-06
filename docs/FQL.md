@@ -28,10 +28,11 @@ FQL V1 — командный язык над локальным key-value stora
 | GET key | Значение или NULL; внутри BEGIN видит собственные writes |
 | DELETE key | Записать tombstone |
 | SCAN FROM a TO z LIMIT 10 | Включительно FROM, исключительно TO |
-| BEGIN / COMMIT / ROLLBACK | Snapshot-isolation транзакция одной family |
+| BEGIN [SNAPSHOT\|SERIALIZABLE] / COMMIT / ROLLBACK | Выбор уровня изоляции; по умолчанию Snapshot |
+| SAVEPOINT name / ROLLBACK TO name / RELEASE name | Точки сохранения и частичный откат |
 | HELP / EXIT / QUIT | Справка и завершение shell |
 
-Операнды FROM, TO, LIMIT у SCAN необязательные и допускаются в любом порядке, но не могут повторяться. LIMIT по умолчанию 100, максимум 10000, ноль возвращает пустой результат. SCAN использует bounded streaming iterator.
+Операнды FROM, TO, LIMIT у SCAN необязательные и допускаются в любом порядке, но не могут повторяться. LIMIT по умолчанию 100, максимум 10000, ноль возвращает пустой результат. Вне транзакции SCAN использует bounded streaming iterator; внутри транзакции — bounded merge снимка и собственных записей, с проверкой лимитов batch bytes/operations.
 
 В каждой строке ровно один statement, финальная точка с запятой допускается. Разделять несколько команд точкой с запятой внутри одной строки запрещено. Пустые строки и строки, начинающиеся после пробелов с # или --, являются комментариями. Keywords регистронезависимы, имена families — точные.
 
@@ -54,7 +55,18 @@ FQL V1 — командный язык над локальным key-value stora
     GET user42
     COMMIT
 
-BEGIN привязан к активной family. COMMIT применяет проверку write-write conflicts и атомарно фиксирует buffered writes через WAL Sync, ROLLBACK отменяет их. Внутри BEGIN запрещены USE, CREATE/DROP FAMILY и SCAN (пока отсутствует корректный transactional range merge с own writes). Межсемейных атомарных транзакций и глобальных snapshots нет.
+BEGIN привязан к активной family. COMMIT проверяет конфликты и атомарно фиксирует buffered writes через WAL Sync, ROLLBACK отменяет их. Внутри BEGIN запрещены USE и CREATE/DROP FAMILY. SCAN видит snapshot с собственными puts/deletes. Serializable дополнительно проверяет read set и family sequence после SCAN с LIMIT > 0. Межсемейных атомарных транзакций нет.
+
+    BEGIN SERIALIZABLE
+    SAVEPOINT before
+    PUT draft temporary
+    SCAN LIMIT 10
+    ROLLBACK TO before
+    PUT final committed
+    RELEASE before
+    COMMIT
+
+Имена savepoints регистрозависимы: 1–64 ASCII letters/digits/underscore, уникальны среди активных точек. ROLLBACK TO сохраняет целевую точку и удаляет все более поздние; RELEASE удаляет её и более поздние, сохраняя записи. Read dependencies консервативно сохраняются.
 
 При EOF, EXIT, QUIT или ошибке script незакоммиченная транзакция откатывается. В интерактивном shell ошибка одной команды не прекращает сеанс; для rollback активной транзакции нужно явно вызвать ROLLBACK или выйти.
 

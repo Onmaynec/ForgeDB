@@ -4,7 +4,7 @@
 
 ## Область гарантий
 
-ForgeDB v0.5.0 реализует **optimistic snapshot isolation** для локальной embedded database. Это не serializable isolation.
+ForgeDB сохраняет **optimistic snapshot isolation** как режим по умолчанию. В v1.5.0 добавлен opt-in режим **Serializable** для транзакций одной Column Family. Подробнее: [Transaction Engine II](TRANSACTION_ENGINE_II.md).
 
 Каждая transaction:
 
@@ -93,9 +93,7 @@ Validation и последующий WAL append защищены единым pu
 
 Повторное чтение уже учтённого ключа не расходует бюджет повторно. Если лимит превышен, метод возвращает `ResourceLimit` и не добавляет ключ в read set. Бюджет считает payload ключей; накладные расходы `BTreeSet` дополнительно ограничиваются количеством записей.
 
-В v0.5.0 read set **не используется для read-write conflict validation**. Обязательной является только write-write validation.
-
-Следовательно, ForgeDB v0.5.0 не предотвращает write skew.
+В режиме Snapshot read set не используется для read-write validation. В режиме Serializable read set проверяется вместе с write set, включая чтение отсутствующих ключей и read-only commit.
 
 ## Isolation anomalies
 
@@ -107,8 +105,9 @@ Snapshot isolation v0.5.0 не гарантирует:
 - read-write conflict detection для всех прочитанных ключей;
 - protection от write skew;
 - nested transactions;
-- savepoints;
 - automatic retry конфликтующих transactions.
+
+В v1.5.0 Serializable предотвращает write skew и phantom reads за счёт проверки point dependencies и консервативного family sequence fence для любого непустого по limit сканирования. Оба режима поддерживают savepoints, но не nested transactions.
 
 Caller должен повторить business operation на новой transaction после `Error::Conflict`, если retry безопасен для приложения.
 
@@ -136,7 +135,7 @@ Transaction удерживает обычный зарегистрированн
 
 Поэтому `SnapshotRegistry::oldest_active_sequence()` учитывает активные transactions. Leveled compaction не имеет права удалить historical version, которая ещё может быть видима такой transaction.
 
-После terminal state snapshot handle освобождается.
+С v1.5.0 compaction различает пустой активный snapshot (horizon 0) и отсутствие snapshots: при horizon 0 сохраняются все более новые версии и tombstones, необходимые для conflict validation. После terminal state snapshot handle освобождается.
 
 ## SSTable validation path
 
@@ -160,6 +159,7 @@ Alias:
 
 ```bash
 forgedb tx ./db --put counter 42 --sync
+forgedb tx ./db --serializable --get counter --put counter 43 --sync
 ```
 
 Внутри одной transaction также доступен snapshot-aware read:
@@ -202,3 +202,5 @@ CLI использует exit code `9` для `Conflict`.
 | CURRENT | V1 |
 
 Transaction commit не создаёт отдельного transaction-log формата: атомарность строится на существующем one-frame-per-`WriteBatch` WAL contract.
+
+После `close` любая активная транзакция отклоняет операции с данными, включая собственные записи и пустой commit. Rollback активной транзакции остаётся доступен; см. [жизненный цикл](TRANSACTION_ENGINE_II.md#закрытие-базы).

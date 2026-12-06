@@ -114,6 +114,11 @@ fn export_restore_roundtrip_all_families_binary_and_large_values()
     let export = cli(&["export", as_text(&source), as_text(&output)])?;
     assert!(export.status.success(), "{}", message(&export));
     assert!(fs::metadata(&output)?.len() > 128 * 1024);
+    let original = fs::read(&output)?;
+    let checked = cli(&["archive-verify", as_text(&output)])?;
+    assert!(checked.status.success(), "{}", message(&checked));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("entries: 3"));
+    assert_eq!(fs::read(&output)?, original);
     let restore = cli(&["restore", as_text(&output), as_text(&restored)])?;
     assert!(restore.status.success(), "{}", message(&restore));
 
@@ -179,6 +184,11 @@ fn restore_rejects_corruption_truncation_and_future_format_without_publishing()
     modified[index] ^= 1;
     fs::write(&corrupted, modified)?;
     let destination = root.join("invalid-restore");
+    assert!(
+        !cli(&["archive-verify", as_text(&corrupted)])?
+            .status
+            .success()
+    );
     let wrong_checksum = cli(&["restore", as_text(&corrupted), as_text(&destination)])?;
     assert!(!wrong_checksum.status.success());
     assert!(!destination.exists());
@@ -331,5 +341,59 @@ fn doctor_checks_named_families_and_export_rejects_missing_registry()
     assert!(!exported.status.success(), "{}", message(&exported));
     assert!(!archive.exists());
     fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn one_shot_disable_wal_is_rejected_without_losing_existing_data()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = root("one-shot-disable-wal")?;
+    let db = root.join("db");
+    let db_path = as_text(&db);
+    assert!(cli(&["put", db_path, "key", "persisted"])?.status.success());
+    assert!(cli(&["cf", "create", db_path, "named"])?.status.success());
+    assert!(
+        cli(&["cf", "put", db_path, "1", "key", "named-value"])?
+            .status
+            .success()
+    );
+    for args in [
+        vec!["put", db_path, "key", "unsafe", "--disable-wal"],
+        vec!["delete", db_path, "key", "--disable-wal"],
+        vec!["cf", "put", db_path, "1", "key", "unsafe", "--disable-wal"],
+        vec!["cf", "delete", db_path, "1", "key", "--disable-wal"],
+    ] {
+        let result = cli(&args)?;
+        assert_eq!(result.status.code(), Some(2), "{}", message(&result));
+    }
+    assert_eq!(cli(&["get", db_path, "key"])?.stdout, b"persisted\n");
+    assert_eq!(
+        cli(&["cf", "get", db_path, "1", "key"])?.stdout,
+        b"named-value\n"
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn doctor_json_is_one_object_on_success_and_failure() -> Result<(), Box<dyn std::error::Error>> {
+    let root = root("doctor-json")?;
+    let db = root.join("unicode-Ж");
+    let path = as_text(&db);
+    assert!(cli(&["put", path, "key", "value"])?.status.success());
+    assert!(cli(&["cf", "create", path, "named"])?.status.success());
+    let good = cli(&["doctor", path, "--deep", "--json"])?;
+    assert!(good.status.success(), "{}", message(&good));
+    let output = String::from_utf8(good.stdout)?;
+    assert_eq!(output.lines().count(), 1);
+    assert!(output.contains("\"status\":\"OK\""));
+    assert!(output.contains("\"name\":\"named\""));
+    assert!(output.contains("\"schema_version\":1"));
+    let bad = cli(&["doctor", as_text(&root.join("missing")), "--json"])?;
+    assert!(!bad.status.success());
+    let output = String::from_utf8(bad.stdout)?;
+    assert_eq!(output.lines().count(), 1);
+    assert!(output.contains("\"status\":\"ERROR\""));
+    fs::remove_dir_all(root)?;
     Ok(())
 }
