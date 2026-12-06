@@ -298,3 +298,38 @@ fn durable_gc_dry_run_apply_checkpoint_and_stats() -> Result<(), Box<dyn std::er
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn doctor_checks_named_families_and_export_rejects_missing_registry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = root("doctor-families")?;
+    let path = dir.join("database");
+    let families = ColumnFamilies::open(&path, Options::default())?;
+    let id = families.create("users")?;
+    families.put(id, b"key", b"value", WriteOptions::sync())?;
+    families.close()?;
+    drop(families);
+
+    let checked = cli(&["doctor", as_text(&path), "--deep"])?;
+    assert!(checked.status.success(), "{}", message(&checked));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("family 1: users"));
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("status: OK"));
+    let registry = path.join(".forgedb-column-families");
+    fs::remove_file(registry.join("CF-0000000001/WAL-000001.log"))?;
+    for args in [
+        vec!["doctor", as_text(&path)],
+        vec!["doctor", as_text(&path), "--deep"],
+    ] {
+        let output = cli(&args)?;
+        assert!(!output.status.success(), "{}", message(&output));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("status: OK"));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("users"));
+    }
+    fs::remove_file(registry.join("REGISTRY"))?;
+    let archive = dir.join("incomplete.fdbk");
+    let exported = cli(&["export", as_text(&path), as_text(&archive)])?;
+    assert!(!exported.status.success(), "{}", message(&exported));
+    assert!(!archive.exists());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

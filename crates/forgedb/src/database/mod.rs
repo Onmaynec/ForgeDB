@@ -136,7 +136,13 @@ impl Database {
         filesystem: ManagedFs,
     ) -> Result<Self> {
         options.validate()?;
-        let directory = path.as_ref().to_path_buf();
+        let directory = std::path::absolute(path.as_ref()).map_err(|source| {
+            Error::io(
+                "absolute_database_path",
+                Some(path.as_ref().to_path_buf()),
+                source,
+            )
+        })?;
         let existed = directory.exists();
         let identity_path = directory.join(IDENTITY_FILE_NAME);
         let identity_existed = identity_path.exists();
@@ -161,13 +167,11 @@ impl Database {
         }
 
         filesystem.create_dir_all(&directory)?;
-        let directory = if filesystem.0.is_some() {
-            std::fs::canonicalize(&directory).map_err(|source| {
-                Error::io("canonicalize_database", Some(directory.clone()), source)
-            })?
-        } else {
-            directory
-        };
+        // Все отложенные операции должны использовать один и тот же путь,
+        // независимо от смены текущего рабочего каталога приложения.
+        let directory = std::fs::canonicalize(&directory).map_err(|source| {
+            Error::io("canonicalize_database", Some(directory.clone()), source)
+        })?;
         let lock = filesystem.lock_exclusive(&directory.join(LOCK_FILE_NAME))?;
         if !directory.join(IDENTITY_FILE_NAME).exists() {
             for path in filesystem.list_dir(&directory)? {

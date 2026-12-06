@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::ResourceGovernor;
-use crate::managed_fs::ManagedFs;
+use crate::managed_fs::{ManagedFs, ManagedLock};
 use forgedb_fs::{FileSystem, WritableFile};
 
 use crate::{
     ColumnFamilyId, Database, DbIterator, Error, Options, ReadOptions, Result, Snapshot,
-    TableHandleStats, Transaction, WriteBatch, WriteOptions,
+    TableHandleStats, Transaction, VerifyOptions, VerifyReport, WriteBatch, WriteOptions,
 };
 
 const REGISTRY_DIRECTORY: &str = ".forgedb-column-families";
@@ -51,10 +51,13 @@ impl Default for RegistryData {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct RegistryState {
     data: RegistryData,
     opened: BTreeMap<u32, Arc<Database>>,
+    // Удерживается даже после независимого close default_database().
+    root_lock: Option<Arc<ManagedLock>>,
+    registry_uncertain: bool,
 }
 
 /// Группа независимых LSM families с долговечным реестром имён.
@@ -96,6 +99,7 @@ impl ColumnFamilies {
         });
         let root = default.path().to_path_buf();
         let data = load_registry(&root, &ManagedFs::new(resources))?;
+        let root_lock = default.catalog_lock_lease()?;
         Ok(Self {
             root,
             default,
@@ -103,12 +107,16 @@ impl ColumnFamilies {
             registry: Mutex::new(RegistryState {
                 data,
                 opened: BTreeMap::new(),
+                root_lock: Some(root_lock),
+                registry_uncertain: false,
             }),
             closed: AtomicBool::new(false),
         })
     }
 
     /// Доступ к старому default Database API без изменения существующего каталога.
+    /// Независимый close запрещает новые операции группы, но не освобождает
+    /// её корневую блокировку: завершите группу через ColumnFamilies::close.
     #[must_use]
     pub fn default_database(&self) -> &Database {
         &self.default
@@ -154,6 +162,17 @@ impl ColumnFamilies {
             });
         }
 
+        // Публикуем пустой каталог ДО первого создания child. После сбоя
+        // незарегистрированный child можно однозначно считать orphan.
+        let filesystem = ManagedFs::new(self.default.resource_governor());
+        if state.data.next_id == 1
+            && !entry_exists(&registry_dir(&self.root).join(REGISTRY_NAME))?
+            && let Err(error) = persist_registry(&self.root, &state.data, &filesystem)
+        {
+            state.registry_uncertain = true;
+            return Err(error);
+        }
+
         // Если процесс упал до записи registry, существующий orphan-каталог
         // никогда не должен стать новой зарегистрированной family.
         let mut candidate = state.data.next_id;
@@ -175,11 +194,12 @@ impl ColumnFamilies {
                 let child = self.open_child(&family_path(&self.root, candidate), child_options)?;
                 child.close()?;
                 drop(child);
-                persist_registry(
-                    &self.root,
-                    &proposed,
-                    &ManagedFs::new(self.default.resource_governor()),
-                )?;
+                if let Err(error) = persist_registry(&self.root, &proposed, &filesystem) {
+                    // rename мог завершиться до ошибки sync. Не позволяем
+                    // следующей операции использовать устаревший каталог.
+                    state.registry_uncertain = true;
+                    return Err(error);
+                }
                 state.data = proposed;
                 return Ok(ColumnFamilyId::new(candidate));
             }
@@ -210,11 +230,14 @@ impl ColumnFamilies {
         state.opened.remove(&id.get());
         let mut proposed = state.data.clone();
         proposed.names.remove(&id.get());
-        persist_registry(
+        if let Err(error) = persist_registry(
             &self.root,
             &proposed,
             &ManagedFs::new(self.default.resource_governor()),
-        )?;
+        ) {
+            state.registry_uncertain = true;
+            return Err(error);
+        }
         state.data = proposed;
         Ok(())
     }
@@ -306,12 +329,29 @@ impl ColumnFamilies {
         self.resolve(id)?.compact_range(start, end)
     }
 
+    /// Проверяет выбранную family, включая открытие и восстановление WAL.
+    pub fn verify(&self, id: ColumnFamilyId, options: VerifyOptions) -> Result<VerifyReport> {
+        let state = self.lock_registry()?;
+        if id == ColumnFamilyId::DEFAULT {
+            return self.default.verify(options);
+        }
+        if let Some(database) = state.opened.get(&id.get()) {
+            return database.verify(options);
+        }
+        let database = self.open_registered_child(id, &state)?;
+        let result = database.verify(options);
+        let closing = database.close();
+        let report = result?;
+        closing?;
+        Ok(report)
+    }
+
     /// Синхронизирует все открытые families перед освобождением корневого lock.
     /// При первой ошибке сохраняет состояние для retry.
     pub fn close(&self) -> Result<()> {
         // The registry mutex serializes close with create/drop/open.
         // Re-check while holding the lock so concurrent close remains idempotent.
-        let state = self.registry.lock().map_err(|_| Error::InternalInvariant {
+        let mut state = self.registry.lock().map_err(|_| Error::InternalInvariant {
             invariant: "I-CF-REGISTRY-MUTEX",
             reason: "column family registry mutex poisoned".to_owned(),
         })?;
@@ -323,20 +363,26 @@ impl ColumnFamilies {
         }
         self.default.close()?;
         self.closed.store(true, Ordering::SeqCst);
+        state.root_lock.take();
         Ok(())
     }
 
     fn resolve(&self, id: ColumnFamilyId) -> Result<Arc<Database>> {
-        self.ensure_open()?;
+        let mut state = self.lock_registry()?;
         if id == ColumnFamilyId::DEFAULT {
             return Ok(Arc::clone(&self.default));
         }
-        let mut state = self.lock_registry()?;
-        if !state.data.names.contains_key(&id.get()) {
-            return Err(unknown_family(id));
-        }
         if let Some(database) = state.opened.get(&id.get()) {
             return Ok(Arc::clone(database));
+        }
+        let database = Arc::new(self.open_registered_child(id, &state)?);
+        state.opened.insert(id.get(), Arc::clone(&database));
+        Ok(database)
+    }
+
+    fn open_registered_child(&self, id: ColumnFamilyId, state: &RegistryState) -> Result<Database> {
+        if !state.data.names.contains_key(&id.get()) {
+            return Err(unknown_family(id));
         }
         let path = family_path(&self.root, id.get());
         reject_symlink(&path)?;
@@ -352,9 +398,7 @@ impl ColumnFamilies {
         let mut options = self.options.clone();
         options.create_if_missing = false;
         options.error_if_exists = false;
-        let database = Arc::new(self.open_child(&path, options)?);
-        state.opened.insert(id.get(), Arc::clone(&database));
-        Ok(database)
+        self.open_child(&path, options)
     }
 
     fn open_child(&self, path: &Path, options: Options) -> Result<Database> {
@@ -368,7 +412,7 @@ impl ColumnFamilies {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::Closed);
         }
-        Ok(())
+        self.default.ensure_catalog_open()
     }
 
     fn ensure_writable(&self) -> Result<()> {
@@ -387,6 +431,12 @@ impl ColumnFamilies {
         // An operation may have passed ensure_open before concurrent close
         // obtained the mutex. Do not allow registry mutations after close.
         self.ensure_open()?;
+        if state.registry_uncertain {
+            return Err(Error::corruption(
+                "CF registry",
+                "неопределённый результат публикации реестра; закройте и повторно откройте группу",
+            ));
+        }
         Ok(state)
     }
 }
@@ -450,6 +500,30 @@ fn load_registry(root: &Path, filesystem: &ManagedFs) -> Result<RegistryData> {
     let metadata = match fs::metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let directory = registry_dir(root);
+            match fs::read_dir(&directory) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry.map_err(|source| {
+                            Error::io("read_cf_directory", Some(directory.clone()), source)
+                        })?;
+                        let name = entry.file_name();
+                        if name
+                            .to_str()
+                            .is_some_and(|name| name.starts_with("CF-") || name == REGISTRY_TEMP)
+                        {
+                            return Err(Error::corruption(
+                                "CF registry",
+                                "REGISTRY отсутствует при существующих артефактах families; требуется диагностика",
+                            ));
+                        }
+                    }
+                }
+                Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => {
+                    return Err(Error::io("read_cf_directory", Some(directory), source));
+                }
+            }
             return Ok(RegistryData::default());
         }
         Err(source) => return Err(Error::io("stat_cf_registry", Some(path), source)),

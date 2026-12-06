@@ -74,3 +74,15 @@ Recovery plan и stats используют одни read-only диагност�
 ## Фоновая работа v1.3.0
 
 Отмена до SST/MANIFEST installation сохраняет исходное authoritative состояние: для rotated flush — previous/current WAL, для compaction — live inputs. Reserved output numbers не переиспользуются, unproven outputs остаются orphan. Очередь не persisted, при новом open debt переоценивается. Подробности: [BACKGROUND_ENGINE.md](BACKGROUND_ENGINE.md).
+
+
+## Диагностика Column Families (v1.4.1)
+
+`forgedb doctor <каталог> --deep` проверяет default и все зарегистрированные
+families. Ошибка открытия или проверки дочерней базы содержит ID и имя family;
+общий `status: OK` выводится только после успешной проверки и закрытия группы.
+
+Отсутствие REGISTRY при наличии артефактов CF или REGISTRY.tmp считается неоднозначным
+состоянием. ForgeDB не создаёт новый пустой реестр и не удаляет такие файлы.
+Сохраните копию закрытого каталога и восстановите подтверждённый REGISTRY из
+независимой резервной копии либо исследуйте данные в отдельной копии.

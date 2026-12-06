@@ -2,7 +2,7 @@
 
 <img src="assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.4.0 — Performance Engine II** · справочник по библиотеке и CLI.
+**v1.4.1 — Critical Reliability Patch** · справочник по библиотеке и CLI.
 
 [README проекта](../README.md) · [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases) · [История изменений](../CHANGELOG.md)
 
@@ -98,6 +98,7 @@ ADR описывают контекст, решение и последстви�
 
 Исторические заметки сохранены в исходном виде.
 
+- [ForgeDB v1.4.1 — Critical Reliability Patch](releases/V1.4.1.md)
 - [ForgeDB v1.4.0 — Performance Engine II](releases/V1.4.0.md)
 - [ForgeDB v1.3.0 — Background Engine](releases/V1.3.0.md)
 - [ForgeDB v1.2.0 — Durability & Recovery](releases/V1.2.0.md)

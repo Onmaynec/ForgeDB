@@ -1,12 +1,15 @@
-# ForgeDB v1.4.0 — Performance Engine II
+# ForgeDB v1.4.1 — Critical Reliability Patch
 
-- Opt-in GroupCommitOptions, bounded caller-led queue; Sync подтверждается после одного обычного persisted WAL V1 frame на группу.
-- Pin-aware SST LRU: parallel distinct-file reads на всех поддерживаемых ОС, Unix positional same-file reads. Строгий FD cap.
-- Segmented decoded-block cache, реальный fill_cache policy, B-tree memtable lookup, Bloom по уникальным user keys, binary seek внутри decoded block.
-- MultiGet, binary prefix scans, streaming reverse iterator, bounded adjacent prefetch, chunked bulk_load.
-- Тесты group sync failure, одновременных writers и MultiGet, snapshot/tombstones, pinned handles, cache policies и совместимости v1.0.0–v1.3.0.
-- Независимый benchmark workspace для ForgeDB, RocksDB, redb, Fjall; сравнительные измерения Sync workloads.
+Исправление критических дефектов хранения, обнаруженных при аудите v1.4.0.
 
-Существующие APIs и persisted layouts сохраняются. Grouping только opt-in, транзакции/NoSync/DisableWal не группируются; Windows per-file cursor lock остаётся. Bulk load атомарен по chunk, не по целому input. Read-ahead bounded synchronous; сравнения performance зависят от машины/FS/workload.
+- **MVCC (#58):** нулевая последовательность активного снимка больше не означает отсутствие снимков; compaction сохраняет необходимые версии и tombstones, а транзакция на пустой БД обнаруживает конкурентные put/delete.
+- **Пути (#59):** абсолютный канонический путь закрепляется при открытии; смена рабочего каталога не перенаправляет WAL, SST и MANIFEST.
+- **Column Families (#60):** группа удерживает корневой LOCK до завершения, даже если default закрыт отдельно. Новые операции закрытой группы отклоняются.
+- **Реестр (#61):** отсутствие REGISTRY при наличии артефактов семей считается повреждением, а не пустым каталогом. Пустой реестр публикуется до первого child; неоднозначная ошибка публикации требует повторного открытия.
+- **Диагностика (#62):** doctor проверяет все зарегистрированные семьи, указывает ID и имя проблемной семьи и завершает работу с ошибкой при её повреждении.
 
-[Детали](https://github.com/Onmaynec/ForgeDB/blob/v1.4.0/docs/PERFORMANCE_ENGINE_II.md) · [Benchmark](https://github.com/Onmaynec/ForgeDB/blob/v1.4.0/docs/BENCHMARK_ENGINES.md) · [ADR 0025](https://github.com/Onmaynec/ForgeDB/blob/v1.4.0/docs/adr/0025-performance-engine-ii.md)
+Без изменения форматов хранения, без новых зависимостей, с сохранением существующих публичных Rust API.
+Добавлен метод `ColumnFamilies::verify`. Совместимость с предыдущими стабильными версиями проверяется CI.
+Не включены онлайн-архивы и изменения Transaction Engine II из develop.
+
+[Подробности патча](https://github.com/Onmaynec/ForgeDB/blob/v1.4.1/docs/releases/V1.4.1.md)
