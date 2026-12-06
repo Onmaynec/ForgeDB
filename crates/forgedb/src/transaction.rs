@@ -658,7 +658,7 @@ mod tests {
             ..Options::default()
         };
         let database = Database::open(&directory, options)?;
-        for key in [b'a', b'b'] {
+        for key in *b"ab" {
             database.put([key; 100], [b'v'; 100], WriteOptions::sync())?;
         }
         let mut transaction = database.begin_transaction()?;
