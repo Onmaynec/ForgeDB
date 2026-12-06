@@ -317,7 +317,7 @@ mod tests {
             std::env::temp_dir().join(format!("forgedb-group-fault-{}", DatabaseId::random()));
         let faults = Arc::new(Faults::default());
         let settings = Options::default();
-        let db = StreamingDatabase::from_test_inner(Database::open_with_filesystem(
+        let db = StreamingDatabase::from_test_inner(StorageEngine::open_with_filesystem(
             &path,
             settings.clone(),
             ManagedFs(None, Some(Arc::clone(&faults))),

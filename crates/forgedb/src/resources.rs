@@ -27,6 +27,28 @@ pub struct ResourceLimits {
     pub maintenance_bytes: usize,
 }
 
+impl ResourceLimits {
+    /// Validates shared descriptor partitions without allocating a governor.
+    pub fn validate(&self) -> Result<()> {
+        let Some(noncached) = self.file_descriptors.checked_sub(self.cached_sst_handles) else {
+            return Err(Error::invalid_argument(
+                "file_descriptors",
+                "cached SST slots exceed total",
+            ));
+        };
+        if self.cached_sst_handles == 0
+            || self.reserved_descriptors == 0
+            || noncached.saturating_sub(self.reserved_descriptors) < 5
+        {
+            return Err(Error::invalid_argument(
+                "file_descriptors",
+                "require cached slots, reserved slots and at least five ordinary slots",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
@@ -160,24 +182,8 @@ pub struct ResourceGovernor {
 
 impl ResourceGovernor {
     pub fn new(limits: ResourceLimits) -> Result<Self> {
-        let Some(noncached) = limits
-            .file_descriptors
-            .checked_sub(limits.cached_sst_handles)
-        else {
-            return Err(Error::invalid_argument(
-                "file_descriptors",
-                "cached SST slots exceed total",
-            ));
-        };
-        if limits.cached_sst_handles == 0
-            || limits.reserved_descriptors == 0
-            || noncached.saturating_sub(limits.reserved_descriptors) < 5
-        {
-            return Err(Error::invalid_argument(
-                "file_descriptors",
-                "require cached slots, reserved slots and at least five ordinary slots",
-            ));
-        }
+        limits.validate()?;
+        let noncached = limits.file_descriptors - limits.cached_sst_handles;
         Ok(Self {
             limits,
             critical_io: Mutex::new(()),

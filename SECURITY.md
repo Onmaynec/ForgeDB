@@ -70,3 +70,7 @@ CRC32C предназначен для обнаружения случайног
 Список не реализованных границ: [GA_READINESS.md](docs/GA_READINESS.md), issues #31 и #35.
 
 Подробнее: [гарантии записи](docs/DURABILITY.md) · [восстановление](docs/RECOVERY.md) · [документация](docs/README.md).
+
+## v1.6.0
+
+Внешние Actions закреплены по полным commit SHA; CI проверяет pinning. Общий SST codec проверяет restart boundaries и varint overflow; index count проверяется до allocation. Неподписанные SHA-256 assets не являются криптографическим доказательством происхождения. SBOM, signature, воспроизводимые builds и дополнительные проверки symlink/hard-link гонок остаются отдельной задачей.

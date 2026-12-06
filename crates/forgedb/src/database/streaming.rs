@@ -5,7 +5,7 @@ use super::*;
 /// Публичный Database wrapper с block-at-a-time SSTable scan и единым public write gate.
 #[derive(Debug)]
 pub struct StreamingDatabase {
-    pub(super) inner: Arc<Database>,
+    pub(super) inner: Arc<StorageEngine>,
     write_gate: Arc<Mutex<()>>,
     pub(super) background: Option<Arc<BackgroundOwner>>,
     group_commit: Option<Arc<GroupCommit>>,
@@ -23,7 +23,7 @@ fn ordered_entries(
 
 impl StreamingDatabase {
     #[cfg(test)]
-    pub(super) fn from_test_inner(inner: Database) -> Self {
+    pub(super) fn from_test_inner(inner: StorageEngine) -> Self {
         Self {
             inner: Arc::new(inner),
             write_gate: Arc::new(Mutex::new(())),
@@ -34,7 +34,7 @@ impl StreamingDatabase {
 
     /// Открывает базу и восстанавливает WAL/MANIFEST/VersionSet через основной storage core.
     pub fn open(path: impl AsRef<Path>, options: Options) -> Result<Self> {
-        Database::open(path, options).map(|inner| Self {
+        StorageEngine::open(path, options).map(|inner| Self {
             inner: Arc::new(inner),
             write_gate: Arc::new(Mutex::new(())),
             background: None,
@@ -48,7 +48,7 @@ impl StreamingDatabase {
         options: Options,
         resources: Arc<ResourceGovernor>,
     ) -> Result<Self> {
-        Database::open_with_resources(path, options, Some(resources)).map(|inner| Self {
+        StorageEngine::open_with_resources(path, options, Some(resources)).map(|inner| Self {
             inner: Arc::new(inner),
             write_gate: Arc::new(Mutex::new(())),
             background: None,
@@ -63,8 +63,8 @@ impl StreamingDatabase {
         options: Options,
         background: BackgroundOptions,
     ) -> Result<Self> {
-        Database::validate_background_options(&options)?;
-        Self::with_background(Database::open(path, options)?, background)
+        StorageEngine::validate_background_options(&options)?;
+        Self::with_background(StorageEngine::open(path, options)?, background)
     }
 
     pub(crate) fn open_with_managed_fs(
@@ -72,7 +72,7 @@ impl StreamingDatabase {
         options: Options,
         filesystem: crate::managed_fs::ManagedFs,
     ) -> Result<Self> {
-        Database::open_with_filesystem(path, options, filesystem).map(|inner| Self {
+        StorageEngine::open_with_filesystem(path, options, filesystem).map(|inner| Self {
             inner: Arc::new(inner),
             write_gate: Arc::new(Mutex::new(())),
             background: None,
@@ -87,14 +87,17 @@ impl StreamingDatabase {
         resources: Arc<ResourceGovernor>,
         background: BackgroundOptions,
     ) -> Result<Self> {
-        Database::validate_background_options(&options)?;
+        StorageEngine::validate_background_options(&options)?;
         Self::with_background(
-            Database::open_with_resources(path, options, Some(resources))?,
+            StorageEngine::open_with_resources(path, options, Some(resources))?,
             background,
         )
     }
 
-    pub(super) fn with_background(inner: Database, options: BackgroundOptions) -> Result<Self> {
+    pub(super) fn with_background(
+        inner: StorageEngine,
+        options: BackgroundOptions,
+    ) -> Result<Self> {
         let inner = Arc::new(inner);
         let background = BackgroundOwner::start(Arc::clone(&inner), options)?;
         Ok(Self {
@@ -183,7 +186,24 @@ impl StreamingDatabase {
         value: impl AsRef<[u8]>,
         write_options: WriteOptions,
     ) -> Result<()> {
-        let mut batch = WriteBatch::with_limits(self.inner.options.limits()?);
+        self.inner.ensure_open()?;
+        if self.inner.options.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let limits = self.inner.options.limits()?;
+        let key = key.as_ref();
+        let value = value.as_ref();
+        limits.validate_key(key)?;
+        limits.validate_value(value)?;
+        let observed = crate::mvcc_memtable::entry_charge(key.len(), value.len());
+        if observed > self.inner.options.memtable_size {
+            return Err(Error::ResourceLimit {
+                resource: "memtable_memory",
+                limit: self.inner.options.memtable_size as u64,
+                observed: observed as u64,
+            });
+        }
+        let mut batch = WriteBatch::with_limits(limits);
         batch.put(key, value)?;
         self.write(batch, write_options)
     }
@@ -197,6 +217,11 @@ impl StreamingDatabase {
 
     /// Применяет WriteBatch атомарно после выбранной WAL durability boundary.
     pub fn write(&self, batch: WriteBatch, write_options: WriteOptions) -> Result<()> {
+        self.inner.ensure_open()?;
+        if self.inner.options.read_only {
+            return Err(Error::ReadOnly);
+        }
+        crate::mvcc_memtable::batch_charge(&batch, 0, self.inner.options.memtable_size)?;
         if write_options.durability() == Durability::Sync
             && let Some(group) = &self.group_commit
         {
@@ -261,8 +286,21 @@ impl StreamingDatabase {
         keys: &[K],
         options: ReadOptions,
     ) -> Result<Vec<Option<Vec<u8>>>> {
+        self.multi_get_bounded(keys, options, self.inner.options.max_batch_size)
+    }
+
+    /// Like multi_get, with a caller-provided maximum total returned value bytes.
+    /// The configured max_batch_size also caps this request. Repeated keys count
+    /// once per result; exceeding the budget returns ResourceLimit without partial results.
+    pub fn multi_get_bounded<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+        options: ReadOptions,
+        max_result_bytes: usize,
+    ) -> Result<Vec<Option<Vec<u8>>>> {
         self.inner.ensure_open()?;
         let limits = self.inner.options.limits()?;
+        let budget = max_result_bytes.min(limits.max_batch_size);
         if keys.len() > limits.max_batch_operations {
             return Err(Error::ResourceLimit {
                 resource: "multi_get_keys",
@@ -273,24 +311,29 @@ impl StreamingDatabase {
         for key in keys {
             limits.validate_key(key.as_ref())?;
         }
+        let mut order: Vec<_> = (0..keys.len()).collect();
+        order.sort_unstable_by(|a, b| keys[*a].as_ref().cmp(keys[*b].as_ref()));
         let mut results = vec![None; keys.len()];
         let mut misses = Vec::new();
+        let mut used = 0usize;
         let (_lease, snapshot, version) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
-            for (index, key) in keys.iter().enumerate() {
-                let key = key.as_ref();
-                let lookup = match state.mutable.get_at(key, snapshot) {
-                    MemLookup::Missing => state
+            for group in order.chunk_by(|a, b| keys[*a].as_ref() == keys[*b].as_ref()) {
+                let key = keys[group[0]].as_ref();
+                let lookup = state.mutable.get_at_ref(key, snapshot).or_else(|| {
+                    state
                         .pending_flush
-                        .as_ref()
-                        .map_or(MemLookup::Missing, |p| p.memtable.get_at(key, snapshot)),
-                    hit => hit,
-                };
+                        .as_ref()?
+                        .memtable
+                        .get_at_ref(key, snapshot)
+                });
                 match lookup {
-                    MemLookup::Value(value) => results[index] = Some(value),
-                    MemLookup::Tombstone => {}
-                    MemLookup::Missing => misses.push(index),
+                    Some(Some(value)) => {
+                        fill_multi_get(&mut results, group, value, &mut used, budget)?
+                    }
+                    Some(None) => {}
+                    None => misses.push(group),
                 }
             }
             (
@@ -299,26 +342,18 @@ impl StreamingDatabase {
                 Arc::clone(&state.version),
             )
         };
-        misses.sort_unstable_by(|a, b| keys[*a].as_ref().cmp(keys[*b].as_ref()));
-        let mut previous: Option<usize> = None;
-        for index in misses {
-            if let Some(prior) = previous
-                && keys[prior].as_ref() == keys[index].as_ref()
-            {
-                results[index] = results[prior].clone();
-                continue;
-            }
-            results[index] = match version.get_at(
-                keys[index].as_ref(),
+        for group in misses {
+            if let TableSnapshotLookup::Value(value) = version.get_at(
+                keys[group[0]].as_ref(),
                 snapshot,
                 &limits,
                 options.verify_checksums,
                 options.fill_cache,
             )? {
-                TableSnapshotLookup::Value(value) => Some(value),
-                TableSnapshotLookup::Missing | TableSnapshotLookup::Tombstone => None,
-            };
-            previous = Some(index);
+                // One disk lookup per distinct key. Charge all duplicate output
+                // copies before allocating any of them.
+                fill_multi_get(&mut results, group, &value, &mut used, budget)?;
+            }
         }
         Ok(results)
     }
@@ -342,10 +377,7 @@ impl StreamingDatabase {
             limits.validate_key(key)?;
             limits.validate_value(value)?;
             // Conservative charge includes current MVCC per-entry accounting.
-            let charge = key
-                .len()
-                .saturating_add(value.len())
-                .saturating_add(72 + std::mem::size_of::<forgedb_core::InternalKey>());
+            let charge = crate::mvcc_memtable::entry_charge(key.len(), value.len());
             let estimated_encoded = key.len().saturating_add(value.len()).saturating_add(32);
             if !batch.is_empty()
                 && (batch.len() >= limits.max_batch_operations.min(1024)
@@ -460,17 +492,20 @@ impl StreamingDatabase {
             let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
             let memory_lease = reserve(
                 self.inner.filesystem.0.as_ref().map(|r| &r.iterators),
-                state.mutable.memory_usage().saturating_add(
-                    state
-                        .pending_flush
-                        .as_ref()
-                        .map_or(0, |p| p.memtable.memory_usage()),
-                ),
+                state
+                    .mutable
+                    .range_charge(&owned_range, snapshot)
+                    .saturating_add(
+                        state
+                            .pending_flush
+                            .as_ref()
+                            .map_or(0, |p| p.memtable.range_charge(&owned_range, snapshot)),
+                    ),
             )?;
             let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = vec![(
                 0,
                 Box::new(crate::entry_cursor::VecEntryCursor::new(ordered_entries(
-                    state.mutable.table_entries(),
+                    state.mutable.range_entries(&owned_range, snapshot),
                     reverse,
                 ))),
             )];
@@ -478,7 +513,7 @@ impl StreamingDatabase {
                 sources.push((
                     1,
                     Box::new(crate::entry_cursor::VecEntryCursor::new(ordered_entries(
-                        pending.memtable.table_entries(),
+                        pending.memtable.range_entries(&owned_range, snapshot),
                         reverse,
                     ))),
                 ));
@@ -507,11 +542,13 @@ impl StreamingDatabase {
                 table.metadata(),
                 &limits,
                 self.inner.options.max_compaction_bytes,
-                read_options.verify_checksums,
+                true,
                 version.handle_pool(),
                 &self.inner.filesystem,
                 reverse,
                 prefetch,
+                (lower, upper),
+                Some(table.reader()),
             )?;
             sources.push((priority, Box::new(cursor)));
             priority = priority.checked_add(1).ok_or(Error::ResourceLimit {
@@ -570,6 +607,11 @@ impl StreamingDatabase {
     /// Выполняет quick или deep verification live state.
     pub fn verify(&self, verify_options: VerifyOptions) -> Result<VerifyReport> {
         self.inner.verify(verify_options)
+    }
+
+    /// Logical installation counters for this open handle; not OS I/O telemetry.
+    pub fn maintenance_stats(&self) -> Result<MaintenanceStats> {
+        self.inner.maintenance_stats()
     }
 
     /// Текущие hits/misses/evictions и residency bounded SST block cache.
@@ -774,6 +816,28 @@ impl StreamingDatabase {
                 reason: "public write gate mutex poisoned".to_owned(),
             })
     }
+}
+
+fn fill_multi_get(
+    results: &mut [Option<Vec<u8>>],
+    group: &[usize],
+    value: &[u8],
+    used: &mut usize,
+    budget: usize,
+) -> Result<()> {
+    let next = used.saturating_add(value.len().saturating_mul(group.len()));
+    if next > budget {
+        return Err(Error::ResourceLimit {
+            resource: "multi_get_result_bytes",
+            limit: budget as u64,
+            observed: next as u64,
+        });
+    }
+    *used = next;
+    for &index in group {
+        results[index] = Some(value.to_vec());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

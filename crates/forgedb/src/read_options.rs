@@ -5,7 +5,7 @@ use crate::Snapshot;
 pub struct ReadOptions {
     /// Явный MVCC snapshot. `None` означает latest visible sequence на момент начала операции.
     pub snapshot: Option<Snapshot>,
-    /// Проверять checksums persisted blocks.
+    /// Legacy compatibility flag. Ordinary persisted reads always verify CRC32C.
     pub verify_checksums: bool,
     /// Разрешить заполнение decoded-block cache при point lookup. Cached hits остаются доступны.
     pub fill_cache: bool,

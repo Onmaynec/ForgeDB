@@ -44,19 +44,27 @@ impl MvccMemTable {
     }
 
     pub(crate) fn get_at(&self, user_key: &[u8], snapshot: Option<SequenceNumber>) -> MemLookup {
-        let Some(snapshot) = snapshot else {
-            return MemLookup::Missing;
-        };
-        let Some(bound) = lookup_bound(user_key, snapshot) else {
-            return MemLookup::Missing;
-        };
-        match self.entries.range(bound..).next() {
-            Some((key, value)) if key.user_key() == user_key => match key.value_type() {
-                ValueType::Deletion => MemLookup::Tombstone,
-                ValueType::Value => MemLookup::Value(value.clone()),
-            },
-            _ => MemLookup::Missing,
+        match self.get_at_ref(user_key, snapshot) {
+            None => MemLookup::Missing,
+            Some(None) => MemLookup::Tombstone,
+            Some(Some(value)) => MemLookup::Value(value.to_vec()),
         }
+    }
+
+    pub(crate) fn get_at_ref(
+        &self,
+        user_key: &[u8],
+        snapshot: Option<SequenceNumber>,
+    ) -> Option<Option<&[u8]>> {
+        let bound = lookup_bound(user_key, snapshot?)?;
+        let (key, value) = self.entries.range(bound..).next()?;
+        if key.user_key() != user_key {
+            return None;
+        }
+        Some(match key.value_type() {
+            ValueType::Deletion => None,
+            ValueType::Value => Some(value.as_slice()),
+        })
     }
 
     /// B-tree seek instead of visiting every preceding user key.
@@ -84,15 +92,12 @@ impl MvccMemTable {
         }
         sequence_start.inclusive_end(batch.len())?;
 
+        // Preflight the full batch and reserve its budget before cloning any values.
+        let projected = batch_charge(batch, self.memory_usage, memory_limit)?;
+        let charge = reserve(self.budget.as_ref(), projected - self.memory_usage)?;
         let mut changes = Vec::with_capacity(batch.len());
-        let mut projected = self.memory_usage;
         for (index, operation) in batch.operations().iter().enumerate() {
-            let offset = u64::try_from(index).map_err(|_| Error::ResourceLimit {
-                resource: "sequence_range",
-                limit: u64::MAX,
-                observed: u64::MAX,
-            })?;
-            let sequence = sequence_start.checked_add(offset)?;
+            let sequence = sequence_start.checked_add(index as u64)?;
             let entry = match operation {
                 BatchOperation::Put { key, value, .. } => {
                     TableEntry::value(key.clone(), sequence, value.clone(), limits)?
@@ -101,27 +106,13 @@ impl MvccMemTable {
                     TableEntry::tombstone(key.clone(), sequence, limits)?
                 }
             };
-            projected = projected
-                .checked_add(entry_size(&entry)?)
-                .ok_or(Error::ResourceLimit {
-                    resource: "memtable_memory",
-                    limit: u64::try_from(memory_limit).unwrap_or(u64::MAX),
-                    observed: u64::MAX,
-                })?;
-            if projected > memory_limit {
-                return Err(Error::ResourceLimit {
-                    resource: "memtable_memory",
-                    limit: u64::try_from(memory_limit).unwrap_or(u64::MAX),
-                    observed: u64::try_from(projected).unwrap_or(u64::MAX),
-                });
-            }
             changes.push(entry);
         }
 
         Ok(PreparedBatch {
             changes,
             memory_usage: projected,
-            charge: reserve(self.budget.as_ref(), projected - self.memory_usage)?,
+            charge,
         })
     }
 
@@ -147,6 +138,61 @@ impl MvccMemTable {
     #[must_use]
     pub(crate) fn memory_usage(&self) -> usize {
         self.memory_usage
+    }
+
+    fn entries_in_range<'a>(
+        &'a self,
+        range: &'a crate::iterator::OwnedRange,
+        snapshot: Option<SequenceNumber>,
+    ) -> impl Iterator<Item = (&'a InternalKey, &'a Vec<u8>)> {
+        use std::ops::Bound;
+        let (lower, upper) = range.pruning_bounds();
+        let lower = lower.and_then(|key| lookup_bound(key, SequenceNumber::new(u64::MAX).ok()?));
+        let upper = upper.and_then(|key| {
+            InternalKey::new(
+                ColumnFamilyId::DEFAULT,
+                key,
+                SequenceNumber::FIRST,
+                ValueType::Deletion,
+                &Limits {
+                    max_key_size: key.len(),
+                    ..Limits::default()
+                },
+            )
+            .ok()
+        });
+        self.entries
+            .range((
+                lower.map_or(Bound::Unbounded, Bound::Included),
+                upper.map_or(Bound::Unbounded, Bound::Included),
+            ))
+            .filter(move |(key, _)| {
+                range.contains(key.user_key()) && snapshot.is_some_and(|seq| key.sequence() <= seq)
+            })
+    }
+
+    pub(crate) fn range_charge(
+        &self,
+        range: &crate::iterator::OwnedRange,
+        snapshot: Option<SequenceNumber>,
+    ) -> usize {
+        self.entries_in_range(range, snapshot)
+            .fold(0, |sum, (key, value)| {
+                sum.saturating_add(entry_charge(key.user_key().len(), value.len()))
+            })
+    }
+
+    pub(crate) fn range_entries(
+        &self,
+        range: &crate::iterator::OwnedRange,
+        snapshot: Option<SequenceNumber>,
+    ) -> Vec<TableEntry> {
+        self.entries_in_range(range, snapshot)
+            .map(|(key, value)| TableEntry {
+                internal_key: key.clone(),
+                value: value.clone(),
+            })
+            .collect()
     }
 
     pub(crate) fn table_entries(&self) -> Vec<TableEntry> {
@@ -176,19 +222,34 @@ fn lookup_bound(user_key: &[u8], sequence: SequenceNumber) -> Option<InternalKey
     .ok()
 }
 
-fn entry_size(entry: &TableEntry) -> Result<usize> {
-    entry
-        .internal_key
-        .user_key()
-        .len()
-        .checked_add(entry.value.len())
-        .and_then(|size| size.checked_add(ENTRY_OVERHEAD_BYTES))
-        .and_then(|size| size.checked_add(std::mem::size_of::<InternalKey>()))
-        .ok_or(Error::ResourceLimit {
-            resource: "memtable_entry_size",
-            limit: u64::MAX,
-            observed: u64::MAX,
+pub(crate) fn batch_charge(
+    batch: &WriteBatch,
+    initial: usize,
+    memory_limit: usize,
+) -> Result<usize> {
+    batch
+        .operations()
+        .iter()
+        .try_fold(initial, |total, operation| {
+            let (key, value_len) = match operation {
+                BatchOperation::Put { key, value, .. } => (key, value.len()),
+                BatchOperation::Delete { key, .. } => (key, 0),
+            };
+            let next = total.saturating_add(entry_charge(key.len(), value_len));
+            if next > memory_limit {
+                return Err(Error::ResourceLimit {
+                    resource: "memtable_memory",
+                    limit: memory_limit as u64,
+                    observed: next as u64,
+                });
+            }
+            Ok(next)
         })
+}
+
+pub(crate) const fn entry_charge(key: usize, value: usize) -> usize {
+    key.saturating_add(value)
+        .saturating_add(ENTRY_OVERHEAD_BYTES + std::mem::size_of::<InternalKey>())
 }
 
 #[cfg(test)]

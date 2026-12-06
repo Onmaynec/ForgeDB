@@ -349,6 +349,14 @@ impl std::fmt::Debug for TableReader {
     }
 }
 
+/// Validated range of one encoded data block. Internal engine integration.
+#[doc(hidden)]
+pub struct ScanBlock {
+    pub separator: InternalKey,
+    pub offset: u64,
+    pub length: u64,
+}
+
 impl TableReader {
     /// Открывает и проверяет SSTable, включая header/footer, checksums, index, filter и properties.
     pub fn open<F: FileSystem>(
@@ -452,7 +460,16 @@ impl TableReader {
                 "index не содержит блоков",
             ));
         }
+        let mut handles = index.iter().map(|entry| entry.handle).collect::<Vec<_>>();
+        handles.extend([filter_handle, index_handle, properties_handle]);
+        ensure_non_overlapping(&handles)?;
         let properties = decode_properties(properties_payload, limits)?;
+        if properties.data_block_count != index.len() as u64 {
+            return Err(Error::corruption(
+                "SSTable properties",
+                "data block count differs from index",
+            ));
+        }
         validate_properties(
             &properties,
             expected_meta,
@@ -472,6 +489,37 @@ impl TableReader {
             filter: Arc::new(filter),
             limits: *limits,
         })
+    }
+
+    /// Selects only data blocks that can intersect the inclusive key bounds.
+    /// The boolean indicates whether the plan covers the entire table.
+    #[doc(hidden)]
+    pub fn scan_blocks(
+        &self,
+        lower: Option<&[u8]>,
+        upper: Option<&[u8]>,
+    ) -> (Vec<ScanBlock>, bool) {
+        let first = lower.map_or(0, |key| {
+            self.index
+                .partition_point(|entry| entry.separator.user_key() < key)
+        });
+        let end = upper.map_or(self.index.len(), |key| {
+            self.index
+                .partition_point(|entry| entry.separator.user_key() <= key)
+                .saturating_add(1)
+                .min(self.index.len())
+        });
+        let first = first.min(end);
+        let full = first == 0 && end == self.index.len();
+        let blocks = self.index[first..end]
+            .iter()
+            .map(|entry| ScanBlock {
+                separator: entry.separator.clone(),
+                offset: entry.handle.offset,
+                length: entry.handle.length,
+            })
+            .collect();
+        (blocks, full)
     }
 
     /// Estimated retained index/filter charge (excluding transient decode buffers).
@@ -1056,10 +1104,11 @@ fn write_block<W: WritableFile>(
     let mut trailer_prefix = [0_u8; 4];
     trailer_prefix[0] = COMPRESSION_NONE;
     trailer_prefix[1] = CHECKSUM_TYPE_CRC32C;
-    let mut checksum_input = Vec::with_capacity(payload.len().saturating_add(4));
-    checksum_input.extend_from_slice(payload);
-    checksum_input.extend_from_slice(&trailer_prefix);
-    let checksum = crc32c(&checksum_input);
+    let checksum = !forgedb_core::extend_crc32c(
+        forgedb_core::extend_crc32c(u32::MAX, payload),
+        &trailer_prefix,
+    );
+
     file.write_all(payload)
         .map_err(|source| Error::io("write_sstable_block", Some(path.into()), source))?;
     file.write_all(&trailer_prefix)
@@ -1137,7 +1186,9 @@ fn read_checked_block_at<R: Read + Seek + ?Sized>(
         offset: 0,
         length: handle.length,
     };
-    read_block(&buffer, relative_handle, component).map(<[u8]>::to_vec)
+    let length = read_block(&buffer, relative_handle, component)?.len();
+    buffer.truncate(length);
+    Ok(buffer)
 }
 
 fn read_block<'a>(
@@ -1161,6 +1212,17 @@ fn read_block<'a>(
     let block = bytes
         .get(start..end)
         .ok_or_else(|| Error::corruption(component, "block выходит за границы файла"))?;
+    checked_block_payload(block, component, true)
+}
+
+/// Shared trailer and CRC verification; metadata checks always use true.
+/// Diagnostic data-block readers may disable CRC, but never structural checks.
+#[doc(hidden)]
+pub fn checked_block_payload<'a>(
+    block: &'a [u8],
+    component: &'static str,
+    verify_checksums: bool,
+) -> Result<&'a [u8]> {
     let payload_end = block
         .len()
         .checked_sub(BLOCK_TRAILER_SIZE)
@@ -1194,10 +1256,7 @@ fn read_block<'a>(
         });
     }
     let stored = read_u32(block, payload_end + 4, component)?;
-    let mut checksum_input = Vec::with_capacity(payload.len().saturating_add(4));
-    checksum_input.extend_from_slice(payload);
-    checksum_input.extend_from_slice(&block[payload_end..payload_end + 4]);
-    if crc32c(&checksum_input) != stored {
+    if verify_checksums && crc32c(&block[..payload_end + 4]) != stored {
         return Err(Error::corruption(component, "CRC32C не совпадает"));
     }
     Ok(payload)
@@ -1337,7 +1396,9 @@ impl DataBlockBuilder {
     }
 }
 
-fn decode_data_block(payload: &[u8], limits: &Limits) -> Result<Vec<TableEntry>> {
+/// Shared V1 data block decoder used by point reads and streaming cursors.
+#[doc(hidden)]
+pub fn decode_data_block(payload: &[u8], limits: &Limits) -> Result<Vec<TableEntry>> {
     if payload.len() < 8 {
         return Err(Error::corruption("SSTable data block", "block слишком мал"));
     }
@@ -1396,10 +1457,28 @@ fn decode_data_block(payload: &[u8], limits: &Limits) -> Result<Vec<TableEntry>>
     let mut offset = 0_usize;
     let mut previous_key = Vec::<u8>::new();
     let mut previous_internal: Option<InternalKey> = None;
+    let mut next_restart = 0;
     while offset < restart_start {
+        let entry_offset = offset;
         let shared = decode_varint32(payload, &mut offset, restart_start)?;
         let unshared = decode_varint32(payload, &mut offset, restart_start)?;
         let value_length = decode_varint32(payload, &mut offset, restart_start)?;
+        if next_restart < restart_count {
+            let restart = read_u32(
+                payload,
+                restart_start + next_restart * 4,
+                "SSTable data block",
+            )? as usize;
+            if restart < entry_offset || (restart == entry_offset && shared != 0) {
+                return Err(Error::corruption(
+                    "SSTable data block",
+                    "invalid restart boundary",
+                ));
+            }
+            if restart == entry_offset {
+                next_restart += 1;
+            }
+        }
         if shared > previous_key.len() {
             return Err(Error::corruption(
                 "SSTable data block",
@@ -1467,7 +1546,7 @@ fn decode_data_block(payload: &[u8], limits: &Limits) -> Result<Vec<TableEntry>>
         });
         offset = value_end;
     }
-    if offset != restart_start {
+    if offset != restart_start || next_restart != restart_count {
         return Err(Error::corruption(
             "SSTable data block",
             "entry stream не заканчивается на restart array",
@@ -1535,7 +1614,10 @@ fn decode_index(
             observed: u64::MAX,
         }
     })?;
-    if count == 0 || count > limits.max_batch_operations {
+    if count == 0
+        || count > limits.max_batch_operations
+        || count > input.len().saturating_sub(INDEX_HEADER_SIZE) / 20
+    {
         return Err(Error::ResourceLimit {
             resource: "sstable_index_entries",
             limit: u64::try_from(limits.max_batch_operations).unwrap_or(u64::MAX),
@@ -1942,6 +2024,9 @@ fn decode_varint32(input: &[u8], offset: &mut usize, limit: usize) -> Result<usi
         *offset = (*offset)
             .checked_add(1)
             .ok_or_else(|| Error::corruption("SSTable data block", "offset переполнен"))?;
+        if shift == 28 && byte > 0x0f {
+            return Err(Error::corruption("SSTable data block", "varint32 overflow"));
+        }
         value |= u32::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return usize::try_from(value).map_err(|_| Error::ResourceLimit {

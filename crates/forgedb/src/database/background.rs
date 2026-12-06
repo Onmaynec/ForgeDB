@@ -233,7 +233,7 @@ impl Control {
         }
     }
 
-    pub(super) fn stall_compaction(&self, db: &Database) -> Result<()> {
+    pub(super) fn stall_compaction(&self, db: &StorageEngine) -> Result<()> {
         let mut state = self.lock();
         Self::health(&state)?;
         state.stats.write_stalls = state.stats.write_stalls.saturating_add(1);
@@ -299,7 +299,7 @@ impl Control {
         Self::health(&state)
     }
 
-    pub(super) fn retry(&self, db: &Database) -> Result<()> {
+    pub(super) fn retry(&self, db: &StorageEngine) -> Result<()> {
         let pressure = db.background_pressure()?;
         let mut state = self.lock();
         if state.stats.stopped {
@@ -327,7 +327,7 @@ pub(super) struct BackgroundOwner {
 }
 
 impl BackgroundOwner {
-    pub(super) fn start(db: Arc<Database>, options: BackgroundOptions) -> Result<Arc<Self>> {
+    pub(super) fn start(db: Arc<StorageEngine>, options: BackgroundOptions) -> Result<Arc<Self>> {
         let pressure = db.background_pressure()?;
         let control = Arc::new(Control::new(options));
         let maintenance = Arc::new(Mutex::new(()));
@@ -359,7 +359,7 @@ impl BackgroundOwner {
         }))
     }
 
-    pub(super) fn request_after_write(&self, db: &Database) {
+    pub(super) fn request_after_write(&self, db: &StorageEngine) {
         // WAL append уже подтверждён. Ошибка планировщика не превращает
         // успешную запись в неопределённый отказ. Следующая запись увидит health.
         if let Ok(pressure) = db.background_pressure() {
@@ -401,7 +401,7 @@ impl Drop for BackgroundOwner {
     }
 }
 
-fn run(db: &Database, control: &Control, maintenance: &Mutex<()>) {
+fn run(db: &StorageEngine, control: &Control, maintenance: &Mutex<()>) {
     loop {
         // Wait for coalesced work, then claim it under the maintenance gate.
         // A queued request remains visible to barriers until it is claimed.

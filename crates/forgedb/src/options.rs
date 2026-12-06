@@ -56,10 +56,56 @@ pub struct Options {
     pub max_background_compactions: usize,
     /// Максимальный объём данных одной compaction.
     pub max_compaction_bytes: u64,
-    /// Проверять checksum при обычном чтении.
+    /// Legacy compatibility flag. Normal reads and compaction always verify CRC32C.
     pub verify_checksums: bool,
     /// Опция совместимости для дополнительных проверок; текущие mandatory checks всегда выполняются.
     pub paranoid_checks: bool,
+}
+
+/// Validated starting configurations, not automatic workload tuning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TuningProfile {
+    LowMemory,
+    ReadHeavy,
+    WriteHeavy,
+}
+
+impl TuningProfile {
+    /// Returns compatible local options and a shared governor configuration.
+    /// The budgets describe engine-owned estimates, not process RSS or FD limits.
+    pub fn configuration(self) -> Result<(Options, crate::ResourceLimits)> {
+        const MIB: usize = 1024 * 1024;
+        let (memtable, value, cache, target, compaction, handles, metadata, iterators) = match self
+        {
+            Self::LowMemory => (8, 4, 16, 8, 64, 32, 16, 24),
+            Self::ReadHeavy => (32, 16, 512, 32, 256, 512, 128, 128),
+            Self::WriteHeavy => (128, 64, 64, 64, 512, 128, 128, 256),
+        };
+        let options = Options {
+            max_value_size: value * MIB,
+            max_batch_size: memtable * MIB,
+            memtable_size: memtable * MIB,
+            block_cache_size: cache * MIB,
+            table_cache_capacity: handles,
+            target_sst_size: (target * MIB) as u64,
+            wal_file_size: (memtable * MIB) as u64,
+            max_compaction_bytes: (compaction * MIB) as u64,
+            level1_target_size: (4 * target * MIB) as u64,
+            ..Options::default()
+        };
+        let resources = crate::ResourceLimits {
+            file_descriptors: handles + 32,
+            cached_sst_handles: handles,
+            reserved_descriptors: 8,
+            memtable_bytes: 2 * memtable * MIB,
+            block_cache_bytes: cache * MIB,
+            table_metadata_bytes: metadata * MIB,
+            iterator_bytes: iterators * MIB,
+            maintenance_bytes: compaction * MIB,
+        };
+        options.validate_with_resources(&resources)?;
+        Ok((options, resources))
+    }
 }
 
 impl Options {
@@ -130,6 +176,62 @@ impl Options {
         Ok(())
     }
 
+    /// Optional strict admission check for a paired local and shared budget.
+    /// Existing open_with_resources semantics remain unchanged.
+    pub fn validate_with_resources(&self, resources: &crate::ResourceLimits) -> Result<()> {
+        self.validate()?;
+        resources.validate()?;
+        if self.effective_max_value_size(self.max_key_size)? < self.max_value_size {
+            return Err(Error::invalid_argument(
+                "memtable_size/max_batch_size",
+                "maximum key and value do not fit a fresh batch/memtable",
+            ));
+        }
+        if resources.memtable_bytes < self.memtable_size.saturating_mul(2)
+            || resources.maintenance_bytes < self.memtable_size
+            || (resources.maintenance_bytes as u64) < self.max_compaction_bytes
+        {
+            return Err(Error::invalid_argument(
+                "resource_limits",
+                "require room for two memtables and one maintenance job",
+            ));
+        }
+        if resources.iterator_bytes < self.memtable_size || resources.table_metadata_bytes == 0 {
+            return Err(Error::invalid_argument(
+                "resource_limits",
+                "iterator and metadata budgets too small",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Conservative maximum value that fits a fresh memtable and the batch encoding for
+    /// a key of this size. Existing small-memtable configurations remain valid;
+    /// their per-write effective limit can be below max_value_size.
+    pub fn effective_max_value_size(&self, key_size: usize) -> Result<usize> {
+        self.validate()?;
+        if key_size == 0 || key_size > self.max_key_size {
+            return Err(Error::invalid_argument(
+                "key_size",
+                "outside configured key limits",
+            ));
+        }
+        let key_charge = crate::mvcc_memtable::entry_charge(key_size, 0);
+        let memory = self
+            .memtable_size
+            .checked_sub(key_charge)
+            .ok_or(Error::ResourceLimit {
+                resource: "memtable_memory",
+                limit: self.memtable_size as u64,
+                observed: key_charge as u64,
+            })?;
+        // WAL V1: two tag bytes and up to five bytes per length field.
+        let batch = self
+            .max_batch_size
+            .saturating_sub(key_size.saturating_add(12));
+        Ok(self.max_value_size.min(memory).min(batch))
+    }
+
     /// Возвращает bounded core limits после проверки их согласованности.
     pub fn limits(&self) -> Result<Limits> {
         Limits::new(
@@ -151,7 +253,7 @@ impl Default for Options {
             max_value_size: 64 * 1024 * 1024,
             max_batch_size: 128 * 1024 * 1024,
             max_batch_operations: 100_000,
-            memtable_size: 64 * 1024 * 1024,
+            memtable_size: 66 * 1024 * 1024,
             wal_file_size: 64 * 1024 * 1024,
             target_sst_size: 64 * 1024 * 1024,
             data_block_size: 16 * 1024,

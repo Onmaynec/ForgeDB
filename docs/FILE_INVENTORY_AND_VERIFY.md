@@ -101,7 +101,7 @@ Deep verify дополнительно открывает каждый live SSTa
 
 `VerifyOptions::verify_checksums=false` может использоваться только для диагностического разделения структурной и checksum ошибки. Это не исправляет corruption и не делает повреждённый файл допустимым.
 
-Обычный рекомендуемый режим — checksum verification enabled.
+С v1.6.0 metadata CRC всегда mandatory, а false отключает только data-block checksum в диагностическом deep verify. Обычные reads и compaction всегда проверяют CRC. Deep verify потоковый, удерживает index и один decoded block.
 
 ## Безопасность cleanup
 

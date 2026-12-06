@@ -826,20 +826,7 @@ fn read_u32(bytes: &[u8], start: usize) -> Result<u32> {
     Ok(u32::from_le_bytes(raw))
 }
 
-fn crc32c(bytes: &[u8]) -> u32 {
-    let mut state = !0_u32;
-    for byte in bytes {
-        state ^= u32::from(*byte);
-        for _ in 0..8 {
-            state = if state & 1 == 0 {
-                state >> 1
-            } else {
-                (state >> 1) ^ 0x82f6_3b78
-            };
-        }
-    }
-    !state
-}
+use forgedb_core::crc32c;
 
 #[cfg(test)]
 mod tests {

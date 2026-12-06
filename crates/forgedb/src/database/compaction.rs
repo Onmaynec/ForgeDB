@@ -12,6 +12,8 @@ struct CompactionPlan {
     target_level: usize,
     inputs: Vec<(usize, crate::version_set::TableHandle)>,
     bottommost: bool,
+    relocate: bool,
+    superseded: Vec<(usize, crate::version_set::TableHandle)>,
 }
 
 impl CompactionPlan {
@@ -27,7 +29,7 @@ impl CompactionPlan {
     }
 }
 
-impl Database {
+impl StorageEngine {
     fn compact_once(&self, start: Option<&[u8]>, end: Option<&[u8]>, force: bool) -> Result<bool> {
         self.compact_once_controlled(start, end, force, None)
     }
@@ -67,8 +69,15 @@ impl Database {
                     reason: "перед compaction требуется завершить pending flush".to_owned(),
                 });
             }
-            let Some(plan) =
-                pick_compaction(state.version.as_ref(), &self.options, start, end, force)?
+            let oldest_snapshot = self.snapshots.oldest_active_horizon()?;
+            let Some(plan) = pick_compaction(
+                state.version.as_ref(),
+                &self.options,
+                start,
+                end,
+                force,
+                oldest_snapshot,
+            )?
             else {
                 return Ok(false);
             };
@@ -80,16 +89,157 @@ impl Database {
                     observed: input_bytes,
                 });
             }
-            let oldest_snapshot = self.snapshots.oldest_active_horizon()?;
             state.flush_in_progress = true;
             (plan, oldest_snapshot)
         };
 
-        let result = self.execute_compaction(&plan, oldest_snapshot, &limits, control);
+        let result = if plan.relocate {
+            self.relocate_compaction(&plan, &limits, control)
+        } else {
+            self.execute_compaction(&plan, oldest_snapshot, &limits, control)
+        };
         if result.is_err() {
             self.clear_flush_flag()?;
         }
         result.map(|()| true)
+    }
+
+    /// Metadata-only promotion of an already ordered, non-overlapping file.
+    /// No retirement intent: the same reader, file number and bytes stay live.
+    fn relocate_compaction(
+        &self,
+        plan: &CompactionPlan,
+        limits: &Limits,
+        control: Option<&Control>,
+    ) -> Result<()> {
+        check_cancel(control)?;
+        let [(source, table)] = plan.inputs.as_slice() else {
+            return Err(Error::InternalInvariant {
+                invariant: "I-COMPACTION-RELOCATE",
+                reason: "expected one source".into(),
+            });
+        };
+        // When an entire single-key target is provably obsolete, verify the
+        // replacement bytes first, then journal the exact retired fingerprint.
+        // This is not a two-input merge: no values are copied to an output SST.
+        if !plan.superseded.is_empty() {
+            let _work = reserve(
+                self.filesystem.0.as_ref().map(|r| &r.maintenance),
+                self.options.max_compaction_bytes as usize,
+            )?;
+            charge(control, table.metadata().file_size)?;
+            let pool = self.lock_state()?.version.handle_pool();
+            let mut cursor = SstEntryCursor::open_pooled(
+                table.path(),
+                self.identity,
+                table.metadata(),
+                limits,
+                self.options.max_compaction_bytes,
+                true,
+                pool,
+                &self.filesystem,
+            )?;
+            while cursor.current().is_some() {
+                check_cancel(control)?;
+                check_merge_budget(
+                    cursor.merge_resident_bytes(),
+                    self.options.max_compaction_bytes,
+                    control,
+                )?;
+                cursor.advance()?;
+            }
+            drop(cursor);
+            let mut journal = read_journal(&self.filesystem, &self.directory, self.identity)?;
+            for (_, retired) in &plan.superseded {
+                charge(control, retired.metadata().file_size)?;
+                let proof = fingerprint(
+                    &self.filesystem,
+                    retired.path(),
+                    retired.metadata().file_size,
+                )?
+                .ok_or_else(|| Error::corruption("compaction retirement", "live input missing"))?;
+                if journal
+                    .get(&retired.metadata().file_number)
+                    .is_some_and(|old| *old != proof)
+                {
+                    return Err(Error::corruption(
+                        "compaction retirement",
+                        "input fingerprint changed",
+                    ));
+                }
+                journal.insert(retired.metadata().file_number, proof);
+            }
+            check_cancel(control)?;
+            write_journal(&self.filesystem, &self.directory, self.identity, &journal)?;
+        }
+        #[cfg(test)]
+        if let Some(control) = control {
+            control.test_before_install()?;
+        }
+        let mut state = self.lock_state()?;
+        ensure_writer_healthy(&state)?;
+        validate_compaction_inputs(&state, plan)?;
+        let number = table.metadata().file_number;
+        let removed = plan
+            .superseded
+            .iter()
+            .map(|(level, file)| (*level, file.metadata().file_number))
+            .collect::<Vec<_>>();
+        let version =
+            state
+                .version
+                .with_relocation(*source, plan.target_level, number, &removed, limits)?;
+        let mut edit = VersionEdit {
+            last_sequence: Some(state.last_sequence),
+            ..VersionEdit::default()
+        };
+        if *source == 0 {
+            edit.deleted_files.push(number);
+        } else {
+            edit.deleted_level_files
+                .push(forgedb_manifest::LevelFileRef::new(*source as u32, number)?);
+        }
+        for (level, file) in &removed {
+            edit.deleted_level_files
+                .push(forgedb_manifest::LevelFileRef::new(*level as u32, *file)?);
+        }
+        edit.added_level_files
+            .push(forgedb_manifest::LevelFileMeta::new(
+                plan.target_level as u32,
+                table.metadata().clone(),
+                limits,
+            )?);
+        check_cancel(control)?;
+        append_manifest_edit(&mut state, &edit, limits)?;
+        state
+            .retired_sstables
+            .extend(
+                plan.superseded
+                    .iter()
+                    .map(|(_, table)| crate::obsolete::RetiredSstable {
+                        file_number: table.metadata().file_number,
+                        reader: table.reader_weak(),
+                    }),
+            );
+        let stats = &mut state.maintenance_stats;
+        stats.compactions = stats.compactions.saturating_add(1);
+        if !plan.superseded.is_empty() {
+            stats.replacement_verify_bytes = stats
+                .replacement_verify_bytes
+                .saturating_add(table.metadata().file_size);
+        }
+        stats.promoted_bytes = stats
+            .promoted_bytes
+            .saturating_add(table.metadata().file_size);
+        stats.retirement_fingerprint_bytes = plan
+            .superseded
+            .iter()
+            .fold(stats.retirement_fingerprint_bytes, |sum, (_, file)| {
+                sum.saturating_add(file.metadata().file_size)
+            });
+        state.version = Arc::new(version);
+        state.flush_in_progress = false;
+        Ok(())
     }
 
     fn execute_compaction(
@@ -116,7 +266,7 @@ impl Database {
                 table.metadata(),
                 limits,
                 self.options.max_compaction_bytes,
-                self.options.verify_checksums,
+                true,
                 Arc::clone(&pool),
                 &filesystem,
             )?;
@@ -294,6 +444,25 @@ impl Database {
                         reader: table.reader_weak(),
                     }),
             );
+        let stats = &mut state.maintenance_stats;
+        stats.compactions = stats.compactions.saturating_add(1);
+        stats.compaction_input_bytes = plan
+            .inputs
+            .iter()
+            .fold(stats.compaction_input_bytes, |sum, (_, file)| {
+                sum.saturating_add(file.metadata().file_size)
+            });
+        stats.retirement_fingerprint_bytes = plan
+            .inputs
+            .iter()
+            .fold(stats.retirement_fingerprint_bytes, |sum, (_, file)| {
+                sum.saturating_add(file.metadata().file_size)
+            });
+        stats.compaction_output_bytes = outputs
+            .iter()
+            .fold(stats.compaction_output_bytes, |sum, (meta, _)| {
+                sum.saturating_add(meta.file_size)
+            });
         state.version = Arc::new(next_version);
         state.flush_in_progress = false;
         Ok(())
@@ -383,6 +552,7 @@ fn pick_compaction(
     start: Option<&[u8]>,
     end: Option<&[u8]>,
     force: bool,
+    oldest_snapshot: Option<u64>,
 ) -> Result<Option<CompactionPlan>> {
     if version.level_count() < 2 {
         return Err(Error::InternalInvariant {
@@ -391,21 +561,24 @@ fn pick_compaction(
         });
     }
 
+    let mut blocked: Option<u64> = None;
     let l0 = version.level_files(0)?;
-    if (force
-        && l0
+    let l0_pressure = force || l0.len() >= options.l0_compaction_trigger;
+    if l0_pressure {
+        let mut visited = std::collections::BTreeSet::new();
+        // Iterate oldest first. A full overlap component may exceed the cap.
+        // Fall back to its oldest file only: leaving newer L0 files in place
+        // does not change read precedence (L0 remains newer than L1).
+        for seed in l0
             .iter()
-            .any(|file| table_intersects(file.metadata(), start, end)))
-        || (!force && l0.len() >= options.l0_compaction_trigger)
-    {
-        let seed = l0
-            .iter()
-            .find(|file| table_intersects(file.metadata(), start, end))
-            .cloned();
-        if let Some(seed) = seed {
-            let mut selected = vec![seed];
-            let mut smallest = selected[0].metadata().smallest_user_key.clone();
-            let mut largest = selected[0].metadata().largest_user_key.clone();
+            .filter(|file| table_intersects(file.metadata(), start, end))
+        {
+            if visited.contains(&seed.metadata().file_number) {
+                continue;
+            }
+            let mut selected = vec![seed.clone()];
+            let mut smallest = seed.metadata().smallest_user_key.clone();
+            let mut largest = seed.metadata().largest_user_key.clone();
             loop {
                 let before = selected.len();
                 for candidate in l0 {
@@ -414,8 +587,8 @@ fn pick_compaction(
                     }) {
                         continue;
                     }
-                    if candidate.metadata().smallest_user_key.as_slice() <= largest.as_slice()
-                        && smallest.as_slice() <= candidate.metadata().largest_user_key.as_slice()
+                    if candidate.metadata().smallest_user_key <= largest
+                        && smallest <= candidate.metadata().largest_user_key
                     {
                         smallest = smallest.min(candidate.metadata().smallest_user_key.clone());
                         largest = largest.max(candidate.metadata().largest_user_key.clone());
@@ -426,56 +599,138 @@ fn pick_compaction(
                     break;
                 }
             }
+            visited.extend(selected.iter().map(|file| file.metadata().file_number));
             selected.sort_by_key(|file| file.metadata().file_number);
+            let oldest = selected[0].clone();
             let mut inputs = selected
                 .into_iter()
-                .map(|file| (0_usize, file))
+                .map(|file| (0, file))
                 .collect::<Vec<_>>();
-            for file in version.overlapping_files(1, &smallest, &largest)? {
-                inputs.push((1, file));
-            }
-            return Ok(Some(CompactionPlan {
+            inputs.extend(
+                version
+                    .overlapping_files(1, &smallest, &largest)?
+                    .into_iter()
+                    .map(|file| (1, file)),
+            );
+            let bottommost = plan_bottommost(version, 1, &inputs)?;
+            let mut plan = CompactionPlan {
                 target_level: 1,
                 inputs,
-                bottommost: is_bottommost(version, 1, &smallest, &largest)?,
-            }));
+                bottommost,
+                relocate: false,
+                superseded: Vec::new(),
+            };
+            if plan.inputs.len() == 1 && plan.input_bytes()? > options.max_compaction_bytes / 2 {
+                plan.relocate = true;
+            }
+            let bytes = plan.input_bytes()?;
+            if bytes <= options.max_compaction_bytes {
+                return Ok(Some(plan));
+            }
+            let partial = single_seed_plan(
+                version,
+                0,
+                oldest,
+                true,
+                options.max_compaction_bytes,
+                oldest_snapshot,
+            )?;
+            let bytes = partial.input_bytes()?;
+            if bytes <= options.max_compaction_bytes {
+                return Ok(Some(partial));
+            }
+            blocked = Some(blocked.map_or(bytes, |old| old.min(bytes)));
         }
     }
 
+    // When L0 cannot fit, try clearing a path by pushing its overlapping
+    // lower-level tables down first, even below their normal size trigger.
+    // Every successful relocation moves strictly downward; no retry loop.
     for level in 1..version.level_count().saturating_sub(1) {
-        let files = version.level_files(level)?;
-        if files.is_empty() {
+        let pressure = version.level_size(level)? >= level_target_size(options, level)?;
+        if !force && !pressure && blocked.is_none() {
             continue;
         }
-        let score_triggered = version.level_size(level)? >= level_target_size(options, level)?;
-        if !force && !score_triggered {
-            continue;
-        }
-        let Some(seed) = files
+        let clear_path = blocked.is_some();
+        for seed in version
+            .level_files(level)?
             .iter()
-            .find(|file| table_intersects(file.metadata(), start, end))
-            .cloned()
-        else {
-            continue;
-        };
-        let smallest = seed.metadata().smallest_user_key.clone();
-        let largest = seed.metadata().largest_user_key.clone();
-        let target_level = level.checked_add(1).ok_or(Error::ResourceLimit {
-            resource: "lsm_level",
-            limit: u64::MAX,
-            observed: u64::MAX,
-        })?;
-        let mut inputs = vec![(level, seed)];
-        for file in version.overlapping_files(target_level, &smallest, &largest)? {
-            inputs.push((target_level, file));
+            .filter(|file| clear_path || table_intersects(file.metadata(), start, end))
+        {
+            let plan = single_seed_plan(
+                version,
+                level,
+                seed.clone(),
+                clear_path,
+                options.max_compaction_bytes,
+                oldest_snapshot,
+            )?;
+            let bytes = plan.input_bytes()?;
+            if bytes <= options.max_compaction_bytes {
+                return Ok(Some(plan));
+            }
+            blocked = Some(blocked.map_or(bytes, |old| old.min(bytes)));
         }
-        return Ok(Some(CompactionPlan {
-            target_level,
-            inputs,
-            bottommost: is_bottommost(version, target_level, &smallest, &largest)?,
-        }));
+    }
+    if let Some(observed) = blocked {
+        return Err(Error::ResourceLimit {
+            resource: "compaction_input_bytes",
+            limit: options.max_compaction_bytes,
+            observed,
+        });
     }
     Ok(None)
+}
+
+fn single_seed_plan(
+    version: &VersionSet,
+    level: usize,
+    seed: crate::version_set::TableHandle,
+    pressure: bool,
+    budget: u64,
+    oldest_snapshot: Option<u64>,
+) -> Result<CompactionPlan> {
+    let target_level = level + 1;
+    let smallest = seed.metadata().smallest_user_key.clone();
+    let largest = seed.metadata().largest_user_key.clone();
+    let mut inputs = vec![(level, seed)];
+    inputs.extend(
+        version
+            .overlapping_files(target_level, &smallest, &largest)?
+            .into_iter()
+            .map(|file| (target_level, file)),
+    );
+    // A trivial move leaves every MVCC version and tombstone intact.
+    let bottommost = plan_bottommost(version, target_level, &inputs)?;
+    let relocate = inputs.len() == 1 && (pressure || inputs[0].1.metadata().file_size > budget / 2);
+    let mut plan = CompactionPlan {
+        target_level,
+        relocate,
+        inputs,
+        bottommost,
+        superseded: Vec::new(),
+    };
+    // Two physical files may exceed the merge cap. If the source and the
+    // target contain precisely the same single user key and ALL snapshots
+    // already see the source, the target cannot supply a visible version.
+    // Preserve the full source including tombstones, retire only the target.
+    if plan.input_bytes()? > budget && plan.inputs.len() == 2 && smallest == largest {
+        let newer = plan.inputs[0].1.metadata();
+        let older = plan.inputs[1].1.metadata();
+        if older.smallest_user_key == smallest
+            && older.largest_user_key == largest
+            && older.largest_sequence < newer.smallest_sequence
+            && oldest_snapshot.is_none_or(|snapshot| snapshot >= newer.smallest_sequence.get())
+        {
+            plan.superseded
+                .push(plan.inputs.pop().ok_or(Error::InternalInvariant {
+                    invariant: "I-COMPACTION-SUPERSEDE",
+                    reason: "missing target input".into(),
+                })?);
+            plan.relocate = true;
+        }
+    }
+    Ok(plan)
 }
 
 fn level_target_size(options: &Options, level: usize) -> Result<u64> {
@@ -496,6 +751,24 @@ fn level_target_size(options: &Options, level: usize) -> Result<u64> {
             })?;
     }
     Ok(target)
+}
+
+fn plan_bottommost(
+    version: &VersionSet,
+    target: usize,
+    inputs: &[(usize, crate::version_set::TableHandle)],
+) -> Result<bool> {
+    let smallest = inputs
+        .iter()
+        .map(|(_, file)| file.metadata().smallest_user_key.as_slice())
+        .min()
+        .ok_or_else(|| Error::corruption("compaction plan", "empty inputs"))?;
+    let largest = inputs
+        .iter()
+        .map(|(_, file)| file.metadata().largest_user_key.as_slice())
+        .max()
+        .ok_or_else(|| Error::corruption("compaction plan", "empty inputs"))?;
+    is_bottommost(version, target, smallest, largest)
 }
 
 fn is_bottommost(
@@ -703,7 +976,7 @@ fn estimated_entry_bytes(entry: &forgedb_sstable::TableEntry) -> Result<u64> {
 }
 
 fn validate_compaction_inputs(state: &DatabaseState, plan: &CompactionPlan) -> Result<()> {
-    for (level, expected) in &plan.inputs {
+    for (level, expected) in plan.inputs.iter().chain(&plan.superseded) {
         let still_live = state
             .version
             .level_files(*level)?

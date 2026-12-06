@@ -39,7 +39,7 @@ pub use archive::{
 pub use column_families::{ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo};
 pub use database::{
     BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,
-    StreamingDatabase as Database,
+    MaintenanceStats, StreamingDatabase as Database,
 };
 pub use forgedb_core::{
     BatchOperation, ColumnFamilyId, DatabaseId, Error, InternalKey, InternalKeyCodec,
@@ -49,7 +49,7 @@ pub use forgedb_sstable::{CacheStats, TableHandleStats};
 pub use inventory::FileInventory;
 pub use iterator::DbIterator;
 pub use obsolete::{CleanupReport, GcPlan};
-pub use options::Options;
+pub use options::{Options, TuningProfile};
 pub use read_options::ReadOptions;
 pub use recovery_plan::{RecoveryDiagnostics, RecoveryPlan, WalDiagnostics};
 pub use resources::{BudgetStats, ResourceGovernor, ResourceLimits, ResourceStats};

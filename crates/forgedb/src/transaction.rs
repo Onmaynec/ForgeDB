@@ -50,6 +50,7 @@ pub struct Transaction {
     read_set: BTreeSet<Vec<u8>>,
     read_set_bytes: usize,
     write_batch: WriteBatch,
+    latest_writes: BTreeMap<Vec<u8>, usize>,
     state: TransactionState,
     max_tracked_reads: usize,
     max_tracked_bytes: usize,
@@ -78,6 +79,7 @@ impl Transaction {
             read_set: BTreeSet::new(),
             read_set_bytes: 0,
             write_batch,
+            latest_writes: BTreeMap::new(),
             state: TransactionState::Active,
             max_tracked_reads,
             max_tracked_bytes,
@@ -159,18 +161,20 @@ impl Transaction {
             return Ok(Vec::new());
         }
 
-        // Last operation wins; retain references rather than copying all mutations.
-        let mut overlay = BTreeMap::<&[u8], Option<&[u8]>>::new();
-        for operation in self.write_batch.operations() {
-            let (key, value) = match operation {
-                BatchOperation::Put { key, value, .. } => (key.as_slice(), Some(value.as_slice())),
-                BatchOperation::Delete { key, .. } => (key.as_slice(), None),
-            };
-            if owned.contains(key) {
-                overlay.insert(key, value);
-            }
-        }
-        let mut pending: Vec<_> = overlay.into_iter().collect();
+        // The index owns each distinct key once, never a second value copy.
+        // Batch indices preserve the original WAL mutation order.
+        let mut pending: Vec<_> = self
+            .latest_writes
+            .iter()
+            .filter(|(key, _)| owned.contains(key))
+            .map(|(key, &index)| {
+                let value = match &self.write_batch.operations()[index] {
+                    BatchOperation::Put { value, .. } => Some(value.as_slice()),
+                    BatchOperation::Delete { .. } => None,
+                };
+                (key.as_slice(), value)
+            })
+            .collect();
         if reverse {
             pending.reverse();
         }
@@ -277,6 +281,13 @@ impl Transaction {
         self.ensure_active()?;
         let index = self.savepoint_index(token)?;
         self.write_batch.truncate(self.savepoints[index].1)?;
+        self.latest_writes.clear();
+        for (index, operation) in self.write_batch.operations().iter().enumerate() {
+            let key = match operation {
+                BatchOperation::Put { key, .. } | BatchOperation::Delete { key, .. } => key,
+            };
+            self.latest_writes.insert(key.clone(), index);
+        }
         self.savepoints.truncate(index + 1);
         Ok(())
     }
@@ -342,13 +353,19 @@ impl Transaction {
     /// Буферизует Put. Mutation не становится видимой другим readers до commit.
     pub fn put(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) -> Result<()> {
         self.ensure_active()?;
-        self.write_batch.put(key, value)
+        let key = key.as_ref();
+        self.write_batch.put(key, value)?;
+        self.index_write(key);
+        Ok(())
     }
 
     /// Буферизует Delete tombstone.
     pub fn delete(&mut self, key: impl AsRef<[u8]>) -> Result<()> {
         self.ensure_active()?;
-        self.write_batch.delete(key)
+        let key = key.as_ref();
+        self.write_batch.delete(key)?;
+        self.index_write(key);
+        Ok(())
     }
 
     /// Validates conflicts according to the isolation mode, then atomically commits the batch.
@@ -411,28 +428,28 @@ impl Transaction {
 
     fn clear_buffers(&mut self) {
         self.write_batch = WriteBatch::new();
+        self.latest_writes.clear();
         self.read_set.clear();
         self.read_set_bytes = 0;
         self.savepoints.clear();
         self.snapshot.take();
     }
 
+    fn index_write(&mut self, key: &[u8]) {
+        let index = self.write_batch.len() - 1;
+        if let Some(previous) = self.latest_writes.get_mut(key) {
+            *previous = index;
+        } else {
+            self.latest_writes.insert(key.to_vec(), index);
+        }
+    }
+
     fn own_write(&self, key: &[u8]) -> Option<Option<Vec<u8>>> {
-        self.write_batch
-            .operations()
-            .iter()
-            .rev()
-            .find_map(|operation| match operation {
-                BatchOperation::Put {
-                    key: operation_key,
-                    value,
-                    ..
-                } if operation_key.as_slice() == key => Some(Some(value.clone())),
-                BatchOperation::Delete {
-                    key: operation_key, ..
-                } if operation_key.as_slice() == key => Some(None),
-                _ => None,
-            })
+        let index = *self.latest_writes.get(key)?;
+        Some(match &self.write_batch.operations()[index] {
+            BatchOperation::Put { value, .. } => Some(value.clone()),
+            BatchOperation::Delete { .. } => None,
+        })
     }
 
     fn ensure_active(&self) -> Result<()> {
