@@ -613,6 +613,15 @@ impl StreamingDatabase {
         self.inner.close()
     }
 
+    /// Группа удерживает корневой LOCK независимо от close default-базы.
+    pub(crate) fn catalog_lock_lease(&self) -> Result<Arc<ManagedLock>> {
+        self.inner.lock_state()?.read_lock_lease()
+    }
+
+    pub(crate) fn ensure_catalog_open(&self) -> Result<()> {
+        self.inner.ensure_open()
+    }
+
     /// Возвращает persisted UUID базы.
     #[must_use]
     pub fn identity(&self) -> DatabaseId {

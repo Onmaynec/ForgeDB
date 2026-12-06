@@ -8,7 +8,7 @@ ForgeDB — локальное key-value хранилище с собствен�
 зависимостей. Приоритеты проекта — корректность, восстановление после сбоя,
 явные ресурсные ограничения и совместимость форматов данных.
 
-> Ветка develop: подготовка v1.5.0. Стабильный выпуск v1.4.0 доступен для Windows и Linux. ForgeDB
+> Ветка develop: подготовка v1.5.0. Стабильный выпуск v1.4.1 доступен для Windows и Linux. ForgeDB
 > не является сетевым SQL-сервером; шифрование, репликация и атомарные
 > операции между Column Families не реализованы.
 
@@ -19,7 +19,7 @@ ForgeDB — локальное key-value хранилище с собствен�
 Ветка develop: согласованные логические MVCC-снимки, онлайн-архив из Rust API, read-only проверка и staged restore.
 Следующие этапы: Serializable transactions, transactional range/prefix/reverse scans, savepoints и расширение FQL.
 
-Stable download по-прежнему v1.4.0; тег v1.5.0 ещё не опубликован.
+Stable download: v1.4.1; тег v1.5.0 ещё не опубликован.
 
 ## Что работает
 
@@ -74,13 +74,13 @@ fn main() -> forgedb::Result<()> {
 ## Быстрый запуск на Windows
 
 Rust устанавливать не требуется. Скачайте архив
-`forgedb-v1.4.0-windows-x86_64.zip` и соответствующий `.sha256`
-из [релиза v1.4.0](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.4.0).
+`forgedb-v1.4.1-windows-x86_64.zip` и соответствующий `.sha256`
+из [релиза v1.4.1](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.4.1).
 После [проверки контрольной суммы](docs/QUICKSTART.md) откройте PowerShell
 в каталоге с архивом:
 
 ```powershell
-Expand-Archive .\forgedb-v1.4.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
+Expand-Archive .\forgedb-v1.4.1-windows-x86_64.zip -DestinationPath .\forgedb-cli
 Set-Location .\forgedb-cli
 .\forgedb.exe put .\data hello world --sync
 .\forgedb.exe get .\data hello
@@ -89,12 +89,12 @@ Set-Location .\forgedb-cli
 
 ## Linux
 
-Скачайте архив `forgedb-v1.4.0-linux-x86_64.tar.gz` и его `.sha256`
+Скачайте архив `forgedb-v1.4.1-linux-x86_64.tar.gz` и его `.sha256`
 из того же релиза. Выполните в каталоге загрузок:
 
 ```sh
-sha256sum -c forgedb-v1.4.0-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.4.0-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.4.1-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.4.1-linux-x86_64.tar.gz
 ./forgedb put ./data hello world --sync
 ./forgedb get ./data hello
 ./forgedb doctor ./data --deep
@@ -113,7 +113,7 @@ tar -xzf forgedb-v1.4.0-linux-x86_64.tar.gz
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.4.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.4.1" }
 ```
 
 ```rust
@@ -176,7 +176,7 @@ forgedb doctor ./restored-data --deep
 Экспорт сохраняет видимые бинарные ключи и значения действующих семей,
 с контрольной суммой CRC32C. Восстановление разрешено только в новый
 каталог. Имена семей сохраняются, числовые ID могут измениться.
-В опубликованном v1.4.0 для согласованного снимка нескольких семей
+В опубликованном v1.4.1 для согласованного снимка нескольких семей
 остановите запись приложения перед экспортом. В develop (v1.5.0)
 `export_archive` использует согласованный MVCC-срез из открытого Rust
 handle; `forgedb archive-verify ./backup.fdbk` проверяет файл без БД.
@@ -192,6 +192,7 @@ handle; `forgedb archive-verify ./backup.fdbk` проверяет файл бе�
 
 | Версия | Направление |
 |---|---|
+| [v1.4.1](docs/releases/V1.4.1.md) | Critical Reliability Patch — MVCC, каталог и диагностика |
 | [v1.4.0](docs/releases/V1.4.0.md) | Performance Engine II — group commit, MultiGet, параллельное чтение |
 | [v1.3.0](docs/releases/V1.3.0.md) | Background Engine — ограниченная фоновая очередь и потоковая compaction |
 | [v1.2.0](docs/releases/V1.2.0.md) | Durability & Recovery — retirement journal, checkpoint и проверки WAL |

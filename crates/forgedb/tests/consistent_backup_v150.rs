@@ -265,3 +265,41 @@ fn concurrent_export_never_overwrites_a_published_archive() -> Result<()> {
     assert_eq!(verify_archive(&archive, Limits::default())?.entries, 1);
     families.close()
 }
+
+#[test]
+fn older_empty_snapshot_does_not_invalidate_later_archive_after_compaction() -> Result<()> {
+    let dir = Directory::new()?;
+    let families = ColumnFamilies::open(dir.0.join("source"), Options::default())?;
+    let named = families.create("named")?;
+    let default = ColumnFamilyId::DEFAULT;
+    let empty = families.snapshot_all()?;
+    for id in [default, named] {
+        families.put(id, b"record", b"before", WriteOptions::sync())?;
+        families.flush(id)?;
+    }
+    let snapshot = families.snapshot_all()?;
+    for id in [default, named] {
+        families.put(id, b"record", b"after", WriteOptions::sync())?;
+        families.flush(id)?;
+        families.compact_range(id, None, None)?;
+        assert_eq!(empty.get(id, b"record")?, None);
+        assert_eq!(snapshot.get(id, b"record")?, Some(b"before".to_vec()));
+    }
+    let archive = dir.0.join("snapshot.fdbk");
+    let restored = dir.0.join("restored");
+    let report = export_snapshot(&snapshot, &archive)?;
+    assert_eq!(report.entries, 2);
+    assert_eq!(verify_archive(&archive, Limits::default())?, report);
+    assert_eq!(
+        restore_archive(&archive, &restored, Options::default())?,
+        report
+    );
+    let copy = ColumnFamilies::open(&restored, Options::default())?;
+    for id in [default, named] {
+        assert_eq!(copy.get(id, b"record")?, Some(b"before".to_vec()));
+    }
+    copy.close()?;
+    drop(snapshot);
+    drop(empty);
+    families.close()
+}
