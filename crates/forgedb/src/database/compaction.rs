@@ -80,7 +80,7 @@ impl Database {
                     observed: input_bytes,
                 });
             }
-            let oldest_snapshot = self.snapshots.oldest_active_sequence()?;
+            let oldest_snapshot = self.snapshots.oldest_active_horizon()?;
             state.flush_in_progress = true;
             (plan, oldest_snapshot)
         };
@@ -95,7 +95,7 @@ impl Database {
     fn execute_compaction(
         &self,
         plan: &CompactionPlan,
-        oldest_snapshot: Option<SequenceNumber>,
+        oldest_snapshot: Option<u64>,
         limits: &Limits,
         control: Option<&Control>,
     ) -> Result<()> {
@@ -538,15 +538,15 @@ fn charge(control: Option<&Control>, bytes: u64) -> Result<()> {
 /// only if every active snapshot sees it.
 struct Retention {
     keep_more: bool,
-    oldest: Option<SequenceNumber>,
+    oldest: Option<u64>,
 }
 
 impl Retention {
-    fn new(key: &InternalKey, oldest: Option<SequenceNumber>, bottommost: bool) -> Self {
+    fn new(key: &InternalKey, oldest: Option<u64>, bottommost: bool) -> Self {
         Self {
             keep_more: !(bottommost
                 && key.value_type() == ValueType::Deletion
-                && oldest.is_none_or(|snapshot| key.sequence() <= snapshot)),
+                && oldest.is_none_or(|snapshot| key.sequence().get() <= snapshot)),
             oldest,
         }
     }
@@ -555,7 +555,7 @@ impl Retention {
         let retain = self.keep_more;
         if self
             .oldest
-            .is_none_or(|snapshot| key.sequence() <= snapshot)
+            .is_none_or(|snapshot| key.sequence().get() <= snapshot)
         {
             self.keep_more = false;
         }
@@ -568,7 +568,7 @@ impl Retention {
 /// reserves and builds one output at a time; only output metadata survives.
 fn merge_chunks(
     cursors: &mut [SstEntryCursor],
-    oldest_snapshot: Option<SequenceNumber>,
+    oldest_snapshot: Option<u64>,
     bottommost: bool,
     target: u64,
     budget: u64,
@@ -754,8 +754,7 @@ mod compaction_tests {
             entry(b"k", 5, forgedb_core::ValueType::Value)?,
             entry(b"k", 2, forgedb_core::ValueType::Value)?,
         ];
-        let mut retention =
-            Retention::new(&group[0].internal_key, Some(SequenceNumber::new(7)?), false);
+        let mut retention = Retention::new(&group[0].internal_key, Some(7), false);
         let sequences = group
             .iter()
             .filter(|entry| retention.keep(&entry.internal_key))
@@ -787,8 +786,11 @@ mod compaction_tests {
             entry(b"a", 2, ValueType::Value)?,
             entry(b"a", 1, ValueType::Value)?,
         ];
-        let mut retention =
-            Retention::new(&entries[0].internal_key, Some(SequenceNumber::FIRST), false);
+        let mut retention = Retention::new(
+            &entries[0].internal_key,
+            Some(SequenceNumber::FIRST.get()),
+            false,
+        );
         assert!(
             entries
                 .iter()

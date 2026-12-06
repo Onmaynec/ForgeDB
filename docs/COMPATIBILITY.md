@@ -97,3 +97,11 @@ Persisted integers имеют фиксированную ширину и little-
 Начиная с v1.0.0, breaking public API требует SemVer major и migration notes. Релизы minor/patch сохраняют документированные stable API guarantees. Для использования crate через Git tag, а не crates.io, см. [QUICKSTART.md](QUICKSTART.md) и Issue #27.
 
 В v1.4.0 совместимый grouped WAL frame и SST после background flush проверяются старым CLI; Bloom V1 encoding сохраняется при построении по distinct user keys.
+
+
+### v1.4.1
+
+Патч не изменяет WAL V1, SSTable V1, MANIFEST V1/V2, CF_REGISTRY V1 или LOGICAL_ARCHIVE V1.
+Корректные базы v1.4.0 читаются без миграции. Неоднозначный каталог без REGISTRY
+при наличии артефактов families теперь отклоняется вместо молчаливого сброса.
+Сохраняются существующие публичные сигнатуры; добавлен `ColumnFamilies::verify`.

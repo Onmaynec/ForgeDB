@@ -1,6 +1,6 @@
 <img src="docs/assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.4.0 — Performance Engine II** · встраиваемый движок хранения данных на Rust.
+**v1.4.1 — Critical Reliability Patch** · встраиваемый движок хранения данных на Rust.
 
 ForgeDB — локальное key-value хранилище с собственной LSM-структурой,
 журналом записи и многоверсионным чтением (MVCC). Библиотека не использует
@@ -31,6 +31,15 @@ ForgeDB — локальное key-value хранилище с собствен�
   экспорт и восстановление в новый каталог.
 - Добровольное подключение общего Resource Governor, фонового обслуживания
   и групповой фиксации WAL.
+
+## Critical Reliability Patch — v1.4.1
+
+Исправлены удержание MVCC-версий при активном пустом снимке, стабильность
+абсолютного пути базы, жизненный цикл корневого LOCK группы Column Families,
+обнаружение отсутствующего реестра и проверка всех зарегистрированных families
+командой `doctor`. Форматы хранения и ранее существующие API сохранены.
+
+[Описание исправлений и ограничения](docs/releases/V1.4.1.md).
 
 ## Performance Engine II — v1.4.0
 
@@ -65,13 +74,13 @@ fn main() -> forgedb::Result<()> {
 ## Быстрый запуск на Windows
 
 Rust устанавливать не требуется. Скачайте архив
-`forgedb-v1.4.0-windows-x86_64.zip` и соответствующий `.sha256`
-из [релиза v1.4.0](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.4.0).
+`forgedb-v1.4.1-windows-x86_64.zip` и соответствующий `.sha256`
+из [релиза v1.4.1](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.4.1).
 После [проверки контрольной суммы](docs/QUICKSTART.md) откройте PowerShell
 в каталоге с архивом:
 
 ```powershell
-Expand-Archive .\forgedb-v1.4.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
+Expand-Archive .\forgedb-v1.4.1-windows-x86_64.zip -DestinationPath .\forgedb-cli
 Set-Location .\forgedb-cli
 .\forgedb.exe put .\data hello world --sync
 .\forgedb.exe get .\data hello
@@ -80,12 +89,12 @@ Set-Location .\forgedb-cli
 
 ## Linux
 
-Скачайте архив `forgedb-v1.4.0-linux-x86_64.tar.gz` и его `.sha256`
+Скачайте архив `forgedb-v1.4.1-linux-x86_64.tar.gz` и его `.sha256`
 из того же релиза. Выполните в каталоге загрузок:
 
 ```sh
-sha256sum -c forgedb-v1.4.0-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.4.0-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.4.1-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.4.1-linux-x86_64.tar.gz
 ./forgedb put ./data hello world --sync
 ./forgedb get ./data hello
 ./forgedb doctor ./data --deep
@@ -104,7 +113,7 @@ tar -xzf forgedb-v1.4.0-linux-x86_64.tar.gz
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.4.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.4.1" }
 ```
 
 ```rust
@@ -180,6 +189,7 @@ forgedb doctor ./restored-data --deep
 
 | Версия | Направление |
 |---|---|
+| [v1.4.1](docs/releases/V1.4.1.md) | Critical Reliability Patch — исправления сохранности и диагностики |
 | [v1.4.0](docs/releases/V1.4.0.md) | Performance Engine II — group commit, MultiGet, параллельное чтение |
 | [v1.3.0](docs/releases/V1.3.0.md) | Background Engine — ограниченная фоновая очередь и потоковая compaction |
 | [v1.2.0](docs/releases/V1.2.0.md) | Durability & Recovery — retirement journal, checkpoint и проверки WAL |

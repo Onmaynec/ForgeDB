@@ -94,12 +94,18 @@ impl SnapshotRegistry {
         })
     }
 
-    pub(crate) fn oldest_active_sequence(&self) -> Result<Option<SequenceNumber>> {
+    /// Горизонт удержания: Some(0) — активный снимок пустой базы,
+    /// None — снимков нет. Не смешивать эти состояния при compaction.
+    pub(crate) fn oldest_active_horizon(&self) -> Result<Option<u64>> {
         let active = self.active.lock().map_err(|_| Error::InternalInvariant {
             invariant: "I-SNAPSHOT-REGISTRY-MUTEX",
             reason: "mutex registry snapshots poisoned".to_owned(),
         })?;
-        match active.keys().next().copied() {
+        Ok(active.keys().next().copied())
+    }
+
+    pub(crate) fn oldest_active_sequence(&self) -> Result<Option<SequenceNumber>> {
+        match self.oldest_active_horizon()? {
             None | Some(0) => Ok(None),
             Some(value) => SequenceNumber::new(value).map(Some),
         }
