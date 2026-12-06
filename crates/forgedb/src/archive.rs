@@ -24,32 +24,8 @@ const ARCHIVE_END: u8 = 255;
 const MAX_ARCHIVE_FAMILIES: u32 = 1025;
 const MAX_FAMILY_NAME_BYTES: usize = 64;
 
-const fn crc32c_table() -> [u32; 256] {
-    let mut table = [0_u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut value = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            value = if value & 1 != 0 {
-                (value >> 1) ^ 0x82f6_3b78
-            } else {
-                value >> 1
-            };
-            bit += 1;
-        }
-        table[i] = value;
-        i += 1;
-    }
-    table
-}
-const CRC32C_TABLE: [u32; 256] = crc32c_table();
-
 fn update_crc(crc: &mut u32, bytes: &[u8]) {
-    for &byte in bytes {
-        let index = ((*crc as u8) ^ byte) as usize;
-        *crc = CRC32C_TABLE[index] ^ (*crc >> 8);
-    }
+    *crc = forgedb_core::extend_crc32c(*crc, bytes);
 }
 
 struct ArchiveWriter {

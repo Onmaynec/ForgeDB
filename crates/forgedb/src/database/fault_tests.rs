@@ -27,7 +27,7 @@ fn options() -> Options {
 }
 fn open(path: &Path, faults: Arc<Faults>) -> Result<StreamingDatabase> {
     Ok(StreamingDatabase::from_test_inner(
-        Database::open_with_filesystem(path, options(), ManagedFs(None, Some(faults)))?,
+        StorageEngine::open_with_filesystem(path, options(), ManagedFs(None, Some(faults)))?,
     ))
 }
 
@@ -218,7 +218,7 @@ fn loss_model_discards_unsynced_suffix_only() -> Result<()> {
         .open(&wal)
         .and_then(|file| file.set_len(durable_len + 7))
         .map_err(|source| Error::io("modeled_power_cut", Some(wal), source))?;
-    let db = Database::open(&dir.0, options())?;
+    let db = StorageEngine::open(&dir.0, options())?;
     assert_eq!(db.get(b"confirmed")?, Some(b"yes".to_vec()));
     assert_eq!(db.get(b"atomic-a")?, None);
     assert_eq!(db.get(b"atomic-b")?, None);
@@ -389,7 +389,7 @@ fn background_flush_failure_is_reported_and_retry_preserves_previous_wal() -> Re
     let dir = Directory::new()?;
     let faults = Arc::new(Faults::default());
     let db = StreamingDatabase::with_background(
-        Database::open_with_filesystem(
+        StorageEngine::open_with_filesystem(
             &dir.0,
             options(),
             ManagedFs(None, Some(Arc::clone(&faults))),
@@ -440,7 +440,7 @@ fn background_fatal_manifest_sync_cannot_be_cleared_by_retry() -> Result<()> {
     let dir = Directory::new()?;
     let faults = Arc::new(Faults::default());
     let db = StreamingDatabase::with_background(
-        Database::open_with_filesystem(
+        StorageEngine::open_with_filesystem(
             &dir.0,
             options(),
             ManagedFs(None, Some(Arc::clone(&faults))),
@@ -542,7 +542,7 @@ fn background_worker_abrupt_process_exit_at_durable_boundaries() -> Result<()> {
                 .ok_or_else(|| Error::invalid_argument(PATH, "test path missing"))?,
         );
         let faults = Arc::new(Faults::default());
-        let inner = Database::open_with_filesystem(
+        let inner = StorageEngine::open_with_filesystem(
             &path,
             opts,
             ManagedFs(None, Some(Arc::clone(&faults))),
@@ -604,5 +604,54 @@ fn background_worker_abrupt_process_exit_at_durable_boundaries() -> Result<()> {
         db.flush()?;
         db.close()?;
     }
+    Ok(())
+}
+
+#[test]
+fn failed_supersession_journal_leaves_both_inputs_live() -> Result<()> {
+    let dir = Directory::new()?;
+    let faults = Arc::new(Faults::default());
+    let opts = Options {
+        target_sst_size: 4096,
+        max_compaction_bytes: 4096,
+        l0_compaction_trigger: 2,
+        l0_slowdown_trigger: 2,
+        l0_stop_trigger: 2,
+        ..Options::default()
+    };
+    let engine = StorageEngine::open_with_filesystem(
+        &dir.0,
+        opts.clone(),
+        ManagedFs(None, Some(Arc::clone(&faults))),
+    )?;
+    engine.put(b"same", vec![1; 3000], WriteOptions::sync())?;
+    engine.flush()?;
+    engine.put(b"same", vec![2; 3000], WriteOptions::sync())?;
+    engine.flush()?;
+    assert!(engine.compact_once_controlled(None, None, false, None)?);
+    let live_before = engine.verify(VerifyOptions::deep())?.live_sstables;
+    assert_eq!(live_before, 2);
+    faults.arm(
+        Op::Rename,
+        ".forgedb-retired",
+        0,
+        Action::Fail(ErrorKind::Other),
+    );
+    assert!(
+        engine
+            .compact_once_controlled(None, None, true, None)
+            .is_err()
+    );
+    assert_eq!(
+        engine.verify(VerifyOptions::deep())?.live_sstables,
+        live_before
+    );
+    assert_eq!(engine.get(b"same")?, Some(vec![2; 3000]));
+    engine.close()?;
+    drop(engine);
+    let engine = StorageEngine::open_with_filesystem(&dir.0, opts, ManagedFs(None, Some(faults)))?;
+    assert_eq!(engine.get(b"same")?, Some(vec![2; 3000]));
+    assert!(engine.compact_once_controlled(None, None, true, None)?);
+    assert_eq!(engine.verify(VerifyOptions::deep())?.live_sstables, 1);
     Ok(())
 }

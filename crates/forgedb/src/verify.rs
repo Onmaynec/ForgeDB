@@ -1,15 +1,15 @@
 use forgedb_core::{DatabaseId, Error, Limits, Result, SequenceNumber};
 
 use crate::inventory::FileInventory;
-use crate::table_scan;
 use crate::version_set::VersionSet;
+use crate::{entry_cursor::EntryCursor, sst_entry_cursor::SstEntryCursor};
 
 /// Режим проверки открытой базы.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifyOptions {
     /// Читать и декодировать каждый live SSTable block.
     pub deep: bool,
-    /// Проверять CRC32C persisted blocks.
+    /// Verify CRC32C of data blocks. Metadata CRC is always mandatory.
     pub verify_checksums: bool,
 }
 
@@ -74,28 +74,24 @@ pub(crate) fn verify_version(
                 version.filesystem().0.as_ref().map(|r| &r.maintenance),
                 usize::try_from(max_file_size).unwrap_or(usize::MAX),
             )?;
-            let entries = table_scan::read_entries(
+            let mut cursor = SstEntryCursor::open_pooled(
                 table.path(),
                 identity,
                 table.metadata(),
                 limits,
                 max_file_size,
                 options.verify_checksums,
+                version.handle_pool(),
                 version.filesystem(),
             )?;
-            entries_checked = entries_checked
-                .checked_add(
-                    u64::try_from(entries.len()).map_err(|_| Error::ResourceLimit {
-                        resource: "verify_entries_checked",
-                        limit: u64::MAX,
-                        observed: u64::MAX,
-                    })?,
-                )
-                .ok_or(Error::ResourceLimit {
+            while cursor.current().is_some() {
+                entries_checked = entries_checked.checked_add(1).ok_or(Error::ResourceLimit {
                     resource: "verify_entries_checked",
                     limit: u64::MAX,
                     observed: u64::MAX,
                 })?;
+                cursor.advance()?;
+            }
         }
     }
 

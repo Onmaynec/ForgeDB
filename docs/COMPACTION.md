@@ -30,6 +30,8 @@ Picker выбирает L0 seed и расширяет L0 input до closure по
 
 Manual `compact_range(start, end)` выполняет flush и принудительно продвигает пересекающиеся files вниз до отсутствия дальнейшей eligible compaction. Bounds являются half-open `[start, end)`.
 
+При превышении input budget v1.6.0 использует безопасные fallback-планы и metadata-only promotion. Алгоритм, ограничения и метрики: [Performance & Scalability](PERFORMANCE_SCALABILITY.md).
+
 ## Merge и memory bound
 
 Inputs читаются through pooled SST cursors: один decoded block на source, heap по одному internal key на source. K-way merge обрабатывает версии одного user key и собирает один выходной chunk; готовые SST outputs публикуются вместе. `max_compaction_bytes` ограничивает physical input bytes и оценку retained cursor/index/chunk; builder, metadata, transient allocations и RSS учитываются отдельно.

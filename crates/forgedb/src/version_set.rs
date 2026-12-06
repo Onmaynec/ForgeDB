@@ -30,6 +30,10 @@ impl TableHandle {
         self.reader.path()
     }
 
+    pub(crate) fn reader(&self) -> &TableReader {
+        &self.reader
+    }
+
     pub(crate) fn reader_weak(&self) -> Weak<TableReader> {
         Arc::downgrade(&self.reader)
     }
@@ -163,6 +167,48 @@ impl VersionSet {
             _metadata_lease: metadata_lease(&self.filesystem, &reader)?,
             reader: Arc::new(reader.with_native_pool(Arc::clone(&self.handle_pool))?),
         });
+        next.validate(limits)?;
+        Ok(next)
+    }
+
+    pub(crate) fn with_relocation(
+        &self,
+        source: usize,
+        target: usize,
+        file_number: u64,
+        removed: &[(usize, u64)],
+        limits: &Limits,
+    ) -> Result<Self> {
+        let mut next = self.clone();
+        for (level, number) in removed {
+            let files = next.levels.get_mut(*level).ok_or_else(|| {
+                Error::corruption("compaction relocation", "missing retirement level")
+            })?;
+            let index = files
+                .iter()
+                .position(|file| file.metadata.file_number == *number)
+                .ok_or_else(|| {
+                    Error::corruption("compaction relocation", "missing retirement file")
+                })?;
+            files.remove(index);
+        }
+        let files = next
+            .levels
+            .get_mut(source)
+            .ok_or_else(|| Error::invalid_argument("source_level", "missing level"))?;
+        let index = files
+            .iter()
+            .position(|file| file.metadata.file_number == file_number)
+            .ok_or_else(|| Error::corruption("compaction relocation", "missing live file"))?;
+        let file = files.remove(index);
+        let target_files = next
+            .levels
+            .get_mut(target)
+            .ok_or_else(|| Error::invalid_argument("target_level", "missing level"))?;
+        let index = target_files.partition_point(|current| {
+            current.metadata.smallest_user_key < file.metadata.smallest_user_key
+        });
+        target_files.insert(index, file);
         next.validate(limits)?;
         Ok(next)
     }

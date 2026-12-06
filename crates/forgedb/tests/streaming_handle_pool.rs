@@ -57,7 +57,8 @@ fn scan_many_sst_with_capacity_one_and_reopen_preserves_order_and_bytes() -> Res
     assert_eq!(before.open_handles, 0);
 
     let mut iterator = database.scan(.., ReadOptions::default())?;
-    assert_eq!(database.table_handle_stats()?.open_handles, 0);
+    // The first data block now uses the same bounded pool as subsequent blocks.
+    assert!(database.table_handle_stats()?.open_handles <= 1);
     let mut observed = Vec::new();
     for result in iterator.by_ref() {
         let (key, value) = result?;
@@ -68,10 +69,7 @@ fn scan_many_sst_with_capacity_one_and_reopen_preserves_order_and_bytes() -> Res
     assert_eq!(observed.len(), 480);
     assert!(observed.windows(2).all(|pair| pair[0] < pair[1]));
     let stats = database.table_handle_stats()?;
-    assert!(
-        stats.misses > 0,
-        "later data blocks must use pooled handles"
-    );
+    assert!(stats.misses > 0, "data blocks must use pooled handles");
     assert!(stats.evictions > 0);
     // Последовательный проход по всем таблицам не обязан открывать один SST повторно.
     // Явно возвращаемся к первой, уже вытесненной SST, чтобы проверить reopen.

@@ -4,6 +4,15 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
+## [1.6.0] — 2026-12-06
+
+- Bounded compaction fallback, metadata-only promotion, snapshot-safe single-key supersession и полный bottommost span.
+- Range-aware memtables/SST, bounded MultiGet, transaction own-write index.
+- Default memtable 66 MiB, batch preflight, validated LowMemory/ReadHeavy/WriteHeavy profiles.
+- Unified CRC32C и SST codec, streaming deep verify, mandatory ordinary read CRC.
+- StorageEngine decomposition, maintenance/amplification counters, focused performance gate, SHA-pinned Actions.
+- Persisted-форматы без изменений; compatibility с v1.5.0 добавлена в CI.
+
 ## [1.5.0] — 2026-12-06
 
 ### Consistent Backup & Recovery

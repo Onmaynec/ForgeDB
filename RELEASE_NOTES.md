@@ -1,34 +1,43 @@
-# ForgeDB v1.5.0 — Consistent Backup & Transaction Engine II
+# ForgeDB v1.6.0 — Performance & Scalability
 
-Крупный стабильный выпуск: согласованное резервное копирование, расширенные
-транзакции и исправления технического аудита.
+Стабильный выпуск: ограниченные планы compaction, снижение стоимости узких чтений,
+масштабирование транзакций и проверяемые конфигурации ресурсов. Persisted WAL V1,
+SSTable V1, MANIFEST V1/V2, registry V1 и LOGICAL_ARCHIVE V1 остаются совместимыми.
 
-## Согласованное резервное копирование
+## Исправления и ускорения
 
-- `ColumnFamilies::snapshot_all`: один логический срез семейств при продолжающейся записи.
-- `export_archive`, `export_snapshot`, `verify_archive`, `restore_archive`; CLI `archive-verify`.
-- Подробный `ArchiveDetails`, сверка ожидаемого каталога и логических данных; readback восстановленной базы после закрытия.
-- Лимиты архива/записей/семейств/стадии восстановления, общий Resource Governor, progress/cancel.
-- Атомарный no-replace rename на Linux/Windows и sync родителя. Никакой перезаписи существующей цели.
+- #63: fallback от полного overlap closure к старейшему L0 input, последовательная
+  разгрузка нижних уровней, metadata-only promotion без повторной записи SST.
+  Для доказуемо вытесненной одно-ключевой таблицы — проверка нового SST и
+  durable retirement старого; сохраняются версии, нужные active snapshots.
+  Неразрешимый budget всё ещё возвращает явный ResourceLimit.
+- #64: default mutable memtable 66 MiB вмещает ранее заявленные 64 MiB значения,
+  максимальный ключ и служебные расходы; предварительная проверка размера.
+- #71: range-aware B-tree seek, заряд только видимых memtable entries диапазона,
+  binary SST index seek в обоих направлениях; повторное использование validated index.
+- #72: MultiGet ограничивает сумму всех возвращаемых value bytes (включая дубликаты);
+  `multi_get_bounded` позволяет уменьшить лимит для запроса.
+- #73: индекс последней собственной mutation без повторного копирования values;
+  WAL order и savepoints сохраняются.
+- #75: единый SST V1 codec и CRC32C; deep verify читает блоки потоково.
+  Обычные reads и compaction больше не отключают checksum по legacy flag.
+- #76: внутренний StorageEngine разделён на bootstrap, write_path, flush,
+  maintenance и compaction; публичный Database API прежний.
+- #77: LowMemory, ReadHeavy, WriteHeavy и проверка парного ResourceLimits.
 
-## Transaction Engine II
+## Наблюдаемость и проверка
 
-- Opt-in Serializable isolation в одной семье, защита от write skew и phantom reads.
-- Ограниченные forward/reverse/prefix scans с собственными puts/deletes.
-- Savepoints, частичный rollback, FQL-команды и CLI flag.
-- После close операции транзакции отклоняются; пустой commit больше не выдаёт ложный успех.
+`Database::maintenance_stats` предоставляет накопленные file-size counters;
+добавлены focused performance regression gate, churn/amplification smoke,
+SHA-pinning внешних Actions, тесты 4 KiB compaction, MVCC и corruption.
+#74: метрики и сравнительные churn/cold/warm тесты; при 4 KiB 80/80
+successful flushes против 1/80 в v1.5.0, без перезаписи compaction outputs.
+См. [методику и ограничения](docs/PERFORMANCE_SCALABILITY.md).
 
-## Диагностика и надёжность
+## Границы выпуска
 
-- `doctor --json` — версионированный машиночитаемый отчёт.
-- Одноразовые CLI put/delete отклоняют `--disable-wal`; библиотечный режим сохранён.
-- Регрессии каталога и архивов: write/sync/rename/disk-full, process crash, гонки назначения, отмена и ресурсные отказы.
-- Эталонная MVCC-модель и воспроизводимые мутации WAL/MANIFEST/SST/CF/Archive.
-- Совместимость с предыдущими стабильными релизами, включая v1.4.1.
-
-Без новых внешних зависимостей и без изменений форматов хранения.
-Поддерживаемые цели публикации — Linux и Windows x86-64, Rust 1.89+.
-Атомарные межсемейные транзакции, PITR, шифрование и репликация не входят в выпуск.
-Перед обновлением сохраните физическую копию закрытой базы и проверьте её.
-
-[Руководство](docs/CONSISTENT_BACKUP.md) · [Транзакции](docs/TRANSACTION_ENGINE_II.md) · [Диагностика](docs/DIAGNOSTICS_JSON.md).
+Абсолютная скорость зависит от workload и железа. Метрики не являются полным
+учётом OS I/O, RSS или дискового пространства. #80 и #81 продвинуты,
+но остаются открыты до сравнительных длительных production-нагрузок,
+испытаний на 1/10/100 GiB, расширенного security corpus, SBOM, подписи
+и воспроизводимости. Архитектура named families не меняется.

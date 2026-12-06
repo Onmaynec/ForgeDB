@@ -23,38 +23,7 @@ pub(crate) struct Fingerprint {
 
 pub(crate) type RetirementJournal = BTreeMap<u64, Fingerprint>;
 
-const fn crc_table() -> [u32; 256] {
-    let mut table = [0; 256];
-    let mut i = 0;
-    while i < 256 {
-        let mut value = i as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            value = if value & 1 == 1 {
-                (value >> 1) ^ 0x82f63b78
-            } else {
-                value >> 1
-            };
-            bit += 1;
-        }
-        table[i] = value;
-        i += 1;
-    }
-    table
-}
-
-const CRC_TABLE: [u32; 256] = crc_table();
-
-fn extend_crc(mut crc: u32, bytes: &[u8]) -> u32 {
-    for byte in bytes {
-        crc = (crc >> 8) ^ CRC_TABLE[((crc ^ u32::from(*byte)) & 255) as usize];
-    }
-    crc
-}
-
-fn crc32c(bytes: &[u8]) -> u32 {
-    !extend_crc(u32::MAX, bytes)
-}
+use forgedb_core::{crc32c, extend_crc32c as extend_crc};
 
 fn corrupt(reason: &str) -> Error {
     Error::corruption("retirement journal", reason)

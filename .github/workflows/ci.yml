@@ -21,11 +21,12 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
       - run: python scripts/release_check.py
       - run: python scripts/test_release_tools.py
@@ -55,7 +56,10 @@ jobs:
         run: python scripts/check_compatibility.py --baseline v1.4.0
       - name: Проверка совместимости v1.4.1
         run: python scripts/check_compatibility.py --baseline v1.4.1
+      - name: Проверка совместимости v1.5.0
+        run: python scripts/check_compatibility.py --baseline v1.5.0
       - run: python scripts/check_docs.py
+      - run: python scripts/check_workflow_pins.py
       - run: python scripts/check_diagnostics.py
       - name: Background latency benchmark (Linux, metrics only)
         if: runner.os == 'Linux'
@@ -74,6 +78,17 @@ jobs:
         run: cargo run --locked --release -p forgedb --example backup_bench -- 128
       - run: cargo run --locked --release -p forgedb --example point_lookup_bench -- 256 1024
       - run: cargo run --locked --release -p forgedb --example performance_bench -- 256 1024
+      - name: Focused scalability smoke
+        run: |
+          cargo run --locked --release -p forgedb --example scalability_bench -- mutable 1024 32
+          cargo run --locked --release -p forgedb --example scalability_bench -- sst 1024 32
+          cargo run --locked --release -p forgedb --example scalability_bench -- txn 1024 64
+      - name: Focused performance regression gate (Linux)
+        if: runner.os == 'Linux'
+        run: python scripts/benchmark_scalability.py --trials 2 --gate
+      - name: Churn and amplification smoke (Linux, metrics only)
+        if: runner.os == 'Linux'
+        run: cargo run --locked --release -p forgedb --example churn_bench -- 4096 1024 2
       - name: Full SST eviction benchmark (Linux, metrics only)
         if: runner.os == 'Linux'
         run: cargo run --locked --release -p forgedb --example performance_bench -- 8192 32768
@@ -82,9 +97,10 @@ jobs:
     name: ubuntu / Rust 1.89
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.89.0
         with:
+          toolchain: 1.89.0
           components: clippy
       - run: cargo +1.89.0 clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo +1.89.0 test --locked --workspace --all-features
