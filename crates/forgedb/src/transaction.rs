@@ -252,15 +252,17 @@ impl Transaction {
             return Err(Error::ResourceLimit {
                 resource: "transaction_savepoints",
                 limit: u64::try_from(self.max_tracked_reads).unwrap_or(u64::MAX),
-                observed: u64::try_from(self.savepoints.len().saturating_add(1)).unwrap_or(u64::MAX),
+                observed: u64::try_from(self.savepoints.len().saturating_add(1))
+                    .unwrap_or(u64::MAX),
             });
         }
-        self.next_savepoint = self.next_savepoint.checked_add(1).ok_or(
-            Error::InternalInvariant {
-                invariant: "I-TRANSACTION-SAVEPOINT-ID",
-                reason: "savepoint ID overflow".to_owned(),
-            },
-        )?;
+        self.next_savepoint =
+            self.next_savepoint
+                .checked_add(1)
+                .ok_or(Error::InternalInvariant {
+                    invariant: "I-TRANSACTION-SAVEPOINT-ID",
+                    reason: "savepoint ID overflow".to_owned(),
+                })?;
         let token = TransactionSavepoint {
             owner: self.savepoint_owner,
             id: self.next_savepoint,
@@ -471,22 +473,32 @@ mod tests {
         let database = Database::open(&directory, Options::default())?;
         database.put(b"a", b"on", WriteOptions::sync())?;
         database.put(b"b", b"on", WriteOptions::sync())?;
-        let mut first = database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
-        let mut second = database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
-        let mut reader = database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut first =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut second =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut reader =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
         assert_eq!(first.get(b"b")?, Some(b"on".to_vec()));
         assert_eq!(second.get(b"a")?, Some(b"on".to_vec()));
         assert_eq!(reader.get(b"a")?, Some(b"on".to_vec()));
         first.put(b"a", b"off")?;
         second.put(b"b", b"off")?;
         first.commit(WriteOptions::sync())?;
-        assert!(matches!(second.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys == vec![b"a".to_vec()]));
-        assert!(matches!(reader.commit(WriteOptions::sync()), Err(Error::Conflict { .. })));
+        assert!(
+            matches!(second.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys == vec![b"a".to_vec()])
+        );
+        assert!(matches!(
+            reader.commit(WriteOptions::sync()),
+            Err(Error::Conflict { .. })
+        ));
         assert_eq!(second.state(), TransactionState::Conflicted);
         assert_eq!(database.get(b"b")?, Some(b"on".to_vec()));
 
-        let mut one = database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
-        let mut two = database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut one =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut two =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
         assert_eq!(one.get(b"x")?, None);
         assert_eq!(two.get(b"y")?, None);
         one.put(b"x", b"1")?;
@@ -503,7 +515,8 @@ mod tests {
     fn empty_snapshot_detects_absent_key_aba_after_compaction() -> Result<()> {
         let directory = temporary_directory("serializable-empty-aba")?;
         let database = Database::open(&directory, Options::default())?;
-        let mut transaction = database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut transaction =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
         assert_eq!(transaction.get(b"key")?, None);
         database.put(b"key", b"new", WriteOptions::sync())?;
         database.flush()?;
@@ -512,7 +525,9 @@ mod tests {
         database.compact_range(None, None)?;
         assert_eq!(transaction.get(b"key")?, None);
         transaction.put(b"other", b"should-not-commit")?;
-        assert!(matches!(transaction.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys == vec![b"key".to_vec()]));
+        assert!(
+            matches!(transaction.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys == vec![b"key".to_vec()])
+        );
         assert_eq!(database.get(b"other")?, None);
         database.close()?;
         fs::remove_dir_all(&directory)
@@ -543,10 +558,25 @@ mod tests {
             (b"p:d".to_vec(), b"old".to_vec()),
         ];
         assert_eq!(transaction.scan_prefix(b"p:", 10)?, expected);
-        assert_eq!(transaction.scan(b"p:b".to_vec()..b"p:d".to_vec(), 1)?, expected[..1]);
-        assert_eq!(transaction.scan_reverse(b"p:".to_vec()..b"p;".to_vec(), 2)?, vec![expected[2].clone(), expected[1].clone()]);
-        assert_eq!(transaction.scan_prefix([255], 3)?, vec![(vec![255], b"old".to_vec()), (vec![255, 0], b"binary".to_vec())]);
-        assert_eq!(transaction.scan_prefix(b"", 0)?, Vec::<TransactionRow>::new());
+        assert_eq!(
+            transaction.scan(b"p:b".to_vec()..b"p:d".to_vec(), 1)?,
+            expected[..1]
+        );
+        assert_eq!(
+            transaction.scan_reverse(b"p:".to_vec()..b"p;".to_vec(), 2)?,
+            vec![expected[2].clone(), expected[1].clone()]
+        );
+        assert_eq!(
+            transaction.scan_prefix([255], 3)?,
+            vec![
+                (vec![255], b"old".to_vec()),
+                (vec![255, 0], b"binary".to_vec())
+            ]
+        );
+        assert_eq!(
+            transaction.scan_prefix(b"", 0)?,
+            Vec::<TransactionRow>::new()
+        );
         transaction.rollback()?;
         database.close()?;
         fs::remove_dir_all(&directory)
@@ -559,13 +589,17 @@ mod tests {
         let directory = temporary_directory("range-fence")?;
         let database = Database::open(&directory, Options::default())?;
         for key in [b"p:phantom".as_slice(), b"other"] {
-            let mut reader = database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+            let mut reader =
+                database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
             let scan = reader.scan_prefix(b"p:", 10)?;
             assert!(scan.len() <= 1);
             database.put(key, b"new", WriteOptions::sync())?;
-            assert!(matches!(reader.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys.is_empty()));
+            assert!(
+                matches!(reader.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys.is_empty())
+            );
         }
-        let mut reader = database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut reader =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
         assert!(reader.scan(.., 0)?.is_empty());
         database.put(b"elsewhere", b"new", WriteOptions::sync())?;
         reader.commit(WriteOptions::sync())?;
@@ -579,7 +613,8 @@ mod tests {
     fn savepoints_restore_batch_and_keep_read_dependencies() -> Result<()> {
         let directory = temporary_directory("savepoints")?;
         let database = Database::open(&directory, Options::default())?;
-        let mut transaction = database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
+        let mut transaction =
+            database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;
         let mut other = database.begin_transaction()?;
         let foreign = other.savepoint()?;
         transaction.put(b"keep", b"first")?;
@@ -600,7 +635,10 @@ mod tests {
         assert!(transaction.release_savepoint(child).is_err());
         assert_eq!(transaction.get(b"released")?, Some(b"value".to_vec()));
         database.put(b"dependency", b"new", WriteOptions::sync())?;
-        assert!(matches!(transaction.commit(WriteOptions::sync()), Err(Error::Conflict { .. })));
+        assert!(matches!(
+            transaction.commit(WriteOptions::sync()),
+            Err(Error::Conflict { .. })
+        ));
         assert_eq!(database.get(b"keep")?, None);
         other.rollback()?;
         database.close()?;
@@ -624,8 +662,20 @@ mod tests {
             database.put([key; 100], [b'v'; 100], WriteOptions::sync())?;
         }
         let mut transaction = database.begin_transaction()?;
-        assert!(matches!(transaction.scan(.., 9), Err(Error::ResourceLimit { resource: "transaction_scan_rows", .. })));
-        assert!(matches!(transaction.scan(.., 2), Err(Error::ResourceLimit { resource: "transaction_scan_bytes", .. })));
+        assert!(matches!(
+            transaction.scan(.., 9),
+            Err(Error::ResourceLimit {
+                resource: "transaction_scan_rows",
+                ..
+            })
+        ));
+        assert!(matches!(
+            transaction.scan(.., 2),
+            Err(Error::ResourceLimit {
+                resource: "transaction_scan_bytes",
+                ..
+            })
+        ));
         assert_eq!(transaction.scan(.., 1)?.len(), 1);
         transaction.rollback()?;
         database.close()?;

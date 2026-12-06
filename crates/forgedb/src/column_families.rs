@@ -364,7 +364,8 @@ impl ColumnFamilies {
         id: ColumnFamilyId,
         isolation: crate::TransactionIsolation,
     ) -> Result<Transaction> {
-        self.resolve(id)?.begin_transaction_with_isolation(isolation)
+        self.resolve(id)?
+            .begin_transaction_with_isolation(isolation)
     }
 
     /// Forward scan одной family, не объединяет unrelated keyspaces.

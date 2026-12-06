@@ -51,6 +51,8 @@ pub use read_options::ReadOptions;
 pub use recovery_plan::{RecoveryDiagnostics, RecoveryPlan, WalDiagnostics};
 pub use resources::{BudgetStats, ResourceGovernor, ResourceLimits, ResourceStats};
 pub use snapshot::Snapshot;
-pub use transaction::{Transaction, TransactionIsolation, TransactionRow, TransactionSavepoint, TransactionState};
+pub use transaction::{
+    Transaction, TransactionIsolation, TransactionRow, TransactionSavepoint, TransactionState,
+};
 pub use verify::{VerifyOptions, VerifyReport};
 pub use write_options::{Durability, WriteOptions};

@@ -141,7 +141,10 @@ impl WriteBatch {
     /// При неверной длине batch не изменяется.
     pub fn truncate(&mut self, len: usize) -> Result<()> {
         if len > self.len() {
-            return Err(Error::invalid_argument("batch_length", "длина больше размера batch"));
+            return Err(Error::invalid_argument(
+                "batch_length",
+                "длина больше размера batch",
+            ));
         }
         let mut size = self.encoded_size;
         for operation in &self.operations[len..] {

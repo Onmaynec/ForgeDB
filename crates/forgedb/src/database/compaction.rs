@@ -754,8 +754,7 @@ mod compaction_tests {
             entry(b"k", 5, forgedb_core::ValueType::Value)?,
             entry(b"k", 2, forgedb_core::ValueType::Value)?,
         ];
-        let mut retention =
-            Retention::new(&group[0].internal_key, Some(7), false);
+        let mut retention = Retention::new(&group[0].internal_key, Some(7), false);
         let sequences = group
             .iter()
             .filter(|entry| retention.keep(&entry.internal_key))
@@ -787,7 +786,11 @@ mod compaction_tests {
             entry(b"k", 8, ValueType::Value)?,
         ];
         let mut retention = Retention::new(&group[0].internal_key, Some(0), true);
-        assert!(group.iter().all(|entry| retention.keep(&entry.internal_key)));
+        assert!(
+            group
+                .iter()
+                .all(|entry| retention.keep(&entry.internal_key))
+        );
         Ok(())
     }
 
@@ -798,8 +801,7 @@ mod compaction_tests {
             entry(b"a", 2, ValueType::Value)?,
             entry(b"a", 1, ValueType::Value)?,
         ];
-        let mut retention =
-            Retention::new(&entries[0].internal_key, Some(1), false);
+        let mut retention = Retention::new(&entries[0].internal_key, Some(1), false);
         assert!(
             entries
                 .iter()

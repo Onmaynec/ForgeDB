@@ -5,7 +5,8 @@ use std::io::Write;
 use std::ops::Bound;
 
 use forgedb::{
-    ColumnFamilies, ColumnFamilyId, Error, ReadOptions, Result, Transaction, TransactionIsolation, TransactionSavepoint, WriteOptions,
+    ColumnFamilies, ColumnFamilyId, Error, ReadOptions, Result, Transaction, TransactionIsolation,
+    TransactionSavepoint, WriteOptions,
 };
 
 pub(crate) const MAX_STATEMENT_BYTES: usize = 64 * 1024;
@@ -263,7 +264,9 @@ fn savepoint_name(cursor: &mut Cursor<'_>) -> Result<String> {
         || name.len() > 64
         || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     {
-        return Err(syntax("savepoint name: 1..64 ASCII letters, digits or underscores"));
+        return Err(syntax(
+            "savepoint name: 1..64 ASCII letters, digits or underscores",
+        ));
     }
     Ok(name)
 }
@@ -560,17 +563,23 @@ impl Session {
                 self.deny_active_transaction()?;
                 self.writable()?;
                 self.transaction = Some(
-                    self.database.begin_transaction_with_isolation(self.active, isolation)?,
+                    self.database
+                        .begin_transaction_with_isolation(self.active, isolation)?,
                 );
                 self.savepoints.clear();
                 writeln!(output, "BEGIN")
                     .map_err(|source| Error::io("write_fql_output", None, source))?;
             }
             Statement::Savepoint(name) => {
-                let transaction = self.transaction.as_mut().ok_or_else(|| {
-                    syntax("SAVEPOINT без активной транзакции")
-                })?;
-                if self.savepoints.iter().any(|(existing, _)| existing == &name) {
+                let transaction = self
+                    .transaction
+                    .as_mut()
+                    .ok_or_else(|| syntax("SAVEPOINT без активной транзакции"))?;
+                if self
+                    .savepoints
+                    .iter()
+                    .any(|(existing, _)| existing == &name)
+                {
                     return Err(syntax("имя savepoint уже используется"));
                 }
                 let token = transaction.savepoint()?;
@@ -579,10 +588,14 @@ impl Session {
                     .map_err(|source| Error::io("write_fql_output", None, source))?;
             }
             Statement::RollbackTo(name) => {
-                let transaction = self.transaction.as_mut().ok_or_else(|| {
-                    syntax("ROLLBACK TO без активной транзакции")
-                })?;
-                let index = self.savepoints.iter().position(|(existing, _)| existing == &name)
+                let transaction = self
+                    .transaction
+                    .as_mut()
+                    .ok_or_else(|| syntax("ROLLBACK TO без активной транзакции"))?;
+                let index = self
+                    .savepoints
+                    .iter()
+                    .position(|(existing, _)| existing == &name)
                     .ok_or_else(|| syntax("неизвестный savepoint"))?;
                 transaction.rollback_to_savepoint(self.savepoints[index].1)?;
                 self.savepoints.truncate(index + 1);
@@ -590,10 +603,14 @@ impl Session {
                     .map_err(|source| Error::io("write_fql_output", None, source))?;
             }
             Statement::Release(name) => {
-                let transaction = self.transaction.as_mut().ok_or_else(|| {
-                    syntax("RELEASE без активной транзакции")
-                })?;
-                let index = self.savepoints.iter().position(|(existing, _)| existing == &name)
+                let transaction = self
+                    .transaction
+                    .as_mut()
+                    .ok_or_else(|| syntax("RELEASE без активной транзакции"))?;
+                let index = self
+                    .savepoints
+                    .iter()
+                    .position(|(existing, _)| existing == &name)
                     .ok_or_else(|| syntax("неизвестный savepoint"))?;
                 transaction.release_savepoint(self.savepoints[index].1)?;
                 self.savepoints.truncate(index);

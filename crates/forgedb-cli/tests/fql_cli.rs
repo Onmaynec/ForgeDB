@@ -243,9 +243,12 @@ fn changing_families_during_transaction_is_rejected_and_not_applied()
 }
 
 #[test]
-fn serializable_script_scans_and_rolls_back_to_named_savepoints() -> Result<(), Box<dyn std::error::Error>> {
+fn serializable_script_scans_and_rolls_back_to_named_savepoints()
+-> Result<(), Box<dyn std::error::Error>> {
     let path = temporary_directory("transaction-range-savepoint")?;
-    let result = file_script(&path, "PUT a old
+    let result = file_script(
+        &path,
+        "PUT a old
 BEGIN SERIALIZABLE
 SAVEPOINT before
 PUT a changed
@@ -256,8 +259,13 @@ PUT c committed
 RELEASE before
 SCAN LIMIT 10
 COMMIT
-")?;
-    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+",
+    )?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
     let output = String::from_utf8(result.stdout)?;
     assert!(output.contains("'a'\t'changed'\n'b'\t'transient'\n"));
     assert!(output.contains("'a'\t'old'\n'c'\t'committed'\n"));

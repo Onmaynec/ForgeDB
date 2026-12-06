@@ -607,7 +607,10 @@ fn run_transaction_command(arguments: impl Iterator<Item = String>) -> Result<()
     let mut arguments = arguments.peekable();
     let path = required(&mut arguments, "path")?;
     let database = Database::open(PathBuf::from(path), Options::default())?;
-    let isolation = if arguments.peek().is_some_and(|argument| argument == "--serializable") {
+    let isolation = if arguments
+        .peek()
+        .is_some_and(|argument| argument == "--serializable")
+    {
         let _ = arguments.next();
         forgedb::TransactionIsolation::Serializable
     } else {
