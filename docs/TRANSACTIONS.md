@@ -107,7 +107,7 @@ Snapshot isolation v0.5.0 не гарантирует:
 - nested transactions;
 - automatic retry конфликтующих transactions.
 
-В v1.5.0 Serializable предотвращает write skew и phantom reads за счёт проверки point dependencies и консервативного family sequence fence для любого непустого по limit сканирования. Оба режима поддерживают savepoints, но не nested transactions.
+Serializable предотвращает write skew и phantom reads за счёт проверки point dependencies и диапазонов. В v1.7.0 диапазоны проверяются точно по internal versions при достаточном бюджете; консервативный family fence остаётся fallback. Оба режима поддерживают savepoints, но не nested transactions.
 
 Caller должен повторить business operation на новой transaction после `Error::Conflict`, если retry безопасен для приложения.
 

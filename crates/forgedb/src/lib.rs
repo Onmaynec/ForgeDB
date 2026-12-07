@@ -7,6 +7,7 @@
 //! FQL V1 реализован в `forgedb-cli` поверх публичных API; persisted format не меняется.
 
 mod archive;
+mod checkpoint;
 mod column_families;
 mod database;
 mod entry_cursor;
@@ -36,7 +37,11 @@ pub use archive::{
     export_snapshot_controlled, restore_archive, restore_archive_controlled, verify_archive,
     verify_archive_against, verify_archive_controlled,
 };
-pub use column_families::{ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo};
+pub use checkpoint::{CheckpointLimits, CheckpointReport, create_physical_checkpoint};
+pub use column_families::{
+    ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo, FamilyMaintenance,
+    FamilyMaintenanceReport,
+};
 pub use database::{
     BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,
     MaintenanceStats, StreamingDatabase as Database,

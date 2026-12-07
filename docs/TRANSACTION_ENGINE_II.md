@@ -36,7 +36,7 @@ fn main() -> forgedb::Result<()> {
 
 Commit point dependencies: объединение read и write sets; любое committed изменение после BEGIN конфликтует, включая delete, повторную запись тех же bytes и absent-key ABA. Валидация и WAL write выполняются под одним public write gate. Read-only commit также валидируется, но не создаёт WAL record. Собственные writes покрываются write set. После rollback к savepoint ранее прочитанные зависимости остаются.
 
-Любой успешный scan с limit > 0 фиксирует family-wide predicate dependency. Если visible sequence family изменился после BEGIN, commit возвращает `Error::Conflict { keys: vec![] }`. Даже изменение за пределами диапазона приводит к retry; это намеренный correctness-first tradeoff, не точное predicate locking. При конфликте повторяется вся прикладная операция в новой транзакции.
+В v1.5–1.6 успешный scan с limit > 0 фиксировал family-wide predicate dependency. С v1.7.0 проверяются именно зарегистрированные диапазоны, включая отсутствующие ключи и tombstones. При исчерпании бюджета сохраняется консервативный fallback. См. [Advanced Storage Engine](ADVANCED_STORAGE_ENGINE.md). При конфликте повторяется вся прикладная операция в новой транзакции.
 
 ## Range reads
 

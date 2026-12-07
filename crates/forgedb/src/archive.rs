@@ -222,7 +222,7 @@ impl ArchiveReader {
     }
 }
 
-fn absolute_destination(path: &Path) -> Result<PathBuf> {
+pub(crate) fn absolute_destination(path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(path)
         .map_err(|source| Error::io("absolute_archive_path", Some(path.to_owned()), source))?;
     let name = path.file_name().ok_or_else(|| {
@@ -241,7 +241,7 @@ fn absolute_destination(path: &Path) -> Result<PathBuf> {
     Ok(parent.join(name))
 }
 
-fn temporary_path(path: &Path, suffix: &str) -> Result<PathBuf> {
+pub(crate) fn temporary_path(path: &Path, suffix: &str) -> Result<PathBuf> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -296,7 +296,7 @@ fn add_count(total: u64, add: u64) -> Result<u64> {
     })
 }
 
-fn require_new_path(path: &Path) -> Result<()> {
+pub(crate) fn require_new_path(path: &Path) -> Result<()> {
     if path_present(path)? {
         return Err(Error::invalid_argument(
             "destination",

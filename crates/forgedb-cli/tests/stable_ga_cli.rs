@@ -397,3 +397,37 @@ fn doctor_json_is_one_object_on_success_and_failure() -> Result<(), Box<dyn std:
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn advanced_storage_cli_preserves_legacy_checkpoint_and_new_commands()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = root("advanced-storage")?;
+    let source = root.join("source");
+    let target = root.join("backup");
+    for key in ["a", "b", "c"] {
+        let put = cli(&["put", as_text(&source), key, "value"])?;
+        assert!(put.status.success(), "{}", message(&put));
+    }
+    let maintenance = cli(&["maintenance-all", as_text(&source), "flush"])?;
+    assert!(maintenance.status.success(), "{}", message(&maintenance));
+    let legacy = cli(&["checkpoint", as_text(&source)])?;
+    assert!(legacy.status.success(), "{}", message(&legacy));
+    let checkpoint = cli(&["physical-checkpoint", as_text(&source), as_text(&target)])?;
+    assert!(checkpoint.status.success(), "{}", message(&checkpoint));
+    let rejected = cli(&["delete-range", as_text(&source), "a", "c", "1"])?;
+    assert!(!rejected.status.success());
+    assert_eq!(cli(&["get", as_text(&source), "a"])?.stdout, b"value\n");
+    let deletion = cli(&["delete-range", as_text(&source), "a", "c", "2"])?;
+    assert!(deletion.status.success(), "{}", message(&deletion));
+    assert_eq!(deletion.stdout, b"deleted=2\n");
+    assert!(cli(&["get", as_text(&source), "a"])?.stdout.is_empty());
+    assert_eq!(cli(&["get", as_text(&source), "c"])?.stdout, b"value\n");
+    assert_eq!(cli(&["get", as_text(&target), "a"])?.stdout, b"value\n");
+    assert!(
+        !cli(&["physical-checkpoint", as_text(&source), as_text(&target)])?
+            .status
+            .success()
+    );
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

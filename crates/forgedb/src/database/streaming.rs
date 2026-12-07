@@ -440,6 +440,42 @@ impl StreamingDatabase {
         crate::Transaction::begin_with_isolation(self, isolation)
     }
 
+    /// Атомарно удаляет все видимые ключи диапазона в пределах заданного limit.
+    /// Использует Serializable validation и обычные point tombstones WAL V1.
+    /// Если ключей больше max_keys или превышены batch limits, ничего не пишет.
+    /// max_keys должен быть строго меньше max_batch_operations (одна строка
+    /// нужна для обнаружения превышения). Вызывающий повторяет при Conflict.
+    pub fn delete_range<R: RangeBounds<Vec<u8>>>(
+        &self,
+        range: R,
+        max_keys: usize,
+        write_options: WriteOptions,
+    ) -> Result<usize> {
+        self.inner.ensure_open()?;
+        if self.inner.options.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let limit = max_keys
+            .checked_add(1)
+            .ok_or_else(|| Error::invalid_argument("max_keys", "limit overflow"))?;
+        let mut transaction =
+            self.begin_transaction_with_isolation(crate::TransactionIsolation::Serializable)?;
+        let rows = transaction.scan(range, limit)?;
+        if rows.len() > max_keys {
+            return Err(Error::ResourceLimit {
+                resource: "delete_range_keys",
+                limit: max_keys as u64,
+                observed: rows.len() as u64,
+            });
+        }
+        let count = rows.len();
+        for (key, _) in rows {
+            transaction.delete(key)?;
+        }
+        transaction.commit(write_options)?;
+        Ok(count)
+    }
+
     /// Создаёт forward iterator; SSTable sources держат index и один data block,
     /// а native FD следующего блока берут из общего LRU вместо собственного File.
     pub fn scan<R>(&self, range: R, read_options: ReadOptions) -> Result<DbIterator>
@@ -718,6 +754,7 @@ impl StreamingDatabase {
         write_options: WriteOptions,
         read_set: Option<&std::collections::BTreeSet<Vec<u8>>>,
         range_fence: bool,
+        predicates: &[OwnedRange],
     ) -> Result<()> {
         if write_options.durability() == Durability::DisableWal {
             return Err(Error::invalid_argument(
@@ -740,7 +777,7 @@ impl StreamingDatabase {
         // All public mutation paths share the gate, including group commit.
         let _write_guard = self.lock_write_gate()?;
         self.inner.ensure_open()?;
-        if batch.is_empty() && read_set.is_none() && !range_fence {
+        if batch.is_empty() && read_set.is_none() && !range_fence && predicates.is_empty() {
             return Ok(());
         }
         if !batch.is_empty() {
@@ -760,14 +797,27 @@ impl StreamingDatabase {
         if let Some(read_set) = read_set {
             keys.extend(read_set.iter().map(Vec::as_slice));
         }
-        let (version, mut conflicts) = {
+        let (version, mut conflicts, validate_predicates) = {
             let state = self.inner.lock_state()?;
             if !batch.is_empty() {
                 ensure_writer_healthy(&state)?;
             }
-            // Conservative predicate validation: even a disjoint write after
-            // the snapshot forces a retry. No phantom or ABA can escape it.
-            if range_fence && state.last_sequence != snapshot_sequence {
+            let changed = state.last_sequence != snapshot_sequence;
+            if changed
+                && (range_fence
+                    || predicates.iter().any(|range| {
+                        state
+                            .mutable
+                            .range_changed_after(range, state.last_sequence, threshold)
+                            || state.pending_flush.as_ref().is_some_and(|pending| {
+                                pending.memtable.range_changed_after(
+                                    range,
+                                    state.last_sequence,
+                                    threshold,
+                                )
+                            })
+                    }))
+            {
                 return Err(Error::Conflict { keys: Vec::new() });
             }
             let mut conflicts = std::collections::BTreeSet::new();
@@ -785,8 +835,65 @@ impl StreamingDatabase {
                     conflicts.insert(key);
                 }
             }
-            (Arc::clone(&state.version), conflicts)
+            (
+                Arc::clone(&state.version),
+                conflicts,
+                changed && !predicates.is_empty(),
+            )
         };
+
+        // Pin the selected VersionSet and examine internal entries (not the
+        // visible scan which hides tombstones). The write gate excludes every
+        // new writer while background maintenance may install another version.
+        if validate_predicates {
+            use crate::entry_cursor::EntryCursor;
+            let mut work = 0_u64;
+            for range in predicates {
+                let (lower, upper) = range.pruning_bounds();
+                for table in version.files_for_scan(lower, upper) {
+                    if !range.overlaps(table.metadata())
+                        || table.metadata().largest_sequence.get() <= threshold
+                    {
+                        continue;
+                    }
+                    work = work.saturating_add(table.metadata().file_size);
+                    if work > self.inner.options.max_compaction_bytes {
+                        // Bounded validation: conservative conflict on exhaustion.
+                        return Err(Error::Conflict { keys: Vec::new() });
+                    }
+                    let _work = reserve(
+                        self.inner.filesystem.0.as_ref().map(|r| &r.maintenance),
+                        usize::try_from(table.metadata().file_size).unwrap_or(usize::MAX),
+                    )?;
+                    let mut cursor =
+                        crate::sst_entry_cursor::SstEntryCursor::open_pooled_direction(
+                            table.path(),
+                            self.inner.identity,
+                            table.metadata(),
+                            &limits,
+                            self.inner.options.max_compaction_bytes,
+                            true,
+                            version.handle_pool(),
+                            &self.inner.filesystem,
+                            false,
+                            false,
+                            (lower, upper),
+                            Some(table.reader()),
+                        )?;
+                    while let Some(entry) = cursor.current() {
+                        if upper.is_some_and(|end| entry.internal_key.user_key() > end) {
+                            break;
+                        }
+                        if entry.internal_key.sequence().get() > threshold
+                            && range.contains(entry.internal_key.user_key())
+                        {
+                            return Err(Error::Conflict { keys: Vec::new() });
+                        }
+                        cursor.advance()?;
+                    }
+                }
+            }
+        }
 
         for key in keys {
             if !conflicts.contains(key)

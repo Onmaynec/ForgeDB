@@ -1,43 +1,30 @@
-# ForgeDB v1.6.0 — Performance & Scalability
+# ForgeDB v1.7.0 — Advanced Storage Engine
 
-Стабильный выпуск: ограниченные планы compaction, снижение стоимости узких чтений,
-масштабирование транзакций и проверяемые конфигурации ресурсов. Persisted WAL V1,
-SSTable V1, MANIFEST V1/V2, registry V1 и LOGICAL_ARCHIVE V1 остаются совместимыми.
+Обратно совместимое развитие локального LSM engine: физическая копия базы,
+более точная Serializable validation, атомарное удаление ограниченных диапазонов
+и централизованный lifecycle обслуживания Column Families.
 
-## Исправления и ускорения
+## Реализовано
 
-- #63: fallback от полного overlap closure к старейшему L0 input, последовательная
-  разгрузка нижних уровней, metadata-only promotion без повторной записи SST.
-  Для доказуемо вытесненной одно-ключевой таблицы — проверка нового SST и
-  durable retirement старого; сохраняются версии, нужные active snapshots.
-  Неразрешимый budget всё ещё возвращает явный ResourceLimit.
-- #64: default mutable memtable 66 MiB вмещает ранее заявленные 64 MiB значения,
-  максимальный ключ и служебные расходы; предварительная проверка размера.
-- #71: range-aware B-tree seek, заряд только видимых memtable entries диапазона,
-  binary SST index seek в обоих направлениях; повторное использование validated index.
-- #72: MultiGet ограничивает сумму всех возвращаемых value bytes (включая дубликаты);
-  `multi_get_bounded` позволяет уменьшить лимит для запроса.
-- #73: индекс последней собственной mutation без повторного копирования values;
-  WAL order и savepoints сохраняются.
-- #75: единый SST V1 codec и CRC32C; deep verify читает блоки потоково.
-  Обычные reads и compaction больше не отключают checksum по legacy flag.
-- #76: внутренний StorageEngine разделён на bootstrap, write_path, flush,
-  maintenance и compaction; публичный Database API прежний.
-- #77: LowMemory, ReadHeavy, WriteHeavy и проверка парного ResourceLimits.
+- #86: офлайн physical checkpoint, сохранение IDENTITY, CURRENT, active MANIFEST,
+  WAL/SST, registry, sequence и family IDs. Deep verify источника и копии,
+  bounded staging, no-replace publication, отказ при существующем назначении.
+- #85: проверка диапазонов под writer gate по internal MVCC entries, включая
+  phantom/ABA/tombstones. Disjoint writes разрешены при достаточном бюджете;
+  bounds tracking и I/O ограничены, fallback безопасен.
+- #84: bounded range delete одним атомарным WriteBatch из point tombstones.
+- #78: последовательные flush/compact/manifest checkpoint для всех families;
+  independent results, ограничение числа семей, transient opens.
 
-## Наблюдаемость и проверка
+Команды: `physical-checkpoint`, `delete-range`, `maintenance-all`.
+Существующие команды и persisted formats сохранены.
 
-`Database::maintenance_stats` предоставляет накопленные file-size counters;
-добавлены focused performance regression gate, churn/amplification smoke,
-SHA-pinning внешних Actions, тесты 4 KiB compaction, MVCC и corruption.
-#74: метрики и сравнительные churn/cold/warm тесты; при 4 KiB 80/80
-successful flushes против 1/80 в v1.5.0, без перезаписи compaction outputs.
-См. [методику и ограничения](docs/PERFORMANCE_SCALABILITY.md).
+## Ограничения
 
-## Границы выпуска
+Не реализованы online physical backup, incremental/PITR, compressed SST,
+persisted interval tombstones, mixed-family transactions. Проект их реализации
+зафиксирован в [ADR 0030](docs/adr/0030-advanced-storage-engine.md).
+#84, #85 и #86 закрываются только после выполнения оставшихся критериев.
+#80 и #81 не объявляются завершёнными.
 
-Абсолютная скорость зависит от workload и железа. Метрики не являются полным
-учётом OS I/O, RSS или дискового пространства. #80 и #81 продвинуты,
-но остаются открыты до сравнительных длительных production-нагрузок,
-испытаний на 1/10/100 GiB, расширенного security corpus, SBOM, подписи
-и воспроизводимости. Архитектура named families не меняется.
+[Контракт API и команды](docs/ADVANCED_STORAGE_ENGINE.md).

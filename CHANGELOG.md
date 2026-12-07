@@ -4,6 +4,17 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
+## [1.7.0] — 2026-12-07
+
+### Advanced Storage Engine
+
+- #85: проверка predicate ranges по внутренним MVCC versions, включая ABA и tombstones; bounded conservative fallback.
+- #86: физический offline checkpoint, исходные ID/sequence, проверка WAL/SST и registry копии, staged no-replace publication.
+- #84: bounded atomic range deletion через обычные point tombstones; ADR для будущего versioned SST codec и range tombstones.
+- #78: единая последовательная операция обслуживания families, ограничение числа семейств, независимые отчёты и transient handles.
+- Новые CLI physical-checkpoint, delete-range и maintenance-all. Старый checkpoint MANIFEST сохранён.
+- Нет изменения persisted formats; проверка обратной совместимости v1.0–1.6.
+
 ## [1.6.0] — 2026-12-06
 
 - Bounded compaction fallback, metadata-only promotion, snapshot-safe single-key supersession и полный bottommost span.

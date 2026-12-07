@@ -39,6 +39,93 @@ fn run() -> Result<()> {
             ensure_no_extra(arguments)?;
             archive::export(&database, &output)
         }
+        "delete-range" => {
+            let path = required(&mut arguments, "path")?;
+            let start = required(&mut arguments, "start")?.into_bytes();
+            let end = required(&mut arguments, "end")?.into_bytes();
+            let max_keys = required(&mut arguments, "max_keys")?
+                .parse::<usize>()
+                .map_err(|_| {
+                    Error::invalid_argument("max_keys", "ожидается неотрицательное целое")
+                })?;
+            ensure_no_extra(arguments)?;
+            let database = Database::open(
+                path,
+                Options {
+                    create_if_missing: false,
+                    ..Options::default()
+                },
+            )?;
+            let count = database.delete_range(start..end, max_keys, WriteOptions::sync())?;
+            database.close()?;
+            println!("deleted={count}");
+            Ok(())
+        }
+        "maintenance-all" => {
+            let path = required(&mut arguments, "path")?;
+            let action = match required(&mut arguments, "action")?.as_str() {
+                "flush" => forgedb::FamilyMaintenance::Flush,
+                "compact" => forgedb::FamilyMaintenance::Compact,
+                "checkpoint-manifest" => forgedb::FamilyMaintenance::CheckpointManifest,
+                _ => {
+                    return Err(Error::invalid_argument(
+                        "action",
+                        "flush | compact | checkpoint-manifest",
+                    ));
+                }
+            };
+            ensure_no_extra(arguments)?;
+            let families = ColumnFamilies::open(
+                path,
+                Options {
+                    create_if_missing: false,
+                    ..Options::default()
+                },
+            )?;
+            let reports = families.maintain_all(action, 1025)?;
+            let mut first_error = None;
+            for report in reports {
+                match report.result {
+                    Ok(stats) => println!(
+                        "{}\t{}\tOK\tlive_sst_bytes={}",
+                        report.family.id.get(),
+                        report.family.name,
+                        stats.live_sst_bytes
+                    ),
+                    Err(error) => {
+                        eprintln!(
+                            "{}\t{}\tERROR: {error}",
+                            report.family.id.get(),
+                            report.family.name
+                        );
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+            families.close()?;
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+            Ok(())
+        }
+        "physical-checkpoint" => {
+            let source = required(&mut arguments, "database")?;
+            let destination = required(&mut arguments, "new_database")?;
+            ensure_no_extra(arguments)?;
+            let report = forgedb::create_physical_checkpoint(
+                source,
+                destination,
+                Options::default(),
+                forgedb::CheckpointLimits::default(),
+            )?;
+            println!(
+                "families={} files={} bytes={}",
+                report.families, report.files, report.bytes
+            );
+            Ok(())
+        }
         "archive-verify" => {
             let input = PathBuf::from(required(&mut arguments, "archive")?);
             ensure_no_extra(arguments)?;
@@ -812,6 +899,9 @@ fn usage() -> String {
         "  forgedb doctor <каталог> [--deep] [--json]",
         "  forgedb export <каталог> <new-archive.fdbk>",
         "  forgedb archive-verify <archive.fdbk>",
+        "  forgedb physical-checkpoint <каталог> <новый каталог>",
+        "  forgedb delete-range <каталог> <start> <end> <max-keys>",
+        "  forgedb maintenance-all <каталог> <flush|compact|checkpoint-manifest>",
         "  forgedb restore <archive.fdbk> <new-каталог>",
         "  forgedb put <каталог> <ключ> <значение> [--sync|--no-sync]",
         "  forgedb get <каталог> <ключ>",

@@ -73,6 +73,41 @@ impl ColumnFamiliesSnapshot {
             .and_then(|(_, database, _)| database.resource_governor())
     }
 
+    // Only the offline, read-only checkpoint path may use this method;
+    // a logical snapshot alone does NOT freeze physical WAL/MANIFEST files.
+    pub(crate) fn visit_checkpoint_files(
+        &self,
+        root: &Path,
+        mut visit: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<()> {
+        for (_, database, _) in &self.entries {
+            let report = database.verify(VerifyOptions::deep())?;
+            let inventory = report.inventory;
+            for name in inventory
+                .live_metadata
+                .iter()
+                .filter(|name| {
+                    name.as_str() == "IDENTITY"
+                        || name.as_str() == "CURRENT"
+                        || forgedb_manifest::parse_manifest_file_name(name).is_some()
+                })
+                .chain(inventory.live_wal.iter())
+                .chain(inventory.live_sst.iter())
+            {
+                let file = database.path().join(name);
+                let relative = file.strip_prefix(root).map_err(|_| {
+                    Error::invalid_argument("checkpoint_source", "family outside database root")
+                })?;
+                visit(relative)?;
+            }
+        }
+        let registry = Path::new(REGISTRY_DIRECTORY).join(REGISTRY_NAME);
+        if entry_exists(&root.join(&registry))? {
+            visit(&registry)?;
+        }
+        Ok(())
+    }
+
     fn entry(&self, id: ColumnFamilyId) -> Result<&(ColumnFamilyInfo, Arc<Database>, Snapshot)> {
         self.entries
             .binary_search_by_key(&id.get(), |(info, _, _)| info.id.get())
@@ -103,6 +138,21 @@ struct RegistryState {
     // Удерживается даже после независимого close default_database().
     root_lock: Option<Arc<ManagedLock>>,
     registry_uncertain: bool,
+}
+
+/// Операция последовательного обслуживания зарегистрированных семейств.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FamilyMaintenance {
+    Flush,
+    Compact,
+    CheckpointManifest,
+}
+
+/// Результат обслуживания одного семейства. Ошибка не отменяет предыдущие операции.
+#[derive(Debug)]
+pub struct FamilyMaintenanceReport {
+    pub family: ColumnFamilyInfo,
+    pub result: Result<crate::MaintenanceStats>,
 }
 
 /// Группа независимых LSM families с долговечным реестром имён.
@@ -440,6 +490,18 @@ impl ColumnFamilies {
         self.resolve(id)?.scan(range, options)
     }
 
+    /// Ограниченное атомарное удаление диапазона в одной family.
+    pub fn delete_range<R: RangeBounds<Vec<u8>>>(
+        &self,
+        id: ColumnFamilyId,
+        range: R,
+        max_keys: usize,
+        write_options: WriteOptions,
+    ) -> Result<usize> {
+        self.resolve(id)?
+            .delete_range(range, max_keys, write_options)
+    }
+
     /// Flush только выбранной family.
     pub fn flush(&self, id: ColumnFamilyId) -> Result<()> {
         self.resolve(id)?.flush()
@@ -458,6 +520,63 @@ impl ColumnFamilies {
         end: Option<&[u8]>,
     ) -> Result<()> {
         self.resolve(id)?.compact_range(start, end)
+    }
+
+    /// Последовательно обслуживает все семьи, удерживая каталог от изменения.
+    /// Не создаёт общей транзакции. Не удерживает неиспользуемые child handles.
+    /// Каждая ошибка возвращается в отчёте; независимые семьи продолжают работу.
+    pub fn maintain_all(
+        &self,
+        action: FamilyMaintenance,
+        max_families: usize,
+    ) -> Result<Vec<FamilyMaintenanceReport>> {
+        self.ensure_writable()?;
+        let state = self.lock_registry()?;
+        let count = state.data.names.len() + 1;
+        if count > max_families {
+            return Err(Error::ResourceLimit {
+                resource: "maintenance_families",
+                limit: max_families as u64,
+                observed: count as u64,
+            });
+        }
+        let mut infos = vec![ColumnFamilyInfo {
+            id: ColumnFamilyId::DEFAULT,
+            name: "default".to_owned(),
+        }];
+        infos.extend(state.data.names.iter().map(|(&id, name)| ColumnFamilyInfo {
+            id: ColumnFamilyId::new(id),
+            name: name.clone(),
+        }));
+        let run = |database: &Database| -> Result<crate::MaintenanceStats> {
+            match action {
+                FamilyMaintenance::Flush => database.flush()?,
+                FamilyMaintenance::Compact => database.compact_range(None, None)?,
+                FamilyMaintenance::CheckpointManifest => {
+                    database.checkpoint_manifest()?;
+                }
+            }
+            database.maintenance_stats()
+        };
+        let mut reports = Vec::with_capacity(count);
+        for family in infos {
+            let result = if family.id == ColumnFamilyId::DEFAULT {
+                run(&self.default)
+            } else if let Some(database) = state.opened.get(&family.id.get()) {
+                run(database)
+            } else {
+                self.open_registered_child(family.id, &state)
+                    .and_then(|database| {
+                        let result = run(&database);
+                        let closing = database.close();
+                        let stats = result?;
+                        closing?;
+                        Ok(stats)
+                    })
+            };
+            reports.push(FamilyMaintenanceReport { family, result });
+        }
+        Ok(reports)
     }
 
     /// Проверяет выбранную family, включая открытие и восстановление WAL.

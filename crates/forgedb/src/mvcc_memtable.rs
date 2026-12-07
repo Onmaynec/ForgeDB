@@ -171,6 +171,16 @@ impl MvccMemTable {
             })
     }
 
+    pub(crate) fn range_changed_after(
+        &self,
+        range: &crate::iterator::OwnedRange,
+        latest: Option<SequenceNumber>,
+        threshold: u64,
+    ) -> bool {
+        self.entries_in_range(range, latest)
+            .any(|(key, _)| key.sequence().get() > threshold)
+    }
+
     pub(crate) fn range_charge(
         &self,
         range: &crate::iterator::OwnedRange,

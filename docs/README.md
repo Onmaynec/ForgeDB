@@ -2,7 +2,7 @@
 
 <img src="assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.6.0 — Performance & Scalability** · справочник по библиотеке и CLI.
+**v1.7.0 — Advanced Storage Engine** · справочник по библиотеке и CLI.
 
 [README проекта](../README.md) · [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases) · [История изменений](../CHANGELOG.md)
 
@@ -26,6 +26,7 @@
 - [Путь чтения и последовательности версий](READ_PATH.md)
 - [Исторический обзор LSM read path](LSM_READ_PATH_V1.md)
 - [Снимки и многоверсионность](SNAPSHOTS_AND_MVCC.md)
+- [Advanced Storage Engine: физические checkpoints, predicates и обслуживание](ADVANCED_STORAGE_ENGINE.md)
 - [Оптимистичные транзакции](TRANSACTIONS.md)
 - [Transaction Engine II: Serializable, scans, savepoints](TRANSACTION_ENGINE_II.md)
 - [Leveled compaction и сохранение версий](COMPACTION.md)
@@ -107,6 +108,7 @@ ADR описывают контекст, решение и последстви�
 
 - [JSON-диагностика doctor](DIAGNOSTICS_JSON.md)
 - [Performance & Scalability — руководство](PERFORMANCE_SCALABILITY.md)
+- [ForgeDB v1.7.0 — Advanced Storage Engine](releases/V1.7.0.md)
 - [ForgeDB v1.6.0 — Performance & Scalability](releases/V1.6.0.md)
 - [ForgeDB v1.5.0 — Consistent Backup & Transaction Engine II](releases/V1.5.0.md)
 - [ForgeDB v1.4.1 — Critical Reliability Patch](releases/V1.4.1.md)
