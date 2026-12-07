@@ -47,8 +47,8 @@ pub(crate) fn decode_rle(payload: &[u8], component: &'static str) -> Result<Vec<
             observed: declared as u64,
         });
     }
-    let runs = &payload[4..];
-    if runs.is_empty() || runs.len() % 2 != 0 || payload.len() >= declared {
+    let (runs, remainder) = payload[4..].as_chunks::<2>();
+    if runs.is_empty() || !remainder.is_empty() || payload.len() >= declared {
         return Err(Error::corruption(
             component,
             "invalid RLE framing or non-beneficial encoding",
@@ -56,7 +56,7 @@ pub(crate) fn decode_rle(payload: &[u8], component: &'static str) -> Result<Vec<
     }
     // Prove the full run sum and every nonzero count before allocation.
     let mut actual = 0usize;
-    for run in runs.chunks_exact(2) {
+    for run in runs {
         if run[0] == 0 {
             return Err(Error::corruption(component, "zero RLE run"));
         }
@@ -69,7 +69,7 @@ pub(crate) fn decode_rle(payload: &[u8], component: &'static str) -> Result<Vec<
         return Err(Error::corruption(component, "RLE decoded length mismatch"));
     }
     let mut bytes = Vec::with_capacity(declared);
-    for run in runs.chunks_exact(2) {
+    for run in runs {
         bytes.resize(bytes.len() + run[0] as usize, run[1]);
     }
     Ok(bytes)
