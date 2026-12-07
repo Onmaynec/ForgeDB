@@ -32,7 +32,7 @@ def verify(exe, db, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0"])
+    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0", "v1.6.0"])
     base = parser.parse_args().baseline
     current_target = ROOT / "target" / "release" / EXE
     run("cargo", "build", "--locked", "--release", "-p", "forgedb-cli")
@@ -70,6 +70,17 @@ def main():
             run(current_target, "compact", db)
             run(current_target, "checkpoint", db)
             verify(previous, db, expected)
+
+            # A physical checkpoint keeps the standard storage layout. Older
+            # readers must open it without any migration or rewrite.
+            checkpoint = root / "physical-checkpoint"
+            run(current_target, "physical-checkpoint", db, checkpoint)
+            verify(previous, checkpoint, expected)
+            run(current_target, "delete-range", checkpoint, "sst", "stt", "1")
+            expected_checkpoint = dict(expected)
+            expected_checkpoint["sst"] = b""
+            verify(previous, checkpoint, expected_checkpoint)
+            verify(current_target, db, expected)
 
             archive_new = root / "new.fdbk"
             run(current_target, "export", db, archive_new)
