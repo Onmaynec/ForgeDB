@@ -192,7 +192,7 @@ impl StorageEngine {
 
         let build_result = (|| -> Result<_> {
             let temporary_directory = self.directory.join(TEMP_DIRECTORY_NAME);
-            let metadata = build_table(
+            let metadata = build_table_with_compression(
                 filesystem,
                 TableBuildRequest::new(
                     &self.directory,
@@ -207,6 +207,7 @@ impl StorageEngine {
                         bloom_bits_per_key: self.options.bloom_bits_per_key,
                     },
                 ),
+                self.table_compression(),
             )?;
             let reader = TableReader::open(
                 filesystem,

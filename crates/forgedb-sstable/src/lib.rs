@@ -4,6 +4,7 @@
 mod bloom;
 mod cache;
 mod checksum;
+mod compression;
 mod handle_pool;
 
 pub use cache::{BlockCache, CacheStats};
@@ -29,6 +30,26 @@ pub const BLOCK_TRAILER_SIZE: usize = 8;
 pub const SSTABLE_FORMAT_VERSION: u16 = 1;
 pub const CHECKSUM_TYPE_CRC32C: u8 = 1;
 pub const COMPRESSION_NONE: u8 = 0;
+pub const SSTABLE_COMPRESSED_FORMAT_VERSION: u16 = 2;
+const COMPRESSION_RLE: u8 = 1;
+
+/// Explicit opt-in; V1 is still the default writer format.
+/// V2 uses RLE only for beneficial blocks up to 64 KiB decoded size.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TableCompression {
+    #[default]
+    None,
+    Rle,
+}
+
+impl TableCompression {
+    fn format_version(self) -> u16 {
+        match self {
+            Self::None => SSTABLE_FORMAT_VERSION,
+            Self::Rle => SSTABLE_COMPRESSED_FORMAT_VERSION,
+        }
+    }
+}
 
 const SST_MAGIC: &[u8; 8] = b"FORGESST";
 const FOOTER_MAGIC: &[u8; 8] = b"FGSSTEND";
@@ -331,6 +352,7 @@ pub struct TableReader {
     pool: Option<Arc<TableHandlePool>>,
     identity: DatabaseId,
     file_size: u64,
+    format_version: u16,
     meta: TableMeta,
     index: Arc<Vec<IndexEntry>>,
     filter: Arc<BloomFilter>,
@@ -422,7 +444,7 @@ impl TableReader {
             "read_sstable_footer",
         )?;
         let (filter_handle, index_handle, properties_handle) =
-            decode_footer(&footer_bytes, physical_size, footer_offset)?;
+            decode_footer(&footer_bytes, physical_size, footer_offset, header.version)?;
         ensure_non_overlapping(&[filter_handle, index_handle, properties_handle])?;
 
         let filter_bytes = read_checked_block_at(
@@ -432,6 +454,7 @@ impl TableReader {
             physical_size,
             footer_offset,
             "SSTable filter block",
+            SSTABLE_FORMAT_VERSION,
         )?;
         let index_bytes = read_checked_block_at(
             &mut reader,
@@ -440,6 +463,7 @@ impl TableReader {
             physical_size,
             footer_offset,
             "SSTable index block",
+            SSTABLE_FORMAT_VERSION,
         )?;
         let properties_bytes = read_checked_block_at(
             &mut reader,
@@ -448,6 +472,7 @@ impl TableReader {
             physical_size,
             footer_offset,
             "SSTable properties block",
+            SSTABLE_FORMAT_VERSION,
         )?;
         let filter_payload = filter_bytes.as_slice();
         let index_payload = index_bytes.as_slice();
@@ -463,7 +488,7 @@ impl TableReader {
         let mut handles = index.iter().map(|entry| entry.handle).collect::<Vec<_>>();
         handles.extend([filter_handle, index_handle, properties_handle]);
         ensure_non_overlapping(&handles)?;
-        let properties = decode_properties(properties_payload, limits)?;
+        let properties = decode_properties(properties_payload, limits, header.version)?;
         if properties.data_block_count != index.len() as u64 {
             return Err(Error::corruption(
                 "SSTable properties",
@@ -484,11 +509,18 @@ impl TableReader {
             pool: None,
             identity: expected_database_id,
             file_size: physical_size,
+            format_version: header.version,
             meta: expected_meta.clone(),
             index: Arc::new(index),
             filter: Arc::new(filter),
             limits: *limits,
         })
+    }
+
+    /// Validated on-disk SST format version for the shared streaming decoder.
+    #[must_use]
+    pub const fn format_version(&self) -> u16 {
+        self.format_version
     }
 
     /// Selects only data blocks that can intersect the inclusive key bounds.
@@ -720,6 +752,7 @@ impl TableReader {
                     self.file_size,
                     footer_offset,
                     component,
+                    self.format_version,
                 )
             });
         }
@@ -738,6 +771,7 @@ impl TableReader {
             self.file_size,
             footer_offset,
             component,
+            self.format_version,
         )
     }
 
@@ -757,6 +791,16 @@ pub fn build_table<F: FileSystem>(
     filesystem: &F,
     request: TableBuildRequest<'_>,
 ) -> Result<TableMeta> {
+    build_table_with_compression(filesystem, request, TableCompression::None)
+}
+
+/// Builds an opt-in V2 table when Rle is selected; existing builder writes V1.
+pub fn build_table_with_compression<F: FileSystem>(
+    filesystem: &F,
+    request: TableBuildRequest<'_>,
+    compression: TableCompression,
+) -> Result<TableMeta> {
+    let format_version = compression.format_version();
     let TableBuildRequest {
         database_directory,
         temporary_directory,
@@ -806,6 +850,7 @@ pub fn build_table<F: FileSystem>(
         file_number,
         smallest_sequence,
         largest_sequence,
+        format_version,
     );
     let mut file = filesystem.create_writable(&temp_path)?;
     file.write_all(&header)
@@ -825,7 +870,8 @@ pub fn build_table<F: FileSystem>(
                 reason: "непустой data block не имеет последнего ключа".to_owned(),
             })?;
             let payload = data_builder.finish()?;
-            let handle = write_block(&mut file, &temp_path, &payload, &mut offset)?;
+            let handle =
+                write_data_block(&mut file, &temp_path, &payload, &mut offset, compression)?;
             index_entries.push((separator, handle));
             data_block_count = data_block_count
                 .checked_add(1)
@@ -844,7 +890,7 @@ pub fn build_table<F: FileSystem>(
             reason: "непустой data block не имеет последнего ключа".to_owned(),
         })?;
         let payload = data_builder.finish()?;
-        let handle = write_block(&mut file, &temp_path, &payload, &mut offset)?;
+        let handle = write_data_block(&mut file, &temp_path, &payload, &mut offset, compression)?;
         index_entries.push((separator, handle));
         data_block_count = data_block_count
             .checked_add(1)
@@ -879,10 +925,15 @@ pub fn build_table<F: FileSystem>(
         filter_handle.length,
         limits,
     )?;
-    let properties_payload = encode_properties(&properties)?;
+    let properties_payload = encode_properties(&properties, compression)?;
     let properties_handle = write_block(&mut file, &temp_path, &properties_payload, &mut offset)?;
 
-    let footer = encode_footer(filter_handle, index_handle, properties_handle)?;
+    let footer = encode_footer(
+        filter_handle,
+        index_handle,
+        properties_handle,
+        format_version,
+    )?;
     file.write_all(&footer)
         .map_err(|source| Error::io("write_sstable_footer", Some(temp_path.clone()), source))?;
     offset = offset
@@ -934,6 +985,7 @@ pub fn build_table<F: FileSystem>(
 
 #[derive(Clone, Copy, Debug)]
 struct Header {
+    version: u16,
     smallest_sequence: SequenceNumber,
     largest_sequence: SequenceNumber,
 }
@@ -943,10 +995,11 @@ fn encode_header(
     file_number: u64,
     smallest_sequence: SequenceNumber,
     largest_sequence: SequenceNumber,
+    version: u16,
 ) -> [u8; SST_HEADER_SIZE] {
     let mut output = [0_u8; SST_HEADER_SIZE];
     output[0..8].copy_from_slice(SST_MAGIC);
-    output[8..10].copy_from_slice(&SSTABLE_FORMAT_VERSION.to_le_bytes());
+    output[8..10].copy_from_slice(&version.to_le_bytes());
     output[10..12].copy_from_slice(&(SST_HEADER_SIZE as u16).to_le_bytes());
     output[12..16].copy_from_slice(&0_u32.to_le_bytes());
     output[16..32].copy_from_slice(database_id.as_bytes());
@@ -971,12 +1024,15 @@ fn decode_header(
         return Err(Error::corruption("SSTable header", "неверная сигнатура"));
     }
     let version = read_u16(input, 8, "SSTable header")?;
-    if version != SSTABLE_FORMAT_VERSION {
+    if !matches!(
+        version,
+        SSTABLE_FORMAT_VERSION | SSTABLE_COMPRESSED_FORMAT_VERSION
+    ) {
         return Err(Error::UnsupportedFormat {
             component: "SSTable",
             found: u32::from(version),
             minimum_supported: u32::from(SSTABLE_FORMAT_VERSION),
-            maximum_supported: u32::from(SSTABLE_FORMAT_VERSION),
+            maximum_supported: u32::from(SSTABLE_COMPRESSED_FORMAT_VERSION),
         });
     }
     if usize::from(read_u16(input, 10, "SSTable header")?) != SST_HEADER_SIZE {
@@ -1010,6 +1066,7 @@ fn decode_header(
         ));
     }
     Ok(Header {
+        version,
         smallest_sequence: SequenceNumber::new(read_u64(input, 40, "SSTable header")?)
             .map_err(|_| Error::corruption("SSTable header", "smallest_sequence равен нулю"))?,
         largest_sequence: SequenceNumber::new(read_u64(input, 48, "SSTable header")?)
@@ -1021,12 +1078,13 @@ fn encode_footer(
     filter: BlockHandle,
     index: BlockHandle,
     properties: BlockHandle,
+    version: u16,
 ) -> Result<[u8; SST_FOOTER_SIZE]> {
     let mut output = [0_u8; SST_FOOTER_SIZE];
     filter.encode(&mut output[0..16])?;
     index.encode(&mut output[16..32])?;
     properties.encode(&mut output[32..48])?;
-    output[48..50].copy_from_slice(&SSTABLE_FORMAT_VERSION.to_le_bytes());
+    output[48..50].copy_from_slice(&version.to_le_bytes());
     output[50..52].copy_from_slice(&0_u16.to_le_bytes());
     let checksum = crc32c(&output[..52]);
     output[52..56].copy_from_slice(&checksum.to_le_bytes());
@@ -1038,6 +1096,7 @@ fn decode_footer(
     input: &[u8],
     file_size: u64,
     footer_offset: u64,
+    expected_version: u16,
 ) -> Result<(BlockHandle, BlockHandle, BlockHandle)> {
     if input.len() != SST_FOOTER_SIZE {
         return Err(Error::corruption(
@@ -1049,13 +1108,11 @@ fn decode_footer(
         return Err(Error::corruption("SSTable footer", "неверная сигнатура"));
     }
     let version = read_u16(input, 48, "SSTable footer")?;
-    if version != SSTABLE_FORMAT_VERSION {
-        return Err(Error::UnsupportedFormat {
-            component: "SSTable footer",
-            found: u32::from(version),
-            minimum_supported: u32::from(SSTABLE_FORMAT_VERSION),
-            maximum_supported: u32::from(SSTABLE_FORMAT_VERSION),
-        });
+    if version != expected_version {
+        return Err(Error::corruption(
+            "SSTable footer",
+            "format version differs from header",
+        ));
     }
     if read_u16(input, 50, "SSTable footer")? != 0 {
         return Err(Error::corruption(
@@ -1101,8 +1158,33 @@ fn write_block<W: WritableFile>(
     payload: &[u8],
     offset: &mut u64,
 ) -> Result<BlockHandle> {
+    write_block_with_tag(file, path, payload, offset, COMPRESSION_NONE)
+}
+
+fn write_data_block<W: WritableFile>(
+    file: &mut W,
+    path: &Path,
+    payload: &[u8],
+    offset: &mut u64,
+    compression: TableCompression,
+) -> Result<BlockHandle> {
+    if compression == TableCompression::Rle
+        && let Some(encoded) = compression::encode_rle(payload)
+    {
+        return write_block_with_tag(file, path, &encoded, offset, COMPRESSION_RLE);
+    }
+    write_block(file, path, payload, offset)
+}
+
+fn write_block_with_tag<W: WritableFile>(
+    file: &mut W,
+    path: &Path,
+    payload: &[u8],
+    offset: &mut u64,
+    tag: u8,
+) -> Result<BlockHandle> {
     let mut trailer_prefix = [0_u8; 4];
-    trailer_prefix[0] = COMPRESSION_NONE;
+    trailer_prefix[0] = tag;
     trailer_prefix[1] = CHECKSUM_TYPE_CRC32C;
     let checksum = !forgedb_core::extend_crc32c(
         forgedb_core::extend_crc32c(u32::MAX, payload),
@@ -1160,6 +1242,7 @@ fn read_exact_at<R: Read + Seek + ?Sized>(
 
 /// Сначала проверяет физические границы блока, затем CRC32C/trailer. В памяти
 /// одновременно удерживается только один выбранный блок, а не весь SSTable.
+#[allow(clippy::too_many_arguments)]
 fn read_checked_block_at<R: Read + Seek + ?Sized>(
     reader: &mut R,
     path: &Path,
@@ -1167,6 +1250,7 @@ fn read_checked_block_at<R: Read + Seek + ?Sized>(
     file_size: u64,
     footer_offset: u64,
     component: &'static str,
+    format_version: u16,
 ) -> Result<Vec<u8>> {
     handle.validate(file_size, footer_offset, component)?;
     let length = usize::try_from(handle.length).map_err(|_| Error::ResourceLimit {
@@ -1182,37 +1266,7 @@ fn read_checked_block_at<R: Read + Seek + ?Sized>(
         &mut buffer,
         "read_sstable_block",
     )?;
-    let relative_handle = BlockHandle {
-        offset: 0,
-        length: handle.length,
-    };
-    let length = read_block(&buffer, relative_handle, component)?.len();
-    buffer.truncate(length);
-    Ok(buffer)
-}
-
-fn read_block<'a>(
-    bytes: &'a [u8],
-    handle: BlockHandle,
-    component: &'static str,
-) -> Result<&'a [u8]> {
-    let start = usize::try_from(handle.offset).map_err(|_| Error::ResourceLimit {
-        resource: "sstable_block_offset",
-        limit: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-        observed: handle.offset,
-    })?;
-    let length = usize::try_from(handle.length).map_err(|_| Error::ResourceLimit {
-        resource: "sstable_block_length",
-        limit: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
-        observed: handle.length,
-    })?;
-    let end = start
-        .checked_add(length)
-        .ok_or_else(|| Error::corruption(component, "block range переполнен"))?;
-    let block = bytes
-        .get(start..end)
-        .ok_or_else(|| Error::corruption(component, "block выходит за границы файла"))?;
-    checked_block_payload(block, component, true)
+    decode_checked_data_payload(buffer, component, true, format_version)
 }
 
 /// Shared trailer and CRC verification; metadata checks always use true.
@@ -1223,6 +1277,54 @@ pub fn checked_block_payload<'a>(
     component: &'static str,
     verify_checksums: bool,
 ) -> Result<&'a [u8]> {
+    let (payload, tag) = checked_block_parts(block, component, verify_checksums)?;
+    if tag != COMPRESSION_NONE {
+        return Err(Error::UnsupportedFormat {
+            component,
+            found: u32::from(tag),
+            minimum_supported: 0,
+            maximum_supported: 0,
+        });
+    }
+    Ok(payload)
+}
+
+/// Shared owned decoder for point reads, streaming read and deep verify.
+#[doc(hidden)]
+pub fn decode_checked_data_payload(
+    mut block: Vec<u8>,
+    component: &'static str,
+    verify_checksums: bool,
+    format_version: u16,
+) -> Result<Vec<u8>> {
+    let (payload, tag) = checked_block_parts(&block, component, verify_checksums)?;
+    match tag {
+        COMPRESSION_NONE => {
+            let len = payload.len();
+            block.truncate(len);
+            Ok(block)
+        }
+        COMPRESSION_RLE if format_version == SSTABLE_COMPRESSED_FORMAT_VERSION => {
+            compression::decode_rle(payload, component)
+        }
+        _ => Err(Error::UnsupportedFormat {
+            component,
+            found: u32::from(tag),
+            minimum_supported: 0,
+            maximum_supported: if format_version == SSTABLE_COMPRESSED_FORMAT_VERSION {
+                1
+            } else {
+                0
+            },
+        }),
+    }
+}
+
+fn checked_block_parts<'a>(
+    block: &'a [u8],
+    component: &'static str,
+    verify_checksums: bool,
+) -> Result<(&'a [u8], u8)> {
     let payload_end = block
         .len()
         .checked_sub(BLOCK_TRAILER_SIZE)
@@ -1239,14 +1341,6 @@ pub fn checked_block_payload<'a>(
             "reserved trailer bytes не равны нулю",
         ));
     }
-    if compression != COMPRESSION_NONE {
-        return Err(Error::UnsupportedFormat {
-            component,
-            found: u32::from(compression),
-            minimum_supported: u32::from(COMPRESSION_NONE),
-            maximum_supported: u32::from(COMPRESSION_NONE),
-        });
-    }
     if checksum_type != CHECKSUM_TYPE_CRC32C {
         return Err(Error::UnsupportedFormat {
             component,
@@ -1259,7 +1353,7 @@ pub fn checked_block_payload<'a>(
     if verify_checksums && crc32c(&block[..payload_end + 4]) != stored {
         return Err(Error::corruption(component, "CRC32C не совпадает"));
     }
-    Ok(payload)
+    Ok((payload, compression))
 }
 
 struct DataBlockBuilder {
@@ -1776,9 +1870,12 @@ fn build_properties(
     })
 }
 
-fn encode_properties(properties: &TableProperties) -> Result<Vec<u8>> {
+fn encode_properties(
+    properties: &TableProperties,
+    compression: TableCompression,
+) -> Result<Vec<u8>> {
     let mut fields = Vec::<(u16, Vec<u8>)>::new();
-    push_u16_field(&mut fields, 1, SSTABLE_FORMAT_VERSION);
+    push_u16_field(&mut fields, 1, compression.format_version());
     push_u64_field(&mut fields, 2, properties.file_number);
     push_u64_field(&mut fields, 3, properties.entry_count);
     push_u64_field(&mut fields, 4, properties.value_count);
@@ -1794,7 +1891,15 @@ fn encode_properties(properties: &TableProperties) -> Result<Vec<u8>> {
     push_u64_field(&mut fields, 14, properties.data_block_count);
     push_u64_field(&mut fields, 15, properties.index_size);
     push_u64_field(&mut fields, 16, properties.filter_size);
-    push_u8_field(&mut fields, 17, COMPRESSION_NONE);
+    push_u8_field(
+        &mut fields,
+        17,
+        if compression == TableCompression::Rle {
+            COMPRESSION_RLE
+        } else {
+            COMPRESSION_NONE
+        },
+    );
     push_u64_field(&mut fields, 18, properties.creation_unix_ms);
     push_bytes_field(
         &mut fields,
@@ -1825,7 +1930,11 @@ fn encode_properties(properties: &TableProperties) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-fn decode_properties(input: &[u8], limits: &Limits) -> Result<TableProperties> {
+fn decode_properties(
+    input: &[u8],
+    limits: &Limits,
+    expected_version: u16,
+) -> Result<TableProperties> {
     if input.len() < 8 || input.get(0..4) != Some(PROPERTIES_MAGIC.as_slice()) {
         return Err(Error::corruption(
             "SSTable properties",
@@ -1893,15 +2002,18 @@ fn decode_properties(input: &[u8], limits: &Limits) -> Result<TableProperties> {
         ));
     }
     let format = field_u16(&values, 1, "format_version")?;
-    if format != SSTABLE_FORMAT_VERSION {
-        return Err(Error::UnsupportedFormat {
-            component: "SSTable properties format",
-            found: u32::from(format),
-            minimum_supported: u32::from(SSTABLE_FORMAT_VERSION),
-            maximum_supported: u32::from(SSTABLE_FORMAT_VERSION),
-        });
+    if format != expected_version {
+        return Err(Error::corruption(
+            "SSTable properties",
+            "format version differs from header",
+        ));
     }
-    if field_u8(&values, 17, "compression")? != COMPRESSION_NONE
+    let expected_compression = if format == SSTABLE_COMPRESSED_FORMAT_VERSION {
+        COMPRESSION_RLE
+    } else {
+        COMPRESSION_NONE
+    };
+    if field_u8(&values, 17, "compression")? != expected_compression
         || field_u32(&values, 20, "column_family")? != DEFAULT_COLUMN_FAMILY
         || field_u8(&values, 21, "checksum_type")? != CHECKSUM_TYPE_CRC32C
         || field_bytes(&values, 19, "comparator")?
@@ -2867,7 +2979,7 @@ mod tests {
         let path = directory.join(sst_file_name(9));
         let mut bytes = fs::read(&path)
             .map_err(|source| Error::io("read_test_sstable", Some(path.clone()), source))?;
-        bytes[8..10].copy_from_slice(&2_u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&3_u16.to_le_bytes());
         let checksum = crc32c(&bytes[..60]);
         bytes[60..64].copy_from_slice(&checksum.to_le_bytes());
         fs::write(&path, bytes)

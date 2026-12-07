@@ -319,7 +319,7 @@ impl StorageEngine {
                         return Err(Error::io("stat_compaction_output", Some(path), error));
                     }
                 }
-                let metadata = build_table(
+                let metadata = build_table_with_compression(
                     &filesystem,
                     TableBuildRequest::new(
                         &self.directory,
@@ -334,6 +334,7 @@ impl StorageEngine {
                             bloom_bits_per_key: self.options.bloom_bits_per_key,
                         },
                     ),
+                    self.table_compression(),
                 )?;
                 let reader = TableReader::open(
                     &filesystem,

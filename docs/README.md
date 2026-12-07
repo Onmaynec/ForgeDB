@@ -2,7 +2,7 @@
 
 <img src="assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.6.0 — Performance & Scalability** · справочник по библиотеке и CLI.
+**v1.7.0 — Advanced Storage Engine** · справочник по библиотеке и CLI.
 
 [README проекта](../README.md) · [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases) · [История изменений](../CHANGELOG.md)
 
@@ -20,6 +20,8 @@
 - [Подготовка Rust-пакетов к публикации](REGISTRY.md)
 
 ## Архитектура и API
+
+- [Advanced Storage Engine: управление families, транзакции и checkpoints](ADVANCED_STORAGE_ENGINE.md)
 
 - [Схема движка, модули и жизненный цикл](ARCHITECTURE.md)
 - [Атомарная запись и фиксация WAL](WRITE_PATH.md)
@@ -64,6 +66,7 @@
 - [CURRENT V1 — ссылка на MANIFEST](formats/CURRENT_V1.md)
 - [Internal Key V1 — внутренний ключ](formats/INTERNAL_KEY_V1.md)
 - [WAL V1 — журнал записи](formats/WAL_V1.md)
+- [SSTable V2 — опциональный RLE](formats/SSTABLE_V2.md)
 - [SSTable V1 — блоки, индекс и фильтр](formats/SSTABLE_V1.md)
 - [MANIFEST V1 — прежний формат](formats/MANIFEST_V1.md)
 - [MANIFEST V2 — топология уровней](formats/MANIFEST_V2.md)
@@ -101,12 +104,17 @@ ADR описывают контекст, решение и последстви�
 
 - [ADR 0029 — Bounded compaction и общий SST codec](adr/0029-bounded-scalability.md)
 
+- [ADR 0030 — Координация families и точные предикаты](adr/0030-coordinated-families-predicates.md)
+- [ADR 0031 — SST V2 и range deletion](adr/0031-sst-v2-range-deletion.md)
+- [ADR 0032 — Physical checkpoint, incremental и PITR](adr/0032-physical-checkpoints.md)
+
 ## История выпусков
 
 Исторические заметки сохранены в исходном виде.
 
 - [JSON-диагностика doctor](DIAGNOSTICS_JSON.md)
 - [Performance & Scalability — руководство](PERFORMANCE_SCALABILITY.md)
+- [ForgeDB v1.7.0 — Advanced Storage Engine](releases/V1.7.0.md)
 - [ForgeDB v1.6.0 — Performance & Scalability](releases/V1.6.0.md)
 - [ForgeDB v1.5.0 — Consistent Backup & Transaction Engine II](releases/V1.5.0.md)
 - [ForgeDB v1.4.1 — Critical Reliability Patch](releases/V1.4.1.md)

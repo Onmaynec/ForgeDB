@@ -30,6 +30,7 @@ pub(crate) struct SstEntryCursor {
     metadata: TableMeta,
     limits: Limits,
     verify_checksums: bool,
+    format_version: u16,
     data_handles: Vec<BlockHandle>,
     separators: Vec<InternalKey>,
     full_scan: bool,
@@ -122,7 +123,7 @@ impl SstEntryCursor {
     ) -> Result<Self> {
         // For ordinary scans the immutable VersionSet already pins a validated
         // reader/index. Deep verification and compaction reopen metadata.
-        let (blocks, full_scan) = {
+        let (blocks, full_scan, format_version) = {
             let fresh;
             let reader = if let Some(reader) = validated_reader {
                 reader
@@ -140,7 +141,8 @@ impl SstEntryCursor {
                 )?;
                 &fresh
             };
-            reader.scan_blocks(bounds.0, bounds.1)
+            let (blocks, full_scan) = reader.scan_blocks(bounds.0, bounds.1);
+            (blocks, full_scan, reader.format_version())
         };
         let (mut separators, mut data_handles): (Vec<_>, Vec<_>) = blocks
             .into_iter()
@@ -196,6 +198,7 @@ impl SstEntryCursor {
             metadata: metadata.clone(),
             limits: *limits,
             verify_checksums,
+            format_version,
             data_handles,
             separators,
             full_scan,
@@ -296,6 +299,7 @@ impl SstEntryCursor {
                 bytes,
                 "SSTable data block",
                 self.verify_checksums,
+                self.format_version,
             );
         }
         // One adjacent encoded block only; no extra file/worker. If the
@@ -347,6 +351,7 @@ impl SstEntryCursor {
             bytes,
             "SSTable data block",
             self.verify_checksums,
+            self.format_version,
         )
     }
 
@@ -598,15 +603,13 @@ fn read_exact_at(
 
 fn check_block(
     path: &Path,
-    mut block: Vec<u8>,
+    block: Vec<u8>,
     component: &'static str,
     verify_checksums: bool,
+    format_version: u16,
 ) -> Result<Vec<u8>> {
-    let len = forgedb_sstable::checked_block_payload(&block, component, verify_checksums)
-        .map_err(|error| with_path(error, path))?
-        .len();
-    block.truncate(len);
-    Ok(block)
+    forgedb_sstable::decode_checked_data_payload(block, component, verify_checksums, format_version)
+        .map_err(|error| with_path(error, path))
 }
 
 fn decode_data_block(path: &Path, payload: &[u8], limits: Limits) -> Result<Vec<TableEntry>> {

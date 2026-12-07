@@ -32,7 +32,7 @@ def verify(exe, db, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0"])
+    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0", "v1.6.0"])
     base = parser.parse_args().baseline
     current_target = ROOT / "target" / "release" / EXE
     run("cargo", "build", "--locked", "--release", "-p", "forgedb-cli")
@@ -76,7 +76,27 @@ def main():
             restored_old = root / "restored-old"
             run(previous, "restore", archive_new, restored_old)
             verify(previous, restored_old, expected)
-            print(f"Совместимость {base} ↔ текущая версия подтверждена: WAL, SST, CF и LOGICAL_ARCHIVE.")
+            physical = root / "physical"
+            run(current_target, "physical-checkpoint", db, physical)
+            verify(previous, physical, expected)
+            if base == "v1.6.0":
+                # V2 explicitly rejects older readers, with migration via logical export.
+                compressed = root / "compressed"
+                run("cargo", "run", "--locked", "--release", "-p", "forgedb",
+                    "--example", "compressed_compat", "--", compressed)
+                rejected = subprocess.run([str(previous), "get", str(compressed), "compressed"],
+                                          capture_output=True, check=False)
+                if rejected.returncode == 0:
+                    raise RuntimeError("v1.6.0 неожиданно приняла SST V2")
+                if output(current_target, "get", compressed, "compressed") != b"x" * 4096:
+                    raise RuntimeError("Новый reader не читает SST V2")
+                compressed_archive = root / "compressed.fdbk"
+                run(current_target, "export", compressed, compressed_archive)
+                downgraded = root / "downgraded"
+                run(previous, "restore", compressed_archive, downgraded)
+                if output(previous, "get", downgraded, "compressed") != b"x" * 4096:
+                    raise RuntimeError("Логическая миграция V2 → V1 не удалась")
+            print(f"Совместимость {base} ↔ текущая версия подтверждена: WAL, SST V1, CF, LOGICAL_ARCHIVE и physical checkpoint.")
         finally:
             # Worktree создан только этим тестом во временном каталоге.
             run("git", "worktree", "remove", "--force", old)

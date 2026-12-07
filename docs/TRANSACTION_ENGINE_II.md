@@ -2,7 +2,7 @@
 
 [Документация](README.md) · [ForgeDB](../README.md) · [ADR 0027](adr/0027-transaction-engine-ii.md)
 
-> Стабильный API ForgeDB v1.5.0.
+> Исторический контракт v1.5.0. В v1.7.0 family fence заменён точной validation диапазонов; см. [Advanced Storage Engine](ADVANCED_STORAGE_ENGINE.md).
 
 | Этап | Результат | Критерии |
 |---|---|---|

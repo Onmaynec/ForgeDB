@@ -7,8 +7,8 @@ mod diagnostics_json;
 mod fql;
 
 use forgedb::{
-    ColumnFamilies, ColumnFamilyId, Database, Error, FileInventory, Options, ReadOptions,
-    RecoveryPlan, Result, VerifyOptions, WriteOptions,
+    ColumnFamilies, ColumnFamilyId, Database, Error, FileInventory, Options,
+    PhysicalCheckpointLimits, ReadOptions, RecoveryPlan, Result, VerifyOptions, WriteOptions,
 };
 
 fn main() {
@@ -49,6 +49,112 @@ fn run() -> Result<()> {
             let target = PathBuf::from(required(&mut arguments, "new_database")?);
             ensure_no_extra(arguments)?;
             archive::restore(&input, &target)
+        }
+        "physical-checkpoint" => {
+            let path = PathBuf::from(required(&mut arguments, "database")?);
+            let target = PathBuf::from(required(&mut arguments, "new_database")?);
+            let max_bytes = arguments
+                .next()
+                .map(|value| {
+                    value.parse::<u64>().map_err(|_| {
+                        Error::invalid_argument("max_bytes", "ожидается целое число байтов")
+                    })
+                })
+                .transpose()?
+                .unwrap_or(u64::MAX);
+            ensure_no_extra(arguments)?;
+            let group = ColumnFamilies::open(
+                path,
+                Options {
+                    read_only: true,
+                    create_if_missing: false,
+                    ..Options::default()
+                },
+            )?;
+            let report = group.physical_checkpoint(
+                target,
+                PhysicalCheckpointLimits {
+                    max_bytes,
+                    ..PhysicalCheckpointLimits::default()
+                },
+            )?;
+            group.close()?;
+            println!(
+                "physical checkpoint: families={} files={} bytes={}",
+                report.families.len(),
+                report.files,
+                report.bytes
+            );
+            Ok(())
+        }
+        "delete-range" => {
+            let path = PathBuf::from(required(&mut arguments, "path")?);
+            let start = required(&mut arguments, "start")?.into_bytes();
+            let end = required(&mut arguments, "end_exclusive")?.into_bytes();
+            let max_keys = required(&mut arguments, "max_keys")?
+                .parse::<usize>()
+                .map_err(|_| Error::invalid_argument("max_keys", "ожидается целое число"))?;
+            ensure_no_extra(arguments)?;
+            let db = Database::open(
+                path,
+                Options {
+                    create_if_missing: false,
+                    ..Options::default()
+                },
+            )?;
+            let count = db.delete_range_bounded(start..end, max_keys, WriteOptions::sync())?;
+            db.close()?;
+            println!("deleted={count}");
+            Ok(())
+        }
+        "maintenance-all" => {
+            let path = required(&mut arguments, "path")?;
+            let action = match required(&mut arguments, "action")?.as_str() {
+                "flush" => forgedb::FamilyMaintenance::Flush,
+                "compact" => forgedb::FamilyMaintenance::Compact,
+                "checkpoint-manifest" => forgedb::FamilyMaintenance::CheckpointManifest,
+                _ => {
+                    return Err(Error::invalid_argument(
+                        "action",
+                        "flush | compact | checkpoint-manifest",
+                    ));
+                }
+            };
+            ensure_no_extra(arguments)?;
+            let families = ColumnFamilies::open(
+                path,
+                Options {
+                    create_if_missing: false,
+                    ..Options::default()
+                },
+            )?;
+            let reports = families.maintain_all(action, 1025)?;
+            let mut first_error = None;
+            for report in reports {
+                match report.result {
+                    Ok(stats) => println!(
+                        "{}\t{}\tOK\tlive_sst_bytes={}",
+                        report.family.id.get(),
+                        report.family.name,
+                        stats.live_sst_bytes
+                    ),
+                    Err(error) => {
+                        eprintln!(
+                            "{}\t{}\tERROR: {error}",
+                            report.family.id.get(),
+                            report.family.name
+                        );
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
+                }
+            }
+            families.close()?;
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+            Ok(())
         }
         "doctor" => {
             let path = PathBuf::from(required(&mut arguments, "path")?);
@@ -813,6 +919,9 @@ fn usage() -> String {
         "  forgedb export <каталог> <new-archive.fdbk>",
         "  forgedb archive-verify <archive.fdbk>",
         "  forgedb restore <archive.fdbk> <new-каталог>",
+        "  forgedb physical-checkpoint <каталог> <new-каталог> [max-bytes]",
+        "  forgedb maintenance-all <каталог> <flush|compact|checkpoint-manifest>",
+        "  forgedb delete-range <каталог> <start> <end-exclusive> <max-keys>",
         "  forgedb put <каталог> <ключ> <значение> [--sync|--no-sync]",
         "  forgedb get <каталог> <ключ>",
         "  forgedb fql <каталог> \"<одна FQL команда>\" [--read-only]",

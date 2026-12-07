@@ -52,6 +52,17 @@ impl OwnedRange {
         }
     }
 
+    pub(crate) fn bound_bytes(&self) -> usize {
+        let (start, end) = self.pruning_bounds();
+        start
+            .map_or(0, <[u8]>::len)
+            .saturating_add(end.map_or(0, <[u8]>::len))
+    }
+
+    pub(crate) fn is_past_end(&self, key: &[u8]) -> bool {
+        self.position(key) == RangePosition::After
+    }
+
     pub(crate) fn contains(&self, key: &[u8]) -> bool {
         self.position(key) == RangePosition::Inside
     }

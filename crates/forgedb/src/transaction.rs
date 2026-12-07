@@ -28,7 +28,7 @@ pub enum TransactionIsolation {
     /// Snapshot isolation with write-write conflict detection (legacy default).
     #[default]
     Snapshot,
-    /// Validate point reads as well as writes; range reads use a conservative family fence.
+    /// Validate point reads as well as writes; range reads validate mutations in the requested binary interval.
     Serializable,
 }
 
@@ -55,7 +55,8 @@ pub struct Transaction {
     max_tracked_reads: usize,
     max_tracked_bytes: usize,
     isolation: TransactionIsolation,
-    range_fence: bool,
+    predicates: Vec<OwnedRange>,
+    predicate_bytes: usize,
     savepoint_owner: DatabaseId,
     next_savepoint: u64,
     savepoints: Vec<(TransactionSavepoint, usize)>,
@@ -84,7 +85,8 @@ impl Transaction {
             max_tracked_reads,
             max_tracked_bytes,
             isolation,
-            range_fence: false,
+            predicates: Vec::new(),
+            predicate_bytes: 0,
             savepoint_owner: DatabaseId::random(),
             next_savepoint: 0,
             savepoints: Vec::new(),
@@ -161,6 +163,29 @@ impl Transaction {
             return Ok(Vec::new());
         }
 
+        // A successful non-empty-limit scan tracks the entire requested interval,
+        // not only returned rows. Duplicate intervals need no additional charge.
+        let track = self.isolation == TransactionIsolation::Serializable
+            && !self.predicates.contains(&owned);
+        if track {
+            let count = self.predicates.len().saturating_add(1);
+            let bytes = self.predicate_bytes.saturating_add(owned.bound_bytes());
+            if count > self.max_tracked_reads {
+                return Err(Error::ResourceLimit {
+                    resource: "transaction_predicates",
+                    limit: self.max_tracked_reads as u64,
+                    observed: count as u64,
+                });
+            }
+            if bytes > self.max_tracked_bytes {
+                return Err(Error::ResourceLimit {
+                    resource: "transaction_predicate_bytes",
+                    limit: self.max_tracked_bytes as u64,
+                    observed: bytes as u64,
+                });
+            }
+        }
+
         // The index owns each distinct key once, never a second value copy.
         // Batch indices preserve the original WAL mutation order.
         let mut pending: Vec<_> = self
@@ -230,8 +255,9 @@ impl Transaction {
             }
         }
 
-        if self.isolation == TransactionIsolation::Serializable {
-            self.range_fence = true;
+        if track {
+            self.predicate_bytes += owned.bound_bytes();
+            self.predicates.push(owned);
         }
         Ok(rows)
     }
@@ -399,7 +425,7 @@ impl Transaction {
             batch,
             write_options,
             serializable.then_some(&self.read_set),
-            serializable && self.range_fence,
+            &self.predicates,
         );
         self.clear_buffers();
         match result {
@@ -431,6 +457,8 @@ impl Transaction {
         self.latest_writes.clear();
         self.read_set.clear();
         self.read_set_bytes = 0;
+        self.predicates.clear();
+        self.predicate_bytes = 0;
         self.savepoints.clear();
         self.snapshot.take();
     }
@@ -612,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn serializable_range_fence_prevents_phantoms_and_disjoint_writes() -> Result<()> {
+    fn serializable_range_validation_rejects_phantoms_not_disjoint_writes() -> Result<()> {
         let directory = temporary_directory("range-fence")?;
         let database = Database::open(&directory, Options::default())?;
         for key in [b"p:phantom".as_slice(), b"other"] {
@@ -621,9 +649,13 @@ mod tests {
             let scan = reader.scan_prefix(b"p:", 10)?;
             assert!(scan.len() <= 1);
             database.put(key, b"new", WriteOptions::sync())?;
-            assert!(
-                matches!(reader.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys.is_empty())
-            );
+            if key == b"p:phantom" {
+                assert!(
+                    matches!(reader.commit(WriteOptions::sync()), Err(Error::Conflict { keys }) if keys.is_empty())
+                );
+            } else {
+                reader.commit(WriteOptions::sync())?;
+            }
         }
         let mut reader =
             database.begin_transaction_with_isolation(TransactionIsolation::Serializable)?;

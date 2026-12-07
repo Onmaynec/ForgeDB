@@ -4,6 +4,24 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
+## [1.7.0] — 2026-12-07
+
+- #78: optional cap резидентных named families, release idle с durable flush, общее
+  последовательное обслуживание и продолжение по ID, неизменный registry V1.
+- #85: точная validation binary predicate ranges (включая tombstones/ABA), bounded
+  predicate tracking и отсутствие ложных конфликтов disjoint ranges.
+- #84: opt-in SSTable V2 RLE с bounded decode, raw fallback, единый checksum path.
+  Атомарный bounded range deletion через WriteBatch V1; native range tombstones
+  спроектированы, но не введены в persisted storage.
+- #86: физический checkpoint с сохранением UUID/sequence/ID, no-replace
+  publication, восстановление и deep verify в staging, CLI `physical-checkpoint`.
+- #81: дополнительный bounded registry read; физическая копия не использует
+  hard links и отклоняет не-регулярные исходные файлы.
+- Default WAL/SST V1/MANIFEST/registry/archive сохраняют прежнюю совместимость;
+  opt-in SST V2 требует reader 1.7+, downgrade через логический архив.
+- Добавлена совместимость с v1.6.0 и регрессии новых путей. Mixed-family
+  atomic write, incremental backup/PITR и production soak остаются отдельными задачами.
+
 ## [1.6.0] — 2026-12-06
 
 - Bounded compaction fallback, metadata-only promotion, snapshot-safe single-key supersession и полный bottommost span.

@@ -373,6 +373,53 @@ impl VersionSet {
         Ok(newest)
     }
 
+    /// Exact predicate validation over raw versions (including deletions).
+    /// Read one candidate data block at a time; older tables are pruned.
+    pub(crate) fn changed_in_range(
+        &self,
+        range: &crate::iterator::OwnedRange,
+        after: Option<SequenceNumber>,
+        limits: &Limits,
+        identity: DatabaseId,
+        max_file_size: u64,
+    ) -> Result<bool> {
+        use crate::entry_cursor::EntryCursor;
+        let threshold = after.map_or(0, SequenceNumber::get);
+        let (lower, upper) = range.pruning_bounds();
+        for table in self.files_for_scan(lower, upper) {
+            if table.metadata().largest_sequence.get() <= threshold
+                || !range.overlaps(table.metadata())
+            {
+                continue;
+            }
+            let mut cursor = crate::sst_entry_cursor::SstEntryCursor::open_pooled_direction(
+                table.path(),
+                identity,
+                table.metadata(),
+                limits,
+                max_file_size,
+                true,
+                self.handle_pool(),
+                self.filesystem(),
+                false,
+                false,
+                (lower, upper),
+                Some(table.reader()),
+            )?;
+            while let Some(entry) = cursor.current() {
+                let key = &entry.internal_key;
+                if range.is_past_end(key.user_key()) {
+                    break;
+                }
+                if key.sequence().get() > threshold && range.contains(key.user_key()) {
+                    return Ok(true);
+                }
+                cursor.advance()?;
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn cache_stats(&self) -> Result<CacheStats> {
         self.block_cache.stats()
     }

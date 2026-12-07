@@ -1,43 +1,31 @@
-# ForgeDB v1.6.0 — Performance & Scalability
+# ForgeDB v1.7.0 — Advanced Storage Engine
 
-Стабильный выпуск: ограниченные планы compaction, снижение стоимости узких чтений,
-масштабирование транзакций и проверяемые конфигурации ресурсов. Persisted WAL V1,
-SSTable V1, MANIFEST V1/V2, registry V1 и LOGICAL_ARCHIVE V1 остаются совместимыми.
+Стабильный выпуск: координация ресурсов Column Families, более точная
+изоляция, ограниченное сжатие SST и проверяемые физические checkpoints.
 
-## Исправления и ускорения
+## Новое
+- #78: `open_coordinated`, `residency`, `release_idle`, `maintain` — cap
+  named handles, общий governor и последовательное обслуживание с continuation.
+  Активные leases защищены, eviction сохраняет даже DisableWal через flush.
+- #85: Serializable проверяет запрошенный binary range, включая phantom и
+  tombstone ABA, без family-wide false conflicts на disjoint writes.
+- #84: opt-in `TableCompression::Rle` создаёт SST V2 (bounded 64 KiB decoded
+  payload, raw fallback, CRC и единый parser); `delete_range_bounded` удаляет
+  keys атомарным WriteBatch через point tombstones.
+- #86: физическая копия базы/каталога в новый путь, сохранение UUID/sequence/CF
+  IDs, copy-only live files, readback и deep verify до no-replace publication.
+- CLI: `physical-checkpoint`, `delete-range`. Регрессии новой версии и
+  compatibility baseline v1.6.0; без новых зависимостей.
 
-- #63: fallback от полного overlap closure к старейшему L0 input, последовательная
-  разгрузка нижних уровней, metadata-only promotion без повторной записи SST.
-  Для доказуемо вытесненной одно-ключевой таблицы — проверка нового SST и
-  durable retirement старого; сохраняются версии, нужные active snapshots.
-  Неразрешимый budget всё ещё возвращает явный ResourceLimit.
-- #64: default mutable memtable 66 MiB вмещает ранее заявленные 64 MiB значения,
-  максимальный ключ и служебные расходы; предварительная проверка размера.
-- #71: range-aware B-tree seek, заряд только видимых memtable entries диапазона,
-  binary SST index seek в обоих направлениях; повторное использование validated index.
-- #72: MultiGet ограничивает сумму всех возвращаемых value bytes (включая дубликаты);
-  `multi_get_bounded` позволяет уменьшить лимит для запроса.
-- #73: индекс последней собственной mutation без повторного копирования values;
-  WAL order и savepoints сохраняются.
-- #75: единый SST V1 codec и CRC32C; deep verify читает блоки потоково.
-  Обычные reads и compaction больше не отключают checksum по legacy flag.
-- #76: внутренний StorageEngine разделён на bootstrap, write_path, flush,
-  maintenance и compaction; публичный Database API прежний.
-- #77: LowMemory, ReadHeavy, WriteHeavy и проверка парного ResourceLimits.
+## Совместимость
+По умолчанию SST V1, WAL V1, MANIFEST V1/V2, CURRENT/IDENTITY,
+registry и LOGICAL_ARCHIVE V1 остаются совместимы. SST V2 только по
+явному opt-in и требует reader >=1.7.0; downgrade через логический архив
+в новый каталог. Физическая копия V2 тоже требует reader >=1.7.
 
-## Наблюдаемость и проверка
+Native range tombstones, межсемейная write atomicity, incremental/PITR
+спроектированы, но не реализованы. #85 и #86 остаются частично выполненными,
+#80/#81 — открыты до полной целевой приёмки. Не заявляем длительные production
+soak, SBOM, подпись, воспроизводимость или универсальное ускорение.
 
-`Database::maintenance_stats` предоставляет накопленные file-size counters;
-добавлены focused performance regression gate, churn/amplification smoke,
-SHA-pinning внешних Actions, тесты 4 KiB compaction, MVCC и corruption.
-#74: метрики и сравнительные churn/cold/warm тесты; при 4 KiB 80/80
-successful flushes против 1/80 в v1.5.0, без перезаписи compaction outputs.
-См. [методику и ограничения](docs/PERFORMANCE_SCALABILITY.md).
-
-## Границы выпуска
-
-Абсолютная скорость зависит от workload и железа. Метрики не являются полным
-учётом OS I/O, RSS или дискового пространства. #80 и #81 продвинуты,
-но остаются открыты до сравнительных длительных production-нагрузок,
-испытаний на 1/10/100 GiB, расширенного security corpus, SBOM, подписи
-и воспроизводимости. Архитектура named families не меняется.
+[Руководство](docs/ADVANCED_STORAGE_ENGINE.md) · [Совместимость](docs/COMPATIBILITY.md).

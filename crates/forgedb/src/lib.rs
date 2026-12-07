@@ -2,7 +2,7 @@
 //!
 //! WAL/LSM storage core с snapshot isolation, индексными SST reads, bounded
 //! decoded-block cache, lazy SST readers, безопасной очисткой retired SST и повторяемым close.
-//! Default persisted WAL/SSTable/MANIFEST форматы не меняются. Каждая именованная
+//! Default persisted WAL/SSTable/MANIFEST форматы не меняются; SST V2 — opt-in. Каждая именованная
 //! Column Family имеет собственный локальный WAL/LSM и registry V1.
 //! FQL V1 реализован в `forgedb-cli` поверх публичных API; persisted format не меняется.
 
@@ -18,6 +18,7 @@ mod managed_fs;
 mod mvcc_memtable;
 mod obsolete;
 mod options;
+mod physical_checkpoint;
 mod read_options;
 mod recovery_plan;
 mod resources;
@@ -36,7 +37,10 @@ pub use archive::{
     export_snapshot_controlled, restore_archive, restore_archive_controlled, verify_archive,
     verify_archive_against, verify_archive_controlled,
 };
-pub use column_families::{ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo};
+pub use column_families::{
+    ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo, FamilyMaintenance,
+    FamilyMaintenanceBatchReport, FamilyMaintenanceReport, FamilyResidency,
+};
 pub use database::{
     BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,
     MaintenanceStats, StreamingDatabase as Database,
@@ -45,11 +49,15 @@ pub use forgedb_core::{
     BatchOperation, ColumnFamilyId, DatabaseId, Error, InternalKey, InternalKeyCodec,
     InternalKeyComparator, Limits, Result, SequenceNumber, ValueType, WriteBatch,
 };
-pub use forgedb_sstable::{CacheStats, TableHandleStats};
+pub use forgedb_sstable::{CacheStats, TableCompression, TableHandleStats};
 pub use inventory::FileInventory;
 pub use iterator::DbIterator;
 pub use obsolete::{CleanupReport, GcPlan};
 pub use options::{Options, TuningProfile};
+pub use physical_checkpoint::{
+    CheckpointFamily, CheckpointLimits, CheckpointReport, PhysicalCheckpointLimits,
+    PhysicalCheckpointReport, create_physical_checkpoint,
+};
 pub use read_options::ReadOptions;
 pub use recovery_plan::{RecoveryDiagnostics, RecoveryPlan, WalDiagnostics};
 pub use resources::{BudgetStats, ResourceGovernor, ResourceLimits, ResourceStats};

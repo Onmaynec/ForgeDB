@@ -193,6 +193,7 @@ impl StorageEngine {
             identity,
             handle_id: DatabaseId::random(),
             options,
+            compress_tables: AtomicBool::new(false),
             state: Mutex::new(DatabaseState {
                 mutable,
                 pending_flush,
