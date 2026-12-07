@@ -39,6 +39,14 @@ def workspace_version(root=ROOT):
         matches = [p for p in lock if p["name"] == package["name"] and "source" not in p]
         require(len(matches) == 1 and matches[0]["version"] == version,
                 f"Cargo.lock: версия {package['name']} не совпадает")
+    benchmark_lock = root / "scripts" / "benchmarks" / "engines" / "Cargo.lock"
+    with benchmark_lock.open("rb") as f:
+        benchmark_packages = tomllib.load(f)["package"]
+    workspace_names = {package["name"] for package in packages}
+    for package in benchmark_packages:
+        if package["name"] in workspace_names and "source" not in package:
+            require(package["version"] == version,
+                    f"Benchmark Cargo.lock: версия {package['name']} не совпадает")
     tag = f"v{version}"
     for path in [root / "RELEASE_NOTES.md", root / "docs" / "releases" / f"V{version}.md"]:
         require(path.is_file() and f"ForgeDB {tag}" in path.read_text(encoding="utf-8").splitlines()[0],

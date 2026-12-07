@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "forgedb"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "forgedb-core",
  "forgedb-fs",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "forgedb-core"
-version = "1.6.0"
+version = "1.7.0"
 
 [[package]]
 name = "forgedb-engines-benchmark"
@@ -236,14 +236,14 @@ dependencies = [
 
 [[package]]
 name = "forgedb-fs"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "forgedb-core",
 ]
 
 [[package]]
 name = "forgedb-manifest"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "forgedb-core",
  "forgedb-fs",
@@ -253,7 +253,7 @@ dependencies = [
 
 [[package]]
 name = "forgedb-sstable"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "forgedb-core",
  "forgedb-fs",
@@ -261,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "forgedb-wal"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "forgedb-core",
  "forgedb-fs",
