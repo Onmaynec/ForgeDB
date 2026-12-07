@@ -108,6 +108,20 @@ impl StreamingDatabase {
         })
     }
 
+    /// Selects the format of future flushed/compacted SSTables.
+    /// Opt-in RLE writes V2, which requires ForgeDB 1.7 or later to open.
+    /// Reopening without this option reads both versions and writes V1.
+    pub fn with_table_compression(self, compression: TableCompression) -> Result<Self> {
+        self.inner.ensure_open()?;
+        if self.inner.options.read_only {
+            return Err(Error::ReadOnly);
+        }
+        self.inner
+            .compress_tables
+            .store(compression == TableCompression::Rle, Ordering::SeqCst);
+        Ok(self)
+    }
+
     /// Opt-in grouping of concurrent Sync put/delete/write on this handle.
     /// Can be used with synchronous or background maintenance.
     pub fn with_group_commit(mut self, options: GroupCommitOptions) -> Result<Self> {
@@ -440,40 +454,50 @@ impl StreamingDatabase {
         crate::Transaction::begin_with_isolation(self, isolation)
     }
 
-    /// Атомарно удаляет все видимые ключи диапазона в пределах заданного limit.
-    /// Использует Serializable validation и обычные point tombstones WAL V1.
-    /// Если ключей больше max_keys или превышены batch limits, ничего не пишет.
-    /// max_keys должен быть строго меньше max_batch_operations (одна строка
-    /// нужна для обнаружения превышения). Вызывающий повторяет при Conflict.
-    pub fn delete_range<R: RangeBounds<Vec<u8>>>(
+    /// Atomically deletes all visible keys in a bounded binary interval.
+    /// This is a point-tombstone batch, not a persisted native range tombstone.
+    /// A concurrent mutation inside the interval conflicts; no partial deletion.
+    pub fn delete_range_bounded<R: RangeBounds<Vec<u8>>>(
         &self,
         range: R,
         max_keys: usize,
         write_options: WriteOptions,
     ) -> Result<usize> {
-        self.inner.ensure_open()?;
-        if self.inner.options.read_only {
-            return Err(Error::ReadOnly);
-        }
+        let limits = self.inner.options.limits()?;
         let limit = max_keys
             .checked_add(1)
-            .ok_or_else(|| Error::invalid_argument("max_keys", "limit overflow"))?;
-        let mut transaction =
+            .filter(|n| *n <= limits.max_batch_operations)
+            .ok_or(Error::ResourceLimit {
+                resource: "range_delete_keys",
+                limit: limits.max_batch_operations.saturating_sub(1) as u64,
+                observed: max_keys as u64,
+            })?;
+        let mut tx =
             self.begin_transaction_with_isolation(crate::TransactionIsolation::Serializable)?;
-        let rows = transaction.scan(range, limit)?;
+        let rows = tx.scan(range, limit)?;
         if rows.len() > max_keys {
             return Err(Error::ResourceLimit {
-                resource: "delete_range_keys",
+                resource: "range_delete_keys",
                 limit: max_keys as u64,
                 observed: rows.len() as u64,
             });
         }
         let count = rows.len();
         for (key, _) in rows {
-            transaction.delete(key)?;
+            tx.delete(key)?;
         }
-        transaction.commit(write_options)?;
+        tx.commit(write_options)?;
         Ok(count)
+    }
+
+    /// Alias for bounded atomic range deletion.
+    pub fn delete_range<R: RangeBounds<Vec<u8>>>(
+        &self,
+        range: R,
+        max_keys: usize,
+        options: WriteOptions,
+    ) -> Result<usize> {
+        self.delete_range_bounded(range, max_keys, options)
     }
 
     /// Создаёт forward iterator; SSTable sources держат index и один data block,
@@ -661,6 +685,147 @@ impl StreamingDatabase {
         self.inner.table_handle_stats()
     }
 
+    /// Consistent physical checkpoint of a standalone database. The result is
+    /// a directly openable directory with the original identity and sequence.
+    /// Use ColumnFamilies::physical_checkpoint for a catalog root.
+    pub fn physical_checkpoint(
+        &self,
+        target: impl AsRef<Path>,
+        limits: crate::PhysicalCheckpointLimits,
+    ) -> Result<crate::PhysicalCheckpointReport> {
+        let catalog_path = self.path().join(".forgedb-column-families");
+        match std::fs::symlink_metadata(&catalog_path) {
+            Ok(_) => {
+                return Err(Error::invalid_argument(
+                    "checkpoint",
+                    "используйте ColumnFamilies для каталога семейств",
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(Error::io(
+                    "checkpoint_catalog_stat",
+                    Some(catalog_path),
+                    error,
+                ));
+            }
+        }
+        let mut options = self.inner.options.clone();
+        options.read_only = true;
+        options.create_if_missing = false;
+        options.error_if_exists = false;
+        crate::physical_checkpoint::stage_checkpoint(
+            self.path(),
+            target.as_ref(),
+            &self.inner.filesystem,
+            limits,
+            |stage, copy| {
+                Self::copy_family_checkpoints(
+                    &[(crate::ColumnFamilyId::DEFAULT, self, stage.to_owned())],
+                    copy,
+                )
+            },
+            |stage, report| {
+                let restored =
+                    Self::open_with_managed_fs(stage, options, self.inner.filesystem.clone())?;
+                restored.verify(VerifyOptions::deep())?;
+                let expected = report
+                    .families
+                    .first()
+                    .ok_or_else(|| Error::corruption("physical checkpoint", "missing report"))?;
+                if restored.identity() != expected.database_id
+                    || restored.snapshot()?.sequence() != expected.sequence
+                {
+                    return Err(Error::corruption(
+                        "physical checkpoint",
+                        "identity/sequence mismatch on readback",
+                    ));
+                }
+                restored.close()
+            },
+        )
+    }
+
+    /// Database order is ascending ID. Holding *all* writer gates, flush
+    /// each writable handle (including DisableWal), then lock every state.
+    /// A concurrent independently initiated maintenance task returns Busy.
+    pub(crate) fn copy_family_checkpoints(
+        databases: &[(crate::ColumnFamilyId, &Self, PathBuf)],
+        copy: &mut crate::physical_checkpoint::CheckpointCopy<'_>,
+    ) -> Result<()> {
+        let _writers = databases
+            .iter()
+            .map(|(_, db, _)| db.lock_write_gate())
+            .collect::<Result<Vec<_>>>()?;
+        let _maintenance = databases
+            .iter()
+            .map(|(_, db, _)| {
+                db.background
+                    .as_ref()
+                    .map(|owner| owner.lock_maintenance())
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for (_, db, _) in databases {
+            db.inner.ensure_open()?;
+            if !db.inner.options.read_only {
+                if let Some(owner) = &db.background {
+                    owner.control.ensure_healthy()?;
+                }
+                db.flush_barrier()?;
+            }
+        }
+        let states = databases
+            .iter()
+            .map(|(_, db, _)| db.inner.lock_state())
+            .collect::<Result<Vec<_>>>()?;
+        for ((id, db, destination), state) in databases.iter().zip(states.iter()) {
+            if state.flush_in_progress {
+                return Err(Error::Busy {
+                    reason: "maintenance in progress during checkpoint".to_owned(),
+                });
+            }
+            ensure_writer_healthy(state)?;
+            if !db.inner.options.read_only {
+                // Both writer files are synchronized, even if a flush was a noop.
+                if let Some(wal) = &state.wal {
+                    wal.sync()?;
+                }
+                if let Some(manifest) = &state.manifest_writer {
+                    manifest.sync()?;
+                }
+                if !state.mutable.is_empty() || state.pending_flush.is_some() {
+                    return Err(Error::Busy {
+                        reason: "memtable changed during checkpoint".to_owned(),
+                    });
+                }
+            }
+            copy.filesystem.create_dir_all(destination)?;
+            let mut names = vec![
+                IDENTITY_FILE_NAME.to_owned(),
+                CURRENT_FILE_NAME.to_owned(),
+                forgedb_manifest::manifest_file_name(state.manifest.manifest_number),
+                wal_file_name(state.manifest.log_number),
+            ];
+            if let Some(number) = state.manifest.previous_log_number {
+                names.push(wal_file_name(number));
+            }
+            for table in state.version.files_in_read_order()? {
+                names.push(sst_file_name(table.metadata().file_number));
+            }
+            for name in names {
+                copy.copy_file(&db.path().join(&name), &destination.join(&name))?;
+            }
+            copy.filesystem.sync_directory(destination)?;
+            copy.report.families.push(crate::CheckpointFamily {
+                id: *id,
+                database_id: db.identity(),
+                sequence: state.last_sequence,
+            });
+        }
+        Ok(())
+    }
+
     /// Explicit synchronous MANIFEST V2 checkpoint, preserving old WAL/SST files.
     pub fn checkpoint_manifest(&self) -> Result<u64> {
         let _write_guard = self.lock_write_gate()?;
@@ -702,6 +867,34 @@ impl StreamingDatabase {
         }
         let _write_guard = self.lock_write_gate()?;
         self.inner.close()
+    }
+
+    // Called only under the catalog mutex and when no external Arc<Database>
+    // exists. An active snapshot, transaction or iterator must retain its handle.
+    pub(crate) fn close_if_idle(&self) -> Result<bool> {
+        if Arc::strong_count(&self.inner) != 1
+            || self.inner.snapshots.oldest_active_horizon()?.is_some()
+        {
+            return Ok(false);
+        }
+        {
+            let state = self.inner.lock_state()?;
+            if state.flush_in_progress
+                || state
+                    .lock
+                    .as_ref()
+                    .is_none_or(|lock| Arc::strong_count(lock) != 1)
+            {
+                return Ok(false);
+            }
+        }
+        // Unlike explicit close, eviction must preserve even acknowledged
+        // DisableWal mutations. On failed flush the child remains resident.
+        if !self.inner.options.read_only {
+            self.flush_barrier()?;
+        }
+        self.close()?;
+        Ok(true)
     }
 
     /// Группа удерживает корневой LOCK независимо от close default-базы.
@@ -753,7 +946,6 @@ impl StreamingDatabase {
         batch: WriteBatch,
         write_options: WriteOptions,
         read_set: Option<&std::collections::BTreeSet<Vec<u8>>>,
-        range_fence: bool,
         predicates: &[OwnedRange],
     ) -> Result<()> {
         if write_options.durability() == Durability::DisableWal {
@@ -777,7 +969,7 @@ impl StreamingDatabase {
         // All public mutation paths share the gate, including group commit.
         let _write_guard = self.lock_write_gate()?;
         self.inner.ensure_open()?;
-        if batch.is_empty() && read_set.is_none() && !range_fence && predicates.is_empty() {
+        if batch.is_empty() && read_set.is_none() && predicates.is_empty() {
             return Ok(());
         }
         if !batch.is_empty() {
@@ -797,28 +989,21 @@ impl StreamingDatabase {
         if let Some(read_set) = read_set {
             keys.extend(read_set.iter().map(Vec::as_slice));
         }
-        let (version, mut conflicts, validate_predicates) = {
+        let (version, mut conflicts) = {
             let state = self.inner.lock_state()?;
             if !batch.is_empty() {
                 ensure_writer_healthy(&state)?;
             }
-            let changed = state.last_sequence != snapshot_sequence;
-            if changed
-                && (range_fence
-                    || predicates.iter().any(|range| {
-                        state
-                            .mutable
-                            .range_changed_after(range, state.last_sequence, threshold)
-                            || state.pending_flush.as_ref().is_some_and(|pending| {
-                                pending.memtable.range_changed_after(
-                                    range,
-                                    state.last_sequence,
-                                    threshold,
-                                )
-                            })
-                    }))
-            {
-                return Err(Error::Conflict { keys: Vec::new() });
+            // Check raw mutations, including tombstones and absent-key ABA.
+            // Active snapshot retention keeps mutations newer than its horizon.
+            for range in predicates {
+                if state.mutable.changed_in_range(range, snapshot_sequence)
+                    || state.pending_flush.as_ref().is_some_and(|pending| {
+                        pending.memtable.changed_in_range(range, snapshot_sequence)
+                    })
+                {
+                    return Err(Error::Conflict { keys: Vec::new() });
+                }
             }
             let mut conflicts = std::collections::BTreeSet::new();
             for &key in &keys {
@@ -835,63 +1020,18 @@ impl StreamingDatabase {
                     conflicts.insert(key);
                 }
             }
-            (
-                Arc::clone(&state.version),
-                conflicts,
-                changed && !predicates.is_empty(),
-            )
+            (Arc::clone(&state.version), conflicts)
         };
 
-        // Pin the selected VersionSet and examine internal entries (not the
-        // visible scan which hides tombstones). The write gate excludes every
-        // new writer while background maintenance may install another version.
-        if validate_predicates {
-            use crate::entry_cursor::EntryCursor;
-            let mut work = 0_u64;
-            for range in predicates {
-                let (lower, upper) = range.pruning_bounds();
-                for table in version.files_for_scan(lower, upper) {
-                    if !range.overlaps(table.metadata())
-                        || table.metadata().largest_sequence.get() <= threshold
-                    {
-                        continue;
-                    }
-                    work = work.saturating_add(table.metadata().file_size);
-                    if work > self.inner.options.max_compaction_bytes {
-                        // Bounded validation: conservative conflict on exhaustion.
-                        return Err(Error::Conflict { keys: Vec::new() });
-                    }
-                    let _work = reserve(
-                        self.inner.filesystem.0.as_ref().map(|r| &r.maintenance),
-                        usize::try_from(table.metadata().file_size).unwrap_or(usize::MAX),
-                    )?;
-                    let mut cursor =
-                        crate::sst_entry_cursor::SstEntryCursor::open_pooled_direction(
-                            table.path(),
-                            self.inner.identity,
-                            table.metadata(),
-                            &limits,
-                            self.inner.options.max_compaction_bytes,
-                            true,
-                            version.handle_pool(),
-                            &self.inner.filesystem,
-                            false,
-                            false,
-                            (lower, upper),
-                            Some(table.reader()),
-                        )?;
-                    while let Some(entry) = cursor.current() {
-                        if upper.is_some_and(|end| entry.internal_key.user_key() > end) {
-                            break;
-                        }
-                        if entry.internal_key.sequence().get() > threshold
-                            && range.contains(entry.internal_key.user_key())
-                        {
-                            return Err(Error::Conflict { keys: Vec::new() });
-                        }
-                        cursor.advance()?;
-                    }
-                }
+        for range in predicates {
+            if version.changed_in_range(
+                range,
+                snapshot_sequence,
+                &limits,
+                self.inner.identity,
+                self.inner.options.max_compaction_bytes,
+            )? {
+                return Err(Error::Conflict { keys: Vec::new() });
             }
         }
 

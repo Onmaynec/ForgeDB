@@ -399,6 +399,33 @@ fn doctor_json_is_one_object_on_success_and_failure() -> Result<(), Box<dyn std:
 }
 
 #[test]
+fn physical_checkpoint_and_bounded_delete_cli() -> Result<(), Box<dyn std::error::Error>> {
+    let root = root("physical-checkpoint")?;
+    let path = root.join("source");
+    let target = root.join("checkpoint");
+    for key in ["a", "b", "c"] {
+        let out = cli(&["put", as_text(&path), key, "value"])?;
+        assert!(out.status.success(), "{}", message(&out));
+    }
+    let out = cli(&["delete-range", as_text(&path), "a", "c", "1"])?;
+    assert!(!out.status.success());
+    assert_eq!(cli(&["get", as_text(&path), "a"])?.stdout, b"value\n");
+    let out = cli(&["physical-checkpoint", as_text(&path), as_text(&target), "1"])?;
+    assert!(!out.status.success() && !target.exists());
+    let out = cli(&["physical-checkpoint", as_text(&path), as_text(&target)])?;
+    assert!(out.status.success(), "{}", message(&out));
+    let out = cli(&["delete-range", as_text(&path), "a", "c", "2"])?;
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(cli(&["get", as_text(&path), "a"])?.stdout.is_empty());
+    assert_eq!(cli(&["get", as_text(&target), "a"])?.stdout, b"value\n");
+    let out = cli(&["physical-checkpoint", as_text(&path), as_text(&target)])?;
+    assert!(!out.status.success());
+    assert_eq!(cli(&["get", as_text(&target), "b"])?.stdout, b"value\n");
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+#[test]
 fn advanced_storage_cli_preserves_legacy_checkpoint_and_new_commands()
 -> Result<(), Box<dyn std::error::Error>> {
     let root = root("advanced-storage")?;

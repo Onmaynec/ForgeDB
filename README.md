@@ -13,10 +13,13 @@ ForgeDB — локальное key-value хранилище с собствен�
 
 ## Новое в v1.7.0
 
-- Физический офлайн-checkpoint с сохранением ID, sequence, WAL и SST, без перезаписи назначения.
-- Точная проверка прочитанных диапазонов Serializable: независимые записи не конфликтуют при достаточном бюджете проверки.
-- Ограниченное атомарное удаление диапазонов без изменения WAL/SST форматов.
-- Единое последовательное обслуживание Column Families с результатом каждой операции.
+- Координированное обслуживание Column Families с ограничением резидентных
+  handles, общей ресурсной квотой и безопасным освобождением idle families.
+- Точная проверка predicate reads в Serializable (включая фантомы и tombstone ABA).
+- Атомарное ограниченное удаление диапазона через обычные point tombstones.
+- Опциональный SSTable V2 с bounded RLE; V1 остаётся форматом по умолчанию.
+- Физические checkpoints отдельных баз и каталога families с проверкой
+  восстановления до публикации; новый CLI `physical-checkpoint`.
 
 [Advanced Storage Engine](docs/ADVANCED_STORAGE_ENGINE.md) · [Что изменилось](docs/releases/V1.7.0.md).
 
@@ -44,7 +47,7 @@ ForgeDB — локальное key-value хранилище с собствен�
 - Бинарные ключи и значения, `get`, `put`, `delete`, атомарный `WriteBatch`.
 - WAL V1 с CRC32C и режимами `Sync`, `NoSync`, `DisableWal`; восстановление
   current/previous WAL после аварийного завершения процесса.
-- SSTable V1, блочный индекс, Bloom-фильтр, ленивое чтение и ограниченные
+- SSTable V1 (по умолчанию), опциональный V2 RLE, блочный индекс, Bloom-фильтр, ленивое чтение и ограниченные
   кэши блоков и файловых дескрипторов.
 - Mutable/immutable MVCC memtables, snapshots, потоковые прямые и обратные
   итераторы, диапазоны, префиксы и MultiGet.
@@ -227,7 +230,7 @@ forgedb doctor ./restored-data --deep
 
 ## Совместимость и ограничения
 
-ForgeDB 1.x сохраняет прежние форматы WAL V1, SSTable V1, CURRENT/IDENTITY V1
+ForgeDB 1.x по умолчанию сохраняет прежние форматы WAL V1, SSTable V1, CURRENT/IDENTITY V1
 и CF_REGISTRY V1. MANIFEST V1 читается, а при writable open мигрируется
 в V2 через безопасную публикацию `CURRENT`. Неизвестные будущие версии
 отклоняются. Перед обновлением сохраните копию закрытой базы.
@@ -295,3 +298,5 @@ Rust 2024, семь crates: `forgedb`, `forgedb-cli`, `forgedb-core`,
 сравнение с внешними движками вынесено в отдельный benchmark workspace.
 
 Лицензия — [MIT](LICENSE).
+
+**Важно:** включение `TableCompression::Rle` создаёт SSTable V2, который не читается версиями до 1.7.0. Для downgrade экспортируйте LOGICAL_ARCHIVE V1 и восстановите в новый каталог старой версией. См. [совместимость](docs/COMPATIBILITY.md).

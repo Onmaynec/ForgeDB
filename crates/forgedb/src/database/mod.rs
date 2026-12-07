@@ -27,8 +27,8 @@ use forgedb_manifest::{
     create_manifest, open_manifest,
 };
 use forgedb_sstable::{
-    CacheStats, TableBuildOptions, TableBuildRequest, TableHandleStats, TableReader, build_table,
-    sst_file_name,
+    CacheStats, TableBuildOptions, TableBuildRequest, TableCompression, TableHandleStats,
+    TableReader, build_table_with_compression, sst_file_name,
 };
 use forgedb_wal::{
     WalBatch, WalWriter, create_wal, open_wal_numbered, replay_wal_numbered, wal_file_name,
@@ -117,12 +117,21 @@ pub struct StorageEngine {
     identity: DatabaseId,
     handle_id: DatabaseId,
     options: Options,
+    compress_tables: AtomicBool,
     state: Mutex<DatabaseState>,
     snapshots: Arc<SnapshotRegistry>,
     closed: AtomicBool,
 }
 
 impl StorageEngine {
+    fn table_compression(&self) -> TableCompression {
+        if self.compress_tables.load(Ordering::SeqCst) {
+            TableCompression::Rle
+        } else {
+            TableCompression::None
+        }
+    }
+
     /// Возвращает latest visible value.
     pub fn get(&self, key: impl AsRef<[u8]>) -> Result<Option<Vec<u8>>> {
         self.get_with_options(key, ReadOptions::default())

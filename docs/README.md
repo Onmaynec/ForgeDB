@@ -21,12 +21,13 @@
 
 ## Архитектура и API
 
+- [Advanced Storage Engine: управление families, транзакции и checkpoints](ADVANCED_STORAGE_ENGINE.md)
+
 - [Схема движка, модули и жизненный цикл](ARCHITECTURE.md)
 - [Атомарная запись и фиксация WAL](WRITE_PATH.md)
 - [Путь чтения и последовательности версий](READ_PATH.md)
 - [Исторический обзор LSM read path](LSM_READ_PATH_V1.md)
 - [Снимки и многоверсионность](SNAPSHOTS_AND_MVCC.md)
-- [Advanced Storage Engine: физические checkpoints, predicates и обслуживание](ADVANCED_STORAGE_ENGINE.md)
 - [Оптимистичные транзакции](TRANSACTIONS.md)
 - [Transaction Engine II: Serializable, scans, savepoints](TRANSACTION_ENGINE_II.md)
 - [Leveled compaction и сохранение версий](COMPACTION.md)
@@ -65,6 +66,7 @@
 - [CURRENT V1 — ссылка на MANIFEST](formats/CURRENT_V1.md)
 - [Internal Key V1 — внутренний ключ](formats/INTERNAL_KEY_V1.md)
 - [WAL V1 — журнал записи](formats/WAL_V1.md)
+- [SSTable V2 — опциональный RLE](formats/SSTABLE_V2.md)
 - [SSTable V1 — блоки, индекс и фильтр](formats/SSTABLE_V1.md)
 - [MANIFEST V1 — прежний формат](formats/MANIFEST_V1.md)
 - [MANIFEST V2 — топология уровней](formats/MANIFEST_V2.md)
@@ -101,6 +103,10 @@ ADR описывают контекст, решение и последстви�
 - [ADR 0026 — Согласованный снимок всех Column Families](adr/0026-consistent-family-snapshots.md)
 
 - [ADR 0029 — Bounded compaction и общий SST codec](adr/0029-bounded-scalability.md)
+
+- [ADR 0030 — Координация families и точные предикаты](adr/0030-coordinated-families-predicates.md)
+- [ADR 0031 — SST V2 и range deletion](adr/0031-sst-v2-range-deletion.md)
+- [ADR 0032 — Physical checkpoint, incremental и PITR](adr/0032-physical-checkpoints.md)
 
 ## История выпусков
 

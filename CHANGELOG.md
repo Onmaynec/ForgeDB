@@ -6,14 +6,21 @@
 
 ## [1.7.0] — 2026-12-07
 
-### Advanced Storage Engine
-
-- #85: проверка predicate ranges по внутренним MVCC versions, включая ABA и tombstones; bounded conservative fallback.
-- #86: физический offline checkpoint, исходные ID/sequence, проверка WAL/SST и registry копии, staged no-replace publication.
-- #84: bounded atomic range deletion через обычные point tombstones; ADR для будущего versioned SST codec и range tombstones.
-- #78: единая последовательная операция обслуживания families, ограничение числа семейств, независимые отчёты и transient handles.
-- Новые CLI physical-checkpoint, delete-range и maintenance-all. Старый checkpoint MANIFEST сохранён.
-- Нет изменения persisted formats; проверка обратной совместимости v1.0–1.6.
+- #78: optional cap резидентных named families, release idle с durable flush, общее
+  последовательное обслуживание и продолжение по ID, неизменный registry V1.
+- #85: точная validation binary predicate ranges (включая tombstones/ABA), bounded
+  predicate tracking и отсутствие ложных конфликтов disjoint ranges.
+- #84: opt-in SSTable V2 RLE с bounded decode, raw fallback, единый checksum path.
+  Атомарный bounded range deletion через WriteBatch V1; native range tombstones
+  спроектированы, но не введены в persisted storage.
+- #86: физический checkpoint с сохранением UUID/sequence/ID, no-replace
+  publication, восстановление и deep verify в staging, CLI `physical-checkpoint`.
+- #81: дополнительный bounded registry read; физическая копия не использует
+  hard links и отклоняет не-регулярные исходные файлы.
+- Default WAL/SST V1/MANIFEST/registry/archive сохраняют прежнюю совместимость;
+  opt-in SST V2 требует reader 1.7+, downgrade через логический архив.
+- Добавлена совместимость с v1.6.0 и регрессии новых путей. Mixed-family
+  atomic write, incremental backup/PITR и production soak остаются отдельными задачами.
 
 ## [1.6.0] — 2026-12-06
 

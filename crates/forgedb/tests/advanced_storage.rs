@@ -126,7 +126,7 @@ fn bounded_delete_range_is_atomic_keeps_snapshots_and_recovers() -> Result<()> {
     assert!(matches!(
         db.delete_range(b"b".to_vec()..b"d".to_vec(), 1, WriteOptions::sync()),
         Err(Error::ResourceLimit {
-            resource: "delete_range_keys",
+            resource: "range_delete_keys",
             ..
         })
     ));

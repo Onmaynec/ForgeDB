@@ -7,8 +7,8 @@ mod diagnostics_json;
 mod fql;
 
 use forgedb::{
-    ColumnFamilies, ColumnFamilyId, Database, Error, FileInventory, Options, ReadOptions,
-    RecoveryPlan, Result, VerifyOptions, WriteOptions,
+    ColumnFamilies, ColumnFamilyId, Database, Error, FileInventory, Options,
+    PhysicalCheckpointLimits, ReadOptions, RecoveryPlan, Result, VerifyOptions, WriteOptions,
 };
 
 fn main() {
@@ -39,25 +39,71 @@ fn run() -> Result<()> {
             ensure_no_extra(arguments)?;
             archive::export(&database, &output)
         }
+        "archive-verify" => {
+            let input = PathBuf::from(required(&mut arguments, "archive")?);
+            ensure_no_extra(arguments)?;
+            archive::verify(&input)
+        }
+        "restore" => {
+            let input = PathBuf::from(required(&mut arguments, "archive")?);
+            let target = PathBuf::from(required(&mut arguments, "new_database")?);
+            ensure_no_extra(arguments)?;
+            archive::restore(&input, &target)
+        }
+        "physical-checkpoint" => {
+            let path = PathBuf::from(required(&mut arguments, "database")?);
+            let target = PathBuf::from(required(&mut arguments, "new_database")?);
+            let max_bytes = arguments
+                .next()
+                .map(|value| {
+                    value.parse::<u64>().map_err(|_| {
+                        Error::invalid_argument("max_bytes", "ожидается целое число байтов")
+                    })
+                })
+                .transpose()?
+                .unwrap_or(u64::MAX);
+            ensure_no_extra(arguments)?;
+            let group = ColumnFamilies::open(
+                path,
+                Options {
+                    read_only: true,
+                    create_if_missing: false,
+                    ..Options::default()
+                },
+            )?;
+            let report = group.physical_checkpoint(
+                target,
+                PhysicalCheckpointLimits {
+                    max_bytes,
+                    ..PhysicalCheckpointLimits::default()
+                },
+            )?;
+            group.close()?;
+            println!(
+                "physical checkpoint: families={} files={} bytes={}",
+                report.families.len(),
+                report.files,
+                report.bytes
+            );
+            Ok(())
+        }
         "delete-range" => {
-            let path = required(&mut arguments, "path")?;
+            let path = PathBuf::from(required(&mut arguments, "path")?);
             let start = required(&mut arguments, "start")?.into_bytes();
-            let end = required(&mut arguments, "end")?.into_bytes();
+            let end = required(&mut arguments, "end_exclusive")?.into_bytes();
             let max_keys = required(&mut arguments, "max_keys")?
                 .parse::<usize>()
-                .map_err(|_| {
-                    Error::invalid_argument("max_keys", "ожидается неотрицательное целое")
-                })?;
+                .map_err(|_| Error::invalid_argument("max_keys", "ожидается целое число"))?;
             ensure_no_extra(arguments)?;
-            let database = Database::open(
+            let db = Database::open(
                 path,
                 Options {
                     create_if_missing: false,
                     ..Options::default()
                 },
             )?;
-            let count = database.delete_range(start..end, max_keys, WriteOptions::sync())?;
-            database.close()?;
+            let count = db.delete_range_bounded(start..end, max_keys, WriteOptions::sync())?;
+            db.close()?;
             println!("deleted={count}");
             Ok(())
         }
@@ -109,33 +155,6 @@ fn run() -> Result<()> {
                 return Err(error);
             }
             Ok(())
-        }
-        "physical-checkpoint" => {
-            let source = required(&mut arguments, "database")?;
-            let destination = required(&mut arguments, "new_database")?;
-            ensure_no_extra(arguments)?;
-            let report = forgedb::create_physical_checkpoint(
-                source,
-                destination,
-                Options::default(),
-                forgedb::CheckpointLimits::default(),
-            )?;
-            println!(
-                "families={} files={} bytes={}",
-                report.families, report.files, report.bytes
-            );
-            Ok(())
-        }
-        "archive-verify" => {
-            let input = PathBuf::from(required(&mut arguments, "archive")?);
-            ensure_no_extra(arguments)?;
-            archive::verify(&input)
-        }
-        "restore" => {
-            let input = PathBuf::from(required(&mut arguments, "archive")?);
-            let target = PathBuf::from(required(&mut arguments, "new_database")?);
-            ensure_no_extra(arguments)?;
-            archive::restore(&input, &target)
         }
         "doctor" => {
             let path = PathBuf::from(required(&mut arguments, "path")?);
@@ -899,10 +918,10 @@ fn usage() -> String {
         "  forgedb doctor <каталог> [--deep] [--json]",
         "  forgedb export <каталог> <new-archive.fdbk>",
         "  forgedb archive-verify <archive.fdbk>",
-        "  forgedb physical-checkpoint <каталог> <новый каталог>",
-        "  forgedb delete-range <каталог> <start> <end> <max-keys>",
-        "  forgedb maintenance-all <каталог> <flush|compact|checkpoint-manifest>",
         "  forgedb restore <archive.fdbk> <new-каталог>",
+        "  forgedb physical-checkpoint <каталог> <new-каталог> [max-bytes]",
+        "  forgedb maintenance-all <каталог> <flush|compact|checkpoint-manifest>",
+        "  forgedb delete-range <каталог> <start> <end-exclusive> <max-keys>",
         "  forgedb put <каталог> <ключ> <значение> [--sync|--no-sync]",
         "  forgedb get <каталог> <ключ>",
         "  forgedb fql <каталог> \"<одна FQL команда>\" [--read-only]",

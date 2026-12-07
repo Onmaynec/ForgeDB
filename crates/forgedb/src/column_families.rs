@@ -73,41 +73,6 @@ impl ColumnFamiliesSnapshot {
             .and_then(|(_, database, _)| database.resource_governor())
     }
 
-    // Only the offline, read-only checkpoint path may use this method;
-    // a logical snapshot alone does NOT freeze physical WAL/MANIFEST files.
-    pub(crate) fn visit_checkpoint_files(
-        &self,
-        root: &Path,
-        mut visit: impl FnMut(&Path) -> Result<()>,
-    ) -> Result<()> {
-        for (_, database, _) in &self.entries {
-            let report = database.verify(VerifyOptions::deep())?;
-            let inventory = report.inventory;
-            for name in inventory
-                .live_metadata
-                .iter()
-                .filter(|name| {
-                    name.as_str() == "IDENTITY"
-                        || name.as_str() == "CURRENT"
-                        || forgedb_manifest::parse_manifest_file_name(name).is_some()
-                })
-                .chain(inventory.live_wal.iter())
-                .chain(inventory.live_sst.iter())
-            {
-                let file = database.path().join(name);
-                let relative = file.strip_prefix(root).map_err(|_| {
-                    Error::invalid_argument("checkpoint_source", "family outside database root")
-                })?;
-                visit(relative)?;
-            }
-        }
-        let registry = Path::new(REGISTRY_DIRECTORY).join(REGISTRY_NAME);
-        if entry_exists(&root.join(&registry))? {
-            visit(&registry)?;
-        }
-        Ok(())
-    }
-
     fn entry(&self, id: ColumnFamilyId) -> Result<&(ColumnFamilyInfo, Arc<Database>, Snapshot)> {
         self.entries
             .binary_search_by_key(&id.get(), |(info, _, _)| info.id.get())
@@ -140,15 +105,31 @@ struct RegistryState {
     registry_uncertain: bool,
 }
 
-/// Операция последовательного обслуживания зарегистрированных семейств.
+/// One coordinated maintenance pass. Jobs are serialized in family ID order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FamilyMaintenance {
     Flush,
     Compact,
     CheckpointManifest,
+    CleanupObsolete,
 }
 
-/// Результат обслуживания одного семейства. Ошибка не отменяет предыдущие операции.
+/// Catalog residency, not a process FD count.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FamilyResidency {
+    pub registered_named: usize,
+    pub open_named: usize,
+    pub max_open_named: usize,
+}
+
+/// Successfully serviced families and continuation for a bounded maintenance pass.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FamilyMaintenanceBatchReport {
+    pub completed: Vec<ColumnFamilyId>,
+    pub next_after: Option<ColumnFamilyId>,
+}
+
+/// Independent result for one family during a catalog maintenance pass.
 #[derive(Debug)]
 pub struct FamilyMaintenanceReport {
     pub family: ColumnFamilyInfo,
@@ -167,6 +148,7 @@ pub struct ColumnFamilies {
     filesystem: ManagedFs,
     registry: Mutex<RegistryState>,
     snapshot_pin: Arc<()>,
+    max_open_named: usize,
     closed: AtomicBool,
 }
 
@@ -183,6 +165,26 @@ impl ColumnFamilies {
         resources: Arc<ResourceGovernor>,
     ) -> Result<Self> {
         Self::open_internal(path, options, Some(resources))
+    }
+
+    /// Share a governor and cap resident named families. Default is additional.
+    /// Idle handles are closed on demand without changing registry IDs.
+    /// When every slot is pinned, return ResourceLimit instead of invalidating a lease.
+    pub fn open_coordinated(
+        path: impl AsRef<Path>,
+        options: Options,
+        resources: Arc<ResourceGovernor>,
+        max_open_named: usize,
+    ) -> Result<Self> {
+        if max_open_named == 0 || max_open_named > MAX_FAMILIES {
+            return Err(Error::invalid_argument(
+                "max_open_named",
+                "ожидается 1..=1024",
+            ));
+        }
+        let mut group = Self::open_with_resources(path, options, resources)?;
+        group.max_open_named = max_open_named;
+        Ok(group)
     }
 
     fn open_internal(
@@ -218,6 +220,7 @@ impl ColumnFamilies {
                 registry_uncertain: false,
             }),
             snapshot_pin: Arc::new(()),
+            max_open_named: MAX_FAMILIES,
             closed: AtomicBool::new(false),
         })
     }
@@ -266,6 +269,13 @@ impl ColumnFamilies {
                 resource: "archive_families",
                 limit: max_families as u64,
                 observed: count as u64,
+            });
+        }
+        if registry.data.names.len() > self.max_open_named {
+            return Err(Error::ResourceLimit {
+                resource: "open_named_families",
+                limit: self.max_open_named as u64,
+                observed: registry.data.names.len() as u64,
             });
         }
         let mut infos = vec![ColumnFamilyInfo {
@@ -365,6 +375,7 @@ impl ColumnFamilies {
                 child_options.read_only = false;
                 child_options.error_if_exists = false;
                 child_options.create_if_missing = true;
+                self.ensure_open_slot(&mut state)?;
                 let child = self.open_child(&family_path(&self.root, candidate), child_options)?;
                 child.close()?;
                 drop(child);
@@ -434,6 +445,29 @@ impl ColumnFamilies {
         self.resolve(id)?.delete(key, options)
     }
 
+    /// Atomic bounded point-tombstone range deletion in one family.
+    pub fn delete_range_bounded<R: RangeBounds<Vec<u8>>>(
+        &self,
+        id: ColumnFamilyId,
+        range: R,
+        max_keys: usize,
+        options: WriteOptions,
+    ) -> Result<usize> {
+        self.resolve(id)?
+            .delete_range_bounded(range, max_keys, options)
+    }
+
+    /// Alias for bounded atomic range deletion in one family.
+    pub fn delete_range<R: RangeBounds<Vec<u8>>>(
+        &self,
+        id: ColumnFamilyId,
+        range: R,
+        max_keys: usize,
+        options: WriteOptions,
+    ) -> Result<usize> {
+        self.delete_range_bounded(id, range, max_keys, options)
+    }
+
     /// Атомарно применяет обычный WriteBatch внутри одной family.
     ///
     /// Для mixed-family batch нет общего WAL boundary: каждая family имеет
@@ -490,18 +524,6 @@ impl ColumnFamilies {
         self.resolve(id)?.scan(range, options)
     }
 
-    /// Ограниченное атомарное удаление диапазона в одной family.
-    pub fn delete_range<R: RangeBounds<Vec<u8>>>(
-        &self,
-        id: ColumnFamilyId,
-        range: R,
-        max_keys: usize,
-        write_options: WriteOptions,
-    ) -> Result<usize> {
-        self.resolve(id)?
-            .delete_range(range, max_keys, write_options)
-    }
-
     /// Flush только выбранной family.
     pub fn flush(&self, id: ColumnFamilyId) -> Result<()> {
         self.resolve(id)?.flush()
@@ -522,16 +544,227 @@ impl ColumnFamilies {
         self.resolve(id)?.compact_range(start, end)
     }
 
-    /// Последовательно обслуживает все семьи, удерживая каталог от изменения.
-    /// Не создаёт общей транзакции. Не удерживает неиспользуемые child handles.
-    /// Каждая ошибка возвращается в отчёте; независимые семьи продолжают работу.
+    /// Проверяет выбранную family, включая открытие и восстановление WAL.
+    pub fn verify(&self, id: ColumnFamilyId, options: VerifyOptions) -> Result<VerifyReport> {
+        let mut state = self.lock_registry()?;
+        if id == ColumnFamilyId::DEFAULT {
+            return self.default.verify(options);
+        }
+        if let Some(database) = state.opened.get(&id.get()) {
+            return database.verify(options);
+        }
+        if !state.data.names.contains_key(&id.get()) {
+            return Err(unknown_family(id));
+        }
+        self.ensure_open_slot(&mut state)?;
+        let database = self.open_registered_child(id, &state)?;
+        let result = database.verify(options);
+        let closing = database.close();
+        let report = result?;
+        closing?;
+        Ok(report)
+    }
+
+    /// Coordinated physical copy of all active families, preserving IDs,
+    /// registry allocation frontier and persisted database identities.
+    /// Requires enough resident slots and shared resources for all families.
+    pub fn physical_checkpoint(
+        &self,
+        target: impl AsRef<Path>,
+        limits: crate::PhysicalCheckpointLimits,
+    ) -> Result<crate::PhysicalCheckpointReport> {
+        let mut state = self.lock_registry()?;
+        if state.data.names.len() > self.max_open_named {
+            return Err(Error::ResourceLimit {
+                resource: "open_named_families",
+                limit: self.max_open_named as u64,
+                observed: state.data.names.len() as u64,
+            });
+        }
+        let ids = std::iter::once(ColumnFamilyId::DEFAULT)
+            .chain(state.data.names.keys().copied().map(ColumnFamilyId::new))
+            .collect::<Vec<_>>();
+        let mut options = self.options.clone();
+        options.read_only = true;
+        options.create_if_missing = false;
+        options.error_if_exists = false;
+        // Hold the catalog mutex through publication: IDs cannot be created,
+        // dropped or reused while capturing the physical view.
+        crate::physical_checkpoint::stage_checkpoint(
+            &self.root,
+            target.as_ref(),
+            &self.filesystem,
+            limits,
+            |stage, copy| {
+                let previously_open: BTreeSet<_> = state.opened.keys().copied().collect();
+                let result = (|| {
+                    let databases = ids
+                        .iter()
+                        .map(|id| self.resolve_locked(*id, &mut state))
+                        .collect::<Result<Vec<_>>>()?;
+                    let entries = ids
+                        .iter()
+                        .zip(&databases)
+                        .map(|(&id, db)| {
+                            let path = if id == ColumnFamilyId::DEFAULT {
+                                stage.to_owned()
+                            } else {
+                                family_path(stage, id.get())
+                            };
+                            (id, db.as_ref(), path)
+                        })
+                        .collect::<Vec<_>>();
+                    Database::copy_family_checkpoints(&entries, copy)?;
+                    if state.data.next_id > 1
+                        || entry_exists(&registry_dir(&self.root).join(REGISTRY_NAME))?
+                    {
+                        let dir = registry_dir(stage);
+                        copy.filesystem.create_dir_all(&dir)?;
+                        copy.write_registry(
+                            &dir.join(REGISTRY_NAME),
+                            &encode_registry(&state.data)?,
+                        )?;
+                        copy.filesystem.sync_directory(&dir)?;
+                    }
+                    Ok(())
+                })();
+                // Reclaim newly opened handles before readback (which has its
+                // own descriptor and memtable budgets). Keep any failed close
+                // resident, and report it rather than publishing silently.
+                let newly_open: Vec<_> = state
+                    .opened
+                    .keys()
+                    .copied()
+                    .filter(|id| !previously_open.contains(id))
+                    .collect();
+                for id in newly_open {
+                    if !Self::evict_one(&mut state, id)? {
+                        return Err(Error::Busy {
+                            reason: "checkpoint child still pinned".to_owned(),
+                        });
+                    }
+                }
+                result
+            },
+            |stage, report| {
+                let restored = Self::open_managed(stage, options, self.filesystem.clone())?;
+                let actual = restored.list()?;
+                if actual.len() != report.families.len() {
+                    return Err(Error::corruption(
+                        "physical checkpoint",
+                        "registry count mismatch",
+                    ));
+                }
+                for (info, expected) in actual.iter().zip(&report.families) {
+                    if info.id != expected.id {
+                        return Err(Error::corruption(
+                            "physical checkpoint",
+                            "family ID mismatch",
+                        ));
+                    }
+                    let snapshot = restored.snapshot(info.id)?;
+                    if snapshot.database_id() != expected.database_id
+                        || snapshot.sequence() != expected.sequence
+                    {
+                        return Err(Error::corruption(
+                            "physical checkpoint",
+                            "family identity/sequence mismatch",
+                        ));
+                    }
+                    drop(snapshot);
+                    restored.verify(info.id, VerifyOptions::deep())?;
+                    restored.release_idle(1)?;
+                }
+                restored.close()
+            },
+        )
+    }
+
+    /// Number of registered and currently resident children.
+    pub fn residency(&self) -> Result<FamilyResidency> {
+        let state = self.lock_registry()?;
+        Ok(FamilyResidency {
+            registered_named: state.data.names.len(),
+            open_named: state.opened.len(),
+            max_open_named: self.max_open_named,
+        })
+    }
+
+    /// Close up to max_count idle named handles. Active operations, snapshots,
+    /// transactions and iterators are never invalidated. No directory is deleted.
+    pub fn release_idle(&self, max_count: usize) -> Result<Vec<ColumnFamilyId>> {
+        let mut state = self.lock_registry()?;
+        let mut released = Vec::new();
+        let candidates: Vec<_> = state.opened.keys().copied().collect();
+        for id in candidates {
+            if released.len() == max_count {
+                break;
+            }
+            if Self::evict_one(&mut state, id)? {
+                released.push(ColumnFamilyId::new(id));
+            }
+        }
+        Ok(released)
+    }
+
+    /// Serialize a bounded number of maintenance jobs over the catalog,
+    /// starting after the given ID, default first. No cross-family atomicity:
+    /// on error earlier completed jobs remain committed. Callers may retry.
+    pub fn maintain(
+        &self,
+        action: FamilyMaintenance,
+        after: Option<ColumnFamilyId>,
+        max_families: usize,
+    ) -> Result<FamilyMaintenanceBatchReport> {
+        self.ensure_writable()?;
+        if max_families == 0 {
+            return Err(Error::invalid_argument(
+                "max_families",
+                "должно быть больше нуля",
+            ));
+        }
+        let mut state = self.lock_registry()?;
+        let ids = std::iter::once(0)
+            .chain(state.data.names.keys().copied())
+            .filter(|id| after.is_none_or(|after| *id > after.get()))
+            .take(max_families.saturating_add(1))
+            .collect::<Vec<_>>();
+        let mut completed = Vec::new();
+        for &id in ids.iter().take(max_families) {
+            let id = ColumnFamilyId::new(id);
+            let database = self.resolve_locked(id, &mut state)?;
+            match action {
+                FamilyMaintenance::Flush => database.flush()?,
+                FamilyMaintenance::Compact => database.compact_range(None, None)?,
+                FamilyMaintenance::CheckpointManifest => {
+                    database.checkpoint_manifest()?;
+                }
+                FamilyMaintenance::CleanupObsolete => {
+                    database.cleanup_obsolete_sstables()?;
+                }
+            }
+            completed.push(id);
+        }
+        let next_after = if ids.len() > completed.len() {
+            completed.last().copied()
+        } else {
+            None
+        };
+        Ok(FamilyMaintenanceBatchReport {
+            completed,
+            next_after,
+        })
+    }
+
+    /// Service the whole catalog with a bounded preflight and independent reports.
+    /// Errors in one family do not roll back or prevent work in other families.
     pub fn maintain_all(
         &self,
         action: FamilyMaintenance,
         max_families: usize,
     ) -> Result<Vec<FamilyMaintenanceReport>> {
         self.ensure_writable()?;
-        let state = self.lock_registry()?;
+        let mut state = self.lock_registry()?;
         let count = state.data.names.len() + 1;
         if count > max_families {
             return Err(Error::ResourceLimit {
@@ -548,52 +781,61 @@ impl ColumnFamilies {
             id: ColumnFamilyId::new(id),
             name: name.clone(),
         }));
-        let run = |database: &Database| -> Result<crate::MaintenanceStats> {
-            match action {
-                FamilyMaintenance::Flush => database.flush()?,
-                FamilyMaintenance::Compact => database.compact_range(None, None)?,
-                FamilyMaintenance::CheckpointManifest => {
-                    database.checkpoint_manifest()?;
-                }
-            }
-            database.maintenance_stats()
-        };
         let mut reports = Vec::with_capacity(count);
         for family in infos {
-            let result = if family.id == ColumnFamilyId::DEFAULT {
-                run(&self.default)
-            } else if let Some(database) = state.opened.get(&family.id.get()) {
-                run(database)
-            } else {
-                self.open_registered_child(family.id, &state)
-                    .and_then(|database| {
-                        let result = run(&database);
-                        let closing = database.close();
-                        let stats = result?;
-                        closing?;
-                        Ok(stats)
-                    })
-            };
+            let was_open = state.opened.contains_key(&family.id.get());
+            let mut result = self.resolve_locked(family.id, &mut state).and_then(|db| {
+                match action {
+                    FamilyMaintenance::Flush => db.flush()?,
+                    FamilyMaintenance::Compact => db.compact_range(None, None)?,
+                    FamilyMaintenance::CheckpointManifest => {
+                        db.checkpoint_manifest()?;
+                    }
+                    FamilyMaintenance::CleanupObsolete => {
+                        db.cleanup_obsolete_sstables()?;
+                    }
+                }
+                db.maintenance_stats()
+            });
+            if !was_open && family.id != ColumnFamilyId::DEFAULT {
+                let closed = Self::evict_one(&mut state, family.id.get());
+                if result.is_ok()
+                    && let Err(error) = closed
+                {
+                    result = Err(error);
+                }
+            }
             reports.push(FamilyMaintenanceReport { family, result });
         }
         Ok(reports)
     }
 
-    /// Проверяет выбранную family, включая открытие и восстановление WAL.
-    pub fn verify(&self, id: ColumnFamilyId, options: VerifyOptions) -> Result<VerifyReport> {
-        let state = self.lock_registry()?;
-        if id == ColumnFamilyId::DEFAULT {
-            return self.default.verify(options);
+    fn evict_one(state: &mut RegistryState, id: u32) -> Result<bool> {
+        let Some(database) = state.opened.get(&id) else {
+            return Ok(false);
+        };
+        if Arc::strong_count(database) != 1 || !database.close_if_idle()? {
+            return Ok(false);
         }
-        if let Some(database) = state.opened.get(&id.get()) {
-            return database.verify(options);
+        state.opened.remove(&id);
+        Ok(true)
+    }
+
+    fn ensure_open_slot(&self, state: &mut RegistryState) -> Result<()> {
+        if state.opened.len() < self.max_open_named {
+            return Ok(());
         }
-        let database = self.open_registered_child(id, &state)?;
-        let result = database.verify(options);
-        let closing = database.close();
-        let report = result?;
-        closing?;
-        Ok(report)
+        let candidates: Vec<_> = state.opened.keys().copied().collect();
+        for id in candidates {
+            if Self::evict_one(state, id)? {
+                return Ok(());
+            }
+        }
+        Err(Error::ResourceLimit {
+            resource: "open_named_families",
+            limit: self.max_open_named as u64,
+            observed: state.opened.len().saturating_add(1) as u64,
+        })
     }
 
     /// Синхронизирует все открытые families перед освобождением корневого lock.
@@ -634,6 +876,10 @@ impl ColumnFamilies {
         if let Some(database) = state.opened.get(&id.get()) {
             return Ok(Arc::clone(database));
         }
+        if !state.data.names.contains_key(&id.get()) {
+            return Err(unknown_family(id));
+        }
+        self.ensure_open_slot(state)?;
         let database = Arc::new(self.open_registered_child(id, state)?);
         state.opened.insert(id.get(), Arc::clone(&database));
         Ok(database)
@@ -802,10 +1048,18 @@ fn load_registry(root: &Path, filesystem: &ManagedFs) -> Result<RegistryData> {
             observed: metadata.len(),
         });
     }
-    let mut file = filesystem.open_sequential(&path)?;
+    let file = filesystem.open_sequential(&path)?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.take(MAX_REGISTRY_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|source| Error::io("read_cf_registry", Some(path), source))?;
+    if bytes.len() as u64 > MAX_REGISTRY_BYTES {
+        return Err(Error::ResourceLimit {
+            resource: "column_family_registry",
+            limit: MAX_REGISTRY_BYTES,
+            observed: bytes.len() as u64,
+        });
+    }
     decode_registry(&bytes)
 }
 

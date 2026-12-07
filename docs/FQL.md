@@ -55,7 +55,7 @@ FQL V1 — командный язык над локальным key-value stora
     GET user42
     COMMIT
 
-BEGIN привязан к активной family. COMMIT проверяет конфликты и атомарно фиксирует buffered writes через WAL Sync, ROLLBACK отменяет их. Внутри BEGIN запрещены USE и CREATE/DROP FAMILY. SCAN видит snapshot с собственными puts/deletes. Serializable дополнительно проверяет read set и изменения внутри запрошенных диапазонов после SCAN с LIMIT > 0 (bounded fallback на family sequence). Межсемейных атомарных транзакций нет.
+BEGIN привязан к активной family. COMMIT проверяет конфликты и атомарно фиксирует buffered writes через WAL Sync, ROLLBACK отменяет их. Внутри BEGIN запрещены USE и CREATE/DROP FAMILY. SCAN видит snapshot с собственными puts/deletes. Serializable дополнительно проверяет read set и изменения внутри запрошенных диапазонов после SCAN с LIMIT > 0. Межсемейных атомарных транзакций нет.
 
     BEGIN SERIALIZABLE
     SAVEPOINT before

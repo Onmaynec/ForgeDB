@@ -458,7 +458,7 @@ fn check_count(count: u32, limits: &ArchiveLimits) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_error(error: Error, cleanup: Result<()>, stage: &Path) -> Error {
+pub(crate) fn cleanup_error(error: Error, cleanup: Result<()>, stage: &Path) -> Error {
     match cleanup {
         Ok(()) => error,
         Err(cleanup) => Error::io(
@@ -469,7 +469,7 @@ fn cleanup_error(error: Error, cleanup: Result<()>, stage: &Path) -> Error {
     }
 }
 
-fn publish(fs: &ManagedFs, stage: &Path, target: &Path) -> Result<()> {
+pub(crate) fn publish(fs: &ManagedFs, stage: &Path, target: &Path) -> Result<()> {
     let parent = target
         .parent()
         .ok_or_else(|| Error::invalid_argument("destination", "нет родительского каталога"))?;
