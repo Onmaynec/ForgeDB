@@ -63,6 +63,7 @@ struct DatabaseState {
     pending_flush: Option<PendingFlush>,
     flush_in_progress: bool,
     wal: Option<WalWriter<ManagedFile>>,
+    pitr: Option<crate::incremental::pitr::Binding>,
     manifest_writer: Option<ManifestWriter<ManagedFile>>,
     manifest: ManifestState,
     version: Arc<VersionSet>,
@@ -274,6 +275,7 @@ impl StorageEngine {
         // Publish Closed only after both sync boundaries succeeded while holding state mutex.
         self.closed.store(true, Ordering::SeqCst);
         state.wal.take();
+        state.pitr.take();
         state.manifest_writer.take();
         if self.filesystem.0.is_some() {
             state.mutable = MvccMemTable::default();

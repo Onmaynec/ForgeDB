@@ -45,6 +45,12 @@ impl StorageEngine {
 
         let mut state = self.lock_state()?;
         ensure_writer_healthy(&state)?;
+        if state.pitr.is_some() && write_options.durability() != Durability::Sync {
+            return Err(Error::invalid_argument(
+                "durability",
+                "PITR требует WriteOptions::sync()",
+            ));
+        }
         let sequence_start = state.next_sequence;
         let sequence_end = sequence_start.inclusive_end(batch.len())?;
         let next_sequence = sequence_end.checked_next()?;
@@ -53,26 +59,39 @@ impl StorageEngine {
                 .mutable
                 .prepare(sequence_start, batch, &limits, self.options.memtable_size)?;
 
-        let append_result = match write_options.durability() {
-            Durability::Sync => state
-                .wal
-                .as_mut()
-                .ok_or(Error::InternalInvariant {
-                    invariant: "I-WAL-WRITER-PRESENT",
-                    reason: "write path не содержит WAL writer".to_owned(),
-                })?
-                .append_batch(sequence_start, batch, &limits, true)
-                .map(|_| ()),
-            Durability::NoSync => state
-                .wal
-                .as_mut()
-                .ok_or(Error::InternalInvariant {
-                    invariant: "I-WAL-WRITER-PRESENT",
-                    reason: "write path не содержит WAL writer".to_owned(),
-                })?
-                .append_batch(sequence_start, batch, &limits, false)
-                .map(|_| ()),
-            Durability::DisableWal => Ok(()),
+        let append_result = if write_options.durability() == Durability::DisableWal {
+            Ok(())
+        } else {
+            let DatabaseState { wal, pitr, .. } = &mut *state;
+            let wal = wal.as_mut().ok_or(Error::InternalInvariant {
+                invariant: "I-WAL-WRITER-PRESENT",
+                reason: "write path не содержит WAL writer".to_owned(),
+            })?;
+            let mut append = || {
+                wal.append_batch(
+                    sequence_start,
+                    batch,
+                    &limits,
+                    write_options.durability() == Durability::Sync,
+                )
+                .map(|_| ())
+            };
+            if let Some(binding) = pitr {
+                let result = binding.append(sequence_start, batch, &limits, append);
+                // Admission failures precede all archive and local I/O.
+                if matches!(
+                    result,
+                    Err(Error::ResourceLimit {
+                        resource: "pitr_points" | "pitr_log_bytes",
+                        ..
+                    })
+                ) {
+                    return result;
+                }
+                result
+            } else {
+                append()
+            }
         };
         if let Err(error) = append_result {
             state.fatal_write_error = Some(error.to_string());

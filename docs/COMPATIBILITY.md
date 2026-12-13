@@ -6,6 +6,18 @@
 
 `v1.0.0` — первый стабильный контракт локального Rust API и CLI. Все persisted WAL/SSTable/MANIFEST/CURRENT/IDENTITY/CF_REGISTRY форматы v0.9.0 остаются совместимы; физическая миграция не требуется. Новый LOGICAL_ARCHIVE V1 — отдельный пользовательский формат логического переноса, его не следует считать WAL или MANIFEST. Incompatible API/storage changes после 1.0 требуют явного SemVer major либо отдельно документированного compatibility/migration path.
 
+## Архивы PITR v1.9.0
+
+| Объект | Минимальная версия для чтения |
+|---|---|
+| [PITR V1](formats/PITR_V1.md) с BASE, HEAD и STREAM | v1.9.0 |
+| Результат `pitr-restore` с SST V1 и совместимыми настройками | v1.0.0 в серии 1.x |
+| Результат `pitr-restore` с SST V2 | v1.7.0 |
+
+Форматы рабочей базы сохранены. Для перехода на старую версию закройте
+сеанс и открывайте совместимую восстановленную копию. Записи старым
+движком не архивируются. Для такой ветви начинайте [новую историю](POINT_IN_TIME_RECOVERY.md).
+
 ## Резервные копии v1.8.0
 
 Новый [INCREMENTAL_BACKUP V1](formats/INCREMENTAL_BACKUP_V1.md) существует

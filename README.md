@@ -1,6 +1,6 @@
 <img src="docs/assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.8.0 — Инкрементальные резервные копии** · встраиваемый движок хранения данных на Rust.
+**v1.9.0 — Восстановление на момент времени** · встраиваемый движок хранения данных на Rust.
 
 ForgeDB — локальное key-value хранилище с собственной LSM-структурой,
 журналом записи и многоверсионным чтением (MVCC). Библиотека не использует
@@ -10,6 +10,29 @@ ForgeDB — локальное key-value хранилище с собствен�
 
 > ForgeDB не является сетевым SQL-сервером. Шифрование, репликация и атомарные
 > транзакции между семействами не реализованы.
+
+## Новое в v1.9.0
+
+Восстановите базу на момент перед ошибочным удалением. В примере для пустого
+каталога точка 1 сохраняет значение `paid`, точка 2 — удаление ключа.
+
+```sh
+forgedb put ./shop order pending --sync
+forgedb pitr-init ./shop ./history
+forgedb put ./shop order paid --pitr ./history
+forgedb delete ./shop order --pitr ./history
+forgedb pitr-log ./history
+forgedb pitr-restore ./history ./before-delete --point 1
+forgedb get ./before-delete order
+```
+
+Указывайте `--pitr` при каждой записи. В Rust используйте
+`ColumnFamilies::open_with_pitr`. Доступен выбор по номеру, времени Unix
+в миллисекундах или концу пакета семейства. Все операции одной транзакции
+попадут в копию целиком. Архивирование требует Sync и фиксированного состава
+семейств.
+
+[Руководство и Rust API](docs/POINT_IN_TIME_RECOVERY.md) · [Что изменилось](docs/releases/V1.9.0.md).
 
 ## Новое в v1.8.0
 
@@ -29,7 +52,7 @@ forgedb backup-restore ./copies 2 ./restored
 
 Пример предполагает существующую закрытую базу `./data` и новые пути
 `./copies` и `./restored`. Сохраняйте всю цепочку. Восстановление доступно
-для выбранного поколения. Восстановления по времени (PITR) пока нет.
+для выбранного поколения. Для записи изменений между копиями используйте PITR с v1.9.0.
 
 [Руководство и Rust API](docs/INCREMENTAL_BACKUP.md) · [Что изменилось](docs/releases/V1.8.0.md).
 
@@ -117,14 +140,14 @@ fn main() -> forgedb::Result<()> {
 ## Быстрый запуск на Windows
 
 Rust устанавливать не требуется. Скачайте архив
-`forgedb-v1.8.0-windows-x86_64.zip` и соответствующий `.sha256`
-со [страницы релизов](https://github.com/Onmaynec/ForgeDB/releases) после публикации v1.8.0.
+`forgedb-v1.9.0-windows-x86_64.zip` и соответствующий `.sha256`
+со [страницы релизов](https://github.com/Onmaynec/ForgeDB/releases) после публикации v1.9.0.
 До публикации используйте [сборку из исходников](#сборка-и-тестирование).
 После [проверки контрольной суммы](docs/QUICKSTART.md) откройте PowerShell
 в каталоге с архивом:
 
 ```powershell
-Expand-Archive .\forgedb-v1.8.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
+Expand-Archive .\forgedb-v1.9.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
 Set-Location .\forgedb-cli
 .\forgedb.exe put .\data hello world --sync
 .\forgedb.exe get .\data hello
@@ -133,12 +156,12 @@ Set-Location .\forgedb-cli
 
 ## Linux
 
-Скачайте архив `forgedb-v1.8.0-linux-x86_64.tar.gz` и его `.sha256`
+Скачайте архив `forgedb-v1.9.0-linux-x86_64.tar.gz` и его `.sha256`
 из того же релиза. Выполните в каталоге загрузок:
 
 ```sh
-sha256sum -c forgedb-v1.8.0-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.8.0-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.9.0-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.9.0-linux-x86_64.tar.gz
 ./forgedb put ./data hello world --sync
 ./forgedb get ./data hello
 ./forgedb doctor ./data --deep
@@ -157,7 +180,7 @@ tar -xzf forgedb-v1.8.0-linux-x86_64.tar.gz
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.8.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.9.0" }
 ```
 
 ```rust
@@ -235,6 +258,7 @@ forgedb doctor ./restored-data --deep
 
 | Версия | Направление |
 |---|---|
+| [v1.9.0](docs/releases/V1.9.0.md) | Архивирование WAL и восстановление на момент времени |
 | [v1.8.0](docs/releases/V1.8.0.md) | Инкрементальные физические копии и восстановление по поколениям |
 | [v1.7.0](docs/releases/V1.7.0.md) | Advanced Storage Engine |
 | [v1.6.0](docs/releases/V1.6.0.md) | Performance & Scalability |

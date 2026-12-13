@@ -33,7 +33,7 @@ def verify(exe, db, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0", "v1.6.0", "v1.7.0"])
+    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0", "v1.6.0", "v1.7.0", "v1.8.0"])
     base = parser.parse_args().baseline
     current_target = ROOT / "target" / "release" / EXE
     run("cargo", "build", "--locked", "--release", "-p", "forgedb-cli")
@@ -97,6 +97,34 @@ def main():
                 target = root / f"incremental-{number}"
                 run(current_target, "backup-restore", repository, number, target)
                 verify(previous, target, {**expected, "increment": b"new" if number == 2 else b""})
+            # PITR V1 остаётся вне рабочей БД. Проверяем восстановление
+            # до удаления и независимую интерпретацию заголовков и SHA-256.
+            history = root / "history"
+            run(current_target, "pitr-init", db, history)
+            run(current_target, "put", db, "point", "ready", "--pitr", history)
+            run(current_target, "delete", db, "point", "--pitr", history)
+            run(current_target, "pitr-restore", history, root / "at-point", "--point", 1)
+            verify(previous, root / "at-point", {**expected, "increment": b"new", "point": b"ready"})
+            head = (history / "HEAD").read_bytes()
+            stream = (history / "STREAM").read_bytes()
+            if (len(head) != 140 or head[:12] != b"FGDBPIT1\x01\0\0\0"
+                    or hashlib.sha256(head[:108]).digest() != head[108:]
+                    or int.from_bytes(head[52:60], "little") != 2
+                    or int.from_bytes(head[68:76], "little") != len(stream)):
+                raise RuntimeError("Неверный HEAD PITR V1")
+            digest = hashlib.sha256(head[:8] + head[12:52]).digest()
+            offset = 0
+            for point in (1, 2):
+                prefix = stream[offset:offset+44]
+                length = int.from_bytes(prefix[40:44], "little")
+                end = offset + 44 + length
+                digest = hashlib.sha256(digest + stream[offset:end]).digest()
+                if (prefix[:4] != b"FPT1" or int.from_bytes(prefix[4:12], "little") != point
+                        or stream[offset+44:offset+48] != b"FWF1" or stream[end:end+32] != digest):
+                    raise RuntimeError("Неверный кадр PITR V1")
+                offset = end + 32
+            if offset != len(stream) or digest != head[76:108]:
+                raise RuntimeError("Неверная граница PITR")
             if base == "v1.7.0":
                 compressed = root / "compressed"
                 run("cargo", "run", "--locked", "--release", "-p", "forgedb",
@@ -123,7 +151,7 @@ def main():
                 run(previous, "restore", compressed_archive, downgraded)
                 if output(previous, "get", downgraded, "compressed") != b"x" * 4096:
                     raise RuntimeError("Логическая миграция V2 → V1 не удалась")
-            print(f"Совместимость {base} ↔ текущая версия подтверждена: WAL, SST V1, CF, LOGICAL_ARCHIVE, physical checkpoint и incremental restore.")
+            print(f"Совместимость {base} ↔ текущая версия подтверждена: WAL, SST V1, CF, LOGICAL_ARCHIVE, physical checkpoint, incremental restore и PITR.")
         finally:
             # Worktree создан только этим тестом во временном каталоге.
             run("git", "worktree", "remove", "--force", old)

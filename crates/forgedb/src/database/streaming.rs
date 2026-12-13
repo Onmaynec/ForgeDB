@@ -844,6 +844,38 @@ impl StreamingDatabase {
         Self::checkpoint_files(&state)
     }
 
+    pub(crate) fn attach_pitr(&self, binding: crate::incremental::pitr::Binding) -> Result<()> {
+        self.inner.lock_state()?.pitr = Some(binding);
+        Ok(())
+    }
+
+    // Only on a private, newly opened handle. A complete unsealed record is
+    // recoverable only when the exact same batch survived in the local WAL.
+    pub(crate) fn confirm_pending_pitr(&self, pending: &WalBatch) -> Result<()> {
+        let state = self.inner.lock_state()?;
+        let wal = state.wal.as_ref().ok_or(Error::ReadOnly)?;
+        let mut matched = false;
+        let summary = replay_wal_numbered(
+            &self.inner.filesystem,
+            wal.path(),
+            self.identity(),
+            wal.file_number(),
+            &self.inner.options.limits()?,
+            |frame| {
+                matched = frame.sequence_start == pending.sequence_start
+                    && frame.batch.operations() == pending.batch.operations();
+                Ok(())
+            },
+        )?;
+        if !matched || summary.truncated_tail || summary.last_sequence != state.last_sequence {
+            return Err(Error::corruption(
+                "PITR",
+                "неподтверждённый пакет не совпадает с локальным WAL",
+            ));
+        }
+        wal.sync()
+    }
+
     /// Explicit synchronous MANIFEST V2 checkpoint, preserving old WAL/SST files.
     pub fn checkpoint_manifest(&self) -> Result<u64> {
         let _write_guard = self.lock_write_gate()?;

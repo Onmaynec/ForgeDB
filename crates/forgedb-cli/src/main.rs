@@ -5,6 +5,7 @@ use std::path::PathBuf;
 mod archive;
 mod diagnostics_json;
 mod fql;
+mod pitr;
 
 use forgedb::{
     ColumnFamilies, ColumnFamilyId, Database, Error, FileInventory, Options,
@@ -50,6 +51,7 @@ fn run() -> Result<()> {
             ensure_no_extra(arguments)?;
             archive::restore(&input, &target)
         }
+        "pitr-init" | "pitr-info" | "pitr-log" | "pitr-restore" => pitr::run(&command, arguments),
         "backup-list" => {
             let repository = required(&mut arguments, "repository")?;
             ensure_no_extra(arguments)?;
@@ -226,7 +228,19 @@ fn run() -> Result<()> {
             let path = required(&mut arguments, "path")?;
             let key = required(&mut arguments, "key")?;
             let value = required(&mut arguments, "value")?;
-            let write_options = parse_write_options(arguments.next().as_deref())?;
+            let flag = arguments.next();
+            if flag.as_deref() == Some("--pitr") {
+                let archive = required(&mut arguments, "archive")?;
+                ensure_no_extra(arguments)?;
+                let group = pitr::open(path, false, Some(archive))?;
+                group.default_database().put(
+                    key.as_bytes(),
+                    value.as_bytes(),
+                    WriteOptions::sync(),
+                )?;
+                return group.close();
+            }
+            let write_options = parse_write_options(flag.as_deref())?;
             ensure_no_extra(arguments)?;
             let database = Database::open(PathBuf::from(path), Options::default())?;
             database.put(key.as_bytes(), value.as_bytes(), write_options)?;
@@ -253,7 +267,17 @@ fn run() -> Result<()> {
         "delete" => {
             let path = required(&mut arguments, "path")?;
             let key = required(&mut arguments, "key")?;
-            let write_options = parse_write_options(arguments.next().as_deref())?;
+            let flag = arguments.next();
+            if flag.as_deref() == Some("--pitr") {
+                let archive = required(&mut arguments, "archive")?;
+                ensure_no_extra(arguments)?;
+                let group = pitr::open(path, false, Some(archive))?;
+                group
+                    .default_database()
+                    .delete(key.as_bytes(), WriteOptions::sync())?;
+                return group.close();
+            }
+            let write_options = parse_write_options(flag.as_deref())?;
             ensure_no_extra(arguments)?;
             let database = Database::open(PathBuf::from(path), Options::default())?;
             database.delete(key.as_bytes(), write_options)?;
@@ -517,23 +541,17 @@ fn run_doctor(path: PathBuf, deep: bool) -> Result<()> {
 fn run_fql_once(mut arguments: impl Iterator<Item = String>) -> Result<()> {
     let path = required(&mut arguments, "path")?;
     let statement_text = required(&mut arguments, "statement")?;
-    let readonly = match arguments.next().as_deref() {
-        None => false,
-        Some("--read-only") => true,
+    let (readonly, archive) = match arguments.next().as_deref() {
+        None => (false, None),
+        Some("--read-only") => (true, None),
+        Some("--pitr") => (false, Some(required(&mut arguments, "archive")?)),
         Some(_) => return Err(Error::invalid_argument("fql_option", usage())),
     };
     ensure_no_extra(arguments)?;
     // Parse the entire statement before opening/creating the database.
     let statement = fql::parse(&statement_text)?
         .ok_or_else(|| Error::invalid_argument("fql", "пустой statement"))?;
-    let database = ColumnFamilies::open(
-        path,
-        Options {
-            create_if_missing: !readonly,
-            read_only: readonly,
-            ..Options::default()
-        },
-    )?;
+    let database = pitr::open(path, readonly, archive)?;
     let mut session = fql::Session::new(database, readonly);
     let result = session.execute(statement, &mut io::stdout().lock());
     let closing = session.close();
@@ -542,11 +560,13 @@ fn run_fql_once(mut arguments: impl Iterator<Item = String>) -> Result<()> {
 
 fn run_fql_shell(mut arguments: impl Iterator<Item = String>) -> Result<()> {
     let path = required(&mut arguments, "path")?;
+    let mut archive = None;
     let mut readonly = false;
     let mut script: Option<PathBuf> = None;
     while let Some(option) = arguments.next() {
         match option.as_str() {
             "--read-only" if !readonly => readonly = true,
+            "--pitr" if archive.is_none() => archive = Some(required(&mut arguments, "archive")?),
             "--file" if script.is_none() => {
                 script = Some(PathBuf::from(required(&mut arguments, "script_file")?));
             }
@@ -564,14 +584,7 @@ fn run_fql_shell(mut arguments: impl Iterator<Item = String>) -> Result<()> {
         None
     };
 
-    let database = ColumnFamilies::open(
-        path,
-        Options {
-            read_only: readonly,
-            create_if_missing: !readonly,
-            ..Options::default()
-        },
-    )?;
+    let database = pitr::open(path, readonly, archive)?;
     let mut session = fql::Session::new(database, readonly);
     let result = if let Some(file) = file {
         execute_fql_script(BufReader::new(file), &mut session)
@@ -986,6 +999,10 @@ fn usage() -> String {
         "  forgedb export <каталог> <new-archive.fdbk>",
         "  forgedb archive-verify <archive.fdbk>",
         "  forgedb restore <archive.fdbk> <new-каталог>",
+        "  forgedb pitr-init <каталог> <новый-архив>",
+        "  forgedb pitr-info <архив>",
+        "  forgedb pitr-log <архив> [после-точки] [число-записей]",
+        "  forgedb pitr-restore <архив> <новый-каталог> (--latest|--point N|--time-ms MS|--sequence ID SEQ)",
         "  forgedb backup-create <каталог> <репозиторий> <поколение 1..128>",
         "  forgedb backup-list <репозиторий>",
         "  forgedb backup-verify <репозиторий> <поколение>",
@@ -993,10 +1010,10 @@ fn usage() -> String {
         "  forgedb physical-checkpoint <каталог> <new-каталог> [max-bytes]",
         "  forgedb maintenance-all <каталог> <flush|compact|checkpoint-manifest>",
         "  forgedb delete-range <каталог> <start> <end-exclusive> <max-keys>",
-        "  forgedb put <каталог> <ключ> <значение> [--sync|--no-sync]",
+        "  forgedb put <каталог> <ключ> <значение> [--sync|--no-sync|--pitr <архив>]",
         "  forgedb get <каталог> <ключ>",
-        "  forgedb fql <каталог> \"<одна FQL команда>\" [--read-only]",
-        "  forgedb shell <каталог> [--read-only] [--file <script.fql>]",
+        "  forgedb fql <каталог> \"<одна FQL команда>\" [--read-only|--pitr <архив>]",
+        "  forgedb shell <каталог> [--read-only|--pitr <архив>] [--file <script.fql>]",
         "  forgedb cf list <каталог>",
         "  forgedb cf create <каталог> <имя>",
         "  forgedb cf drop <каталог> <id>",
@@ -1004,7 +1021,7 @@ fn usage() -> String {
         "  forgedb cf get <каталог> <id> <ключ>",
         "  forgedb cf delete <каталог> <id> <ключ> [--sync|--no-sync]",
         "  forgedb cf scan <каталог> <id> [start] [end-exclusive]",
-        "  forgedb delete <каталог> <ключ> [--sync|--no-sync]",
+        "  forgedb delete <каталог> <ключ> [--sync|--no-sync|--pitr <архив>]",
         "  forgedb transaction <каталог> [--serializable] [--sync|--no-sync] [--put <ключ> <значение>] [--delete <ключ>] [--get <ключ>] [--rollback] ...",
         "  forgedb scan <каталог> [start] [end-exclusive]",
         "  forgedb compact <каталог> [start] [end-exclusive]",

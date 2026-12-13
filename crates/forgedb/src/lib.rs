@@ -51,6 +51,10 @@ pub use forgedb_core::{
     InternalKeyComparator, Limits, Result, SequenceNumber, ValueType, WriteBatch,
 };
 pub use forgedb_sstable::{CacheStats, TableCompression, TableHandleStats};
+pub use incremental::pitr::{
+    PitrLimits, PitrPoint, PitrReport, PitrTarget, create_pitr_archive, inspect_pitr,
+    list_pitr_points, restore_pitr,
+};
 pub use incremental::{
     IncrementalBackupReport, create_incremental_backup, list_incremental_backups,
     restore_incremental_backup, verify_incremental_backup,

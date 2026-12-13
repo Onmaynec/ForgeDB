@@ -106,6 +106,7 @@ struct RegistryState {
     // Удерживается даже после независимого close default_database().
     root_lock: Option<Arc<ManagedLock>>,
     registry_uncertain: bool,
+    pitr: bool,
 }
 
 /// One coordinated maintenance pass. Jobs are serialized in family ID order.
@@ -221,11 +222,17 @@ impl ColumnFamilies {
                 opened: BTreeMap::new(),
                 root_lock: Some(root_lock),
                 registry_uncertain: false,
+                pitr: false,
             }),
             snapshot_pin: Arc::new(()),
             max_open_named: MAX_FAMILIES,
             closed: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn pin_pitr_catalog(&self) -> Result<()> {
+        self.lock_registry()?.pitr = true;
+        Ok(())
     }
 
     /// Доступ к старому default Database API без изменения существующего каталога.
@@ -334,6 +341,12 @@ impl ColumnFamilies {
         self.ensure_writable()?;
         validate_name(name)?;
         let mut state = self.lock_registry()?;
+        if state.pitr {
+            return Err(Error::invalid_argument(
+                "pitr",
+                "состав семейств фиксирован на срок архива",
+            ));
+        }
         if name == "default" || state.data.names.values().any(|value| value == name) {
             return Err(Error::invalid_argument(
                 "column_family_name",
@@ -408,6 +421,12 @@ impl ColumnFamilies {
             ));
         }
         let mut state = self.lock_registry()?;
+        if state.pitr {
+            return Err(Error::invalid_argument(
+                "pitr",
+                "состав семейств фиксирован на срок архива",
+            ));
+        }
         self.ensure_no_group_snapshot()?;
         if !state.data.names.contains_key(&id.get()) {
             return Err(unknown_family(id));
@@ -814,6 +833,9 @@ impl ColumnFamilies {
     }
 
     fn evict_one(state: &mut RegistryState, id: u32) -> Result<bool> {
+        if state.pitr {
+            return Ok(false);
+        }
         let Some(database) = state.opened.get(&id) else {
             return Ok(false);
         };

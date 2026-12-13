@@ -2,7 +2,7 @@
 
 <img src="assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.8.0 — Инкрементальные резервные копии** · справочник по библиотеке и CLI.
+**v1.9.0 — Восстановление на момент времени** · справочник по библиотеке и CLI.
 
 [README проекта](../README.md) · [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases) · [История изменений](../CHANGELOG.md)
 
@@ -44,6 +44,7 @@
 
 ## Надёжность и обслуживание
 
+- [Восстановление на момент времени и архивирование WAL](POINT_IN_TIME_RECOVERY.md)
 - [Инкрементальные копии и восстановление по поколениям](INCREMENTAL_BACKUP.md)
 - [Consistent Backup & Recovery: руководство v1.5.0](CONSISTENT_BACKUP.md)
 
@@ -72,6 +73,7 @@
 - [MANIFEST V1 — прежний формат](formats/MANIFEST_V1.md)
 - [MANIFEST V2 — топология уровней](formats/MANIFEST_V2.md)
 - [Retirement Journal V1 — доказательство устаревания](formats/RETIREMENT_JOURNAL_V1.md)
+- [PITR V1 — базовая копия, HEAD и STREAM](formats/PITR_V1.md)
 - [INCREMENTAL_BACKUP V1 — описи поколений](formats/INCREMENTAL_BACKUP_V1.md)
 - [Logical Archive V1 — перенос данных](formats/LOGICAL_ARCHIVE_V1.md)
 
@@ -110,6 +112,7 @@ ADR описывают контекст, решение и последстви�
 - [ADR 0031 — SST V2 и range deletion](adr/0031-sst-v2-range-deletion.md)
 - [ADR 0032 — Physical checkpoint, incremental и PITR](adr/0032-physical-checkpoints.md)
 
+- [ADR 0034 — Архивирование пакетов WAL и восстановление по времени](adr/0034-point-in-time-recovery.md)
 - [ADR 0033 — Неизменяемые поколения физических копий](adr/0033-incremental-backup.md)
 
 ## История выпусков
@@ -118,6 +121,7 @@ ADR описывают контекст, решение и последстви�
 
 - [JSON-диагностика doctor](DIAGNOSTICS_JSON.md)
 - [Performance & Scalability — руководство](PERFORMANCE_SCALABILITY.md)
+- [ForgeDB v1.9.0 — Восстановление на момент времени](releases/V1.9.0.md)
 - [ForgeDB v1.8.0 — Инкрементальные резервные копии](releases/V1.8.0.md)
 - [ForgeDB v1.7.0 — Advanced Storage Engine](releases/V1.7.0.md)
 - [ForgeDB v1.6.0 — Performance & Scalability](releases/V1.6.0.md)

@@ -1,6 +1,7 @@
 //! Offline physical generations. Only live SSTs can reference an earlier
 //! generation. Every generation carries its own current metadata and WAL.
 mod index;
+pub(crate) mod pitr;
 mod sha256;
 
 use std::fs;
@@ -373,42 +374,54 @@ fn restore(
     let repo = directory(repository)?;
     let index = load_chain(io, &repo, n, limits)?;
     stage_directory(&repo, destination, io, "backup-restore", |stage| {
-        for entry in &index.files {
-            let dest = database_path(stage, entry.key);
-            if let Some(parent) = dest.parent() {
-                io.create_dir_all(parent)?;
-            }
-            let path = stored_path(&repo, entry);
-            if transfer(io, &path, Some(&dest), entry.bytes)? != entry.digest {
-                return Err(invalid(format!("неверный SHA-256: {}", path.display())));
-            }
-            check_file(io, &dest, entry)?;
-        }
-        let group = ColumnFamilies::open_managed(stage, readonly(options), io.clone())?;
-        let actual = capture(&group, limits)?;
-        group.close()?;
-        if actual.families != index.families
-            || !actual
-                .files
-                .iter()
-                .map(|e| (e.key, e.bytes))
-                .eq(index.files.iter().map(|e| (e.key, e.bytes)))
-        {
-            return Err(invalid(
-                "состав, UUID или sequence восстановленной базы не совпадает с INDEX",
-            ));
-        }
-        for family in index.families.iter().skip(1) {
-            io.sync_directory(&family_path(stage, family.id.get()))?;
-        }
-        if index
-            .entry((ColumnFamilyId::DEFAULT, LiveFile::Registry))
-            .is_some()
-        {
-            io.sync_directory(&registry_dir(stage))?;
-        }
+        restore_into(io, &repo, &index, stage, options, limits)?;
         Ok(index.report())
     })
+}
+
+fn restore_into(
+    io: &ManagedFs,
+    repo: &Path,
+    index: &Index,
+    stage: &Path,
+    options: Options,
+    limits: CheckpointLimits,
+) -> Result<()> {
+    for entry in &index.files {
+        let dest = database_path(stage, entry.key);
+        if let Some(parent) = dest.parent() {
+            io.create_dir_all(parent)?;
+        }
+        let path = stored_path(repo, entry);
+        if transfer(io, &path, Some(&dest), entry.bytes)? != entry.digest {
+            return Err(invalid(format!("неверный SHA-256: {}", path.display())));
+        }
+        check_file(io, &dest, entry)?;
+    }
+    let group = ColumnFamilies::open_managed(stage, readonly(options), io.clone())?;
+    let actual = capture(&group, limits)?;
+    group.close()?;
+    if actual.families != index.families
+        || !actual
+            .files
+            .iter()
+            .map(|e| (e.key, e.bytes))
+            .eq(index.files.iter().map(|e| (e.key, e.bytes)))
+    {
+        return Err(invalid(
+            "состав, UUID или sequence восстановленной базы не совпадает с INDEX",
+        ));
+    }
+    for family in index.families.iter().skip(1) {
+        io.sync_directory(&family_path(stage, family.id.get()))?;
+    }
+    if index
+        .entry((ColumnFamilyId::DEFAULT, LiveFile::Registry))
+        .is_some()
+    {
+        io.sync_directory(&registry_dir(stage))?;
+    }
+    Ok(())
 }
 
 fn check_file(io: &ManagedFs, path: &Path, entry: &Entry) -> Result<()> {

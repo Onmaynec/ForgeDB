@@ -506,3 +506,56 @@ fn backup_generation_cli_roundtrip_and_argument_checks() -> Result<(), Box<dyn s
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn pitr_shell_transaction_is_one_point_and_invalid_targets_never_publish()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = root("pitr")?;
+    let source = dir.join("db");
+    let history = dir.join("history");
+    let target = dir.join("copy");
+    let script = dir.join("update.fql");
+    fs::write(&script, "BEGIN\nPUT name alice\nPUT color green\nCOMMIT\n")?;
+    let (db, archive, dest) = (as_text(&source), as_text(&history), as_text(&target));
+    for args in [
+        vec!["put", db, "name", "old", "--sync"],
+        vec!["pitr-init", db, archive],
+        vec!["shell", db, "--file", as_text(&script), "--pitr", archive],
+        vec!["put", db, "name", "secret", "--pitr", archive],
+        vec!["fql", db, "PUT color blue", "--pitr", archive],
+        vec!["delete", db, "name", "--pitr", archive],
+    ] {
+        let out = cli(&args)?;
+        assert!(out.status.success(), "{}", message(&out));
+    }
+    for args in [
+        vec!["pitr-restore", archive, dest, "--sequence", "0", "2"],
+        vec!["pitr-restore", archive, dest, "--latest", "--point", "1"],
+        vec!["pitr-restore", archive, dest, "--time-ms", "-1"],
+        vec!["pitr-log", archive, "0", "0"],
+        vec!["put", db, "bad", "value", "--pitr", archive, "--no-sync"],
+        vec!["shell", db, "--pitr", archive, "--read-only"],
+    ] {
+        assert!(!cli(&args)?.status.success(), "{args:?}");
+        assert!(!target.exists());
+    }
+    let info = cli(&["pitr-info", archive])?;
+    assert!(info.status.success() && info.stdout.starts_with(b"point=4 "));
+    let log = cli(&["pitr-log", archive, "0", "2"])?;
+    let listing = std::str::from_utf8(&log.stdout)?;
+    assert!(log.status.success() && listing.starts_with("point=1 "));
+    assert_eq!(listing.lines().count(), 2);
+    assert!(listing.contains("first_sequence=2 last_sequence=3"));
+    assert!(!listing.contains("secret"));
+    let out = cli(&["pitr-restore", archive, dest, "--point", "1"])?;
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        !cli(&["pitr-restore", archive, dest, "--latest"])?
+            .status
+            .success()
+    );
+    assert_eq!(cli(&["get", dest, "name"])?.stdout, b"alice\n");
+    assert_eq!(cli(&["get", dest, "color"])?.stdout, b"green\n");
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
