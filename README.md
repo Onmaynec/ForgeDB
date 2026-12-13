@@ -1,170 +1,41 @@
 <img src="docs/assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.10.0 — Ротация журналов и хранение резервных копий** · встраиваемый движок хранения данных на Rust.
+# ForgeDB
 
-ForgeDB — локальное key-value хранилище с собственной LSM-структурой,
-журналом записи и многоверсионным чтением (MVCC). Библиотека не использует
-готовые storage backends; основной Cargo workspace не имеет сторонних
-зависимостей. Приоритеты проекта — корректность, восстановление после сбоя,
-явные ресурсные ограничения и совместимость форматов данных.
+**Forged for reliability. Built in Rust.**
 
-> ForgeDB не является сетевым SQL-сервером. Шифрование, репликация и атомарные
-> транзакции между семействами не реализованы.
+An open-source embedded key-value storage engine built from scratch in Rust. ForgeDB uses its own LSM-tree, write-ahead log and multiversion concurrency control (MVCC), without an existing storage backend or third-party dependencies in the core Cargo workspace.
 
-## Новое в v1.10.0
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE) [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange)](rust-toolchain.toml) [![Release](https://img.shields.io/github/v/release/Onmaynec/ForgeDB)](https://github.com/Onmaynec/ForgeDB/releases)
 
-Включите автоматическую ротацию архивного журнала. Здесь каждые 1000
-пакетов начинают новый сегмент. План очистки сохраняет как минимум семь
-последних сегментов, если в архиве уже столько есть.
+[Quickstart](#quickstart) · [Rust API](#rust-api) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Русская версия](README.ru.md)
 
-```sh
-forgedb put ./shop order pending --sync
-forgedb pitr-init ./shop ./rotated --segment-points 1000
-forgedb put ./shop order paid --pitr ./rotated
-forgedb pitr-segments ./rotated
-forgedb pitr-prune ./rotated --keep-segments 7
-```
+**v1.10.0 — Journal Rotation and Backup Retention**
 
-Удаление требует `--apply`. Перед ним ForgeDB собирает и проверяет новый
-базовый срез. Номера оставшихся точек сохраняются. Обычный `pitr-init`
-без параметров по-прежнему создаёт PITR V1.
+## Why ForgeDB?
 
-[Политики хранения и пример для PowerShell](docs/PITR_RETENTION.md) · [Что изменилось](docs/releases/V1.10.0.md).
+ForgeDB prioritizes correctness, crash recovery, explicit resource limits and documented on-disk compatibility over premature optimization. It is intended for local applications, embedded storage and developers interested in database internals. It is not a networked SQL server.
 
-## Новое в v1.9.0
+## Capabilities
 
-Восстановите базу на момент перед ошибочным удалением. В примере для пустого
-каталога точка 1 сохраняет значение `paid`, точка 2 — удаление ключа.
+- Binary keys and values, get/put/delete and atomic WriteBatch.
+- WAL V1 with CRC32C, Sync/NoSync/DisableWal durability modes and current/previous WAL recovery after process crashes.
+- SSTable V1 and optional V2 bounded RLE compression; block indexes, Bloom filters, lazy reads and bounded block/file handle caches.
+- Mutable and immutable MVCC memtables, snapshots, forward/reverse streaming iterators, ranges, prefixes and MultiGet.
+- Optimistic transactions with snapshot isolation, read-your-writes, conflict detection and rollback; optional Serializable isolation within a family, savepoints and predicate validation.
+- Leveled compaction, L0 bounds, snapshot-aware version retention and safe obsolete SST retirement.
+- Named column families with independent logs and LSM stores.
+- FQL V1, interactive shell, command files, diagnostics and deep verification.
+- Logical archives, physical checkpoints, incremental backups and point-in-time recovery.
+- Opt-in shared Resource Governor, bounded background maintenance and group commit.
 
-```sh
-forgedb put ./shop order pending --sync
-forgedb pitr-init ./shop ./history
-forgedb put ./shop order paid --pitr ./history
-forgedb delete ./shop order --pitr ./history
-forgedb pitr-log ./history
-forgedb pitr-restore ./history ./before-delete --point 1
-forgedb get ./before-delete order
-```
+## Quickstart
 
-Указывайте `--pitr` при каждой записи. В Rust используйте
-`ColumnFamilies::open_with_pitr`. Доступен выбор по номеру, времени Unix
-в миллисекундах или концу пакета семейства. Все операции одной транзакции
-попадут в копию целиком. Архивирование требует Sync и фиксированного состава
-семейств.
+Download the appropriate binary and matching SHA-256 file from [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.10.0). Rust is not required for prebuilt binaries. Use new directories for these examples.
 
-[Руководство и Rust API](docs/POINT_IN_TIME_RECOVERY.md) · [Что изменилось](docs/releases/V1.9.0.md).
+### Windows (PowerShell)
 
-## Новое в v1.8.0
-
-Храните несколько точек восстановления закрытой базы. Первое поколение
-содержит полную копию, последующие повторно используют неизменившиеся SST
-после сверки SHA-256. Каждая точка сохраняет журналы, метаданные, UUID
-и числовые ID всех действующих семейств.
-
-```sh
-forgedb backup-create ./data ./copies 1
-forgedb put ./data status updated --sync
-forgedb backup-create ./data ./copies 2
-forgedb backup-list ./copies
-forgedb backup-verify ./copies 2
-forgedb backup-restore ./copies 2 ./restored
-```
-
-Пример предполагает существующую закрытую базу `./data` и новые пути
-`./copies` и `./restored`. Сохраняйте всю цепочку. Восстановление доступно
-для выбранного поколения. Для записи изменений между копиями используйте PITR с v1.9.0.
-
-[Руководство и Rust API](docs/INCREMENTAL_BACKUP.md) · [Что изменилось](docs/releases/V1.8.0.md).
-
-## Новое в v1.7.0
-
-- Координированное обслуживание Column Families с ограничением резидентных
-  handles, общей ресурсной квотой и безопасным освобождением idle families.
-- Точная проверка predicate reads в Serializable (включая фантомы и tombstone ABA).
-- Атомарное ограниченное удаление диапазона через обычные point tombstones.
-- Опциональный SSTable V2 с bounded RLE; V1 остаётся форматом по умолчанию.
-- Физические checkpoints отдельных баз и каталога families с проверкой
-  восстановления до публикации; новый CLI `physical-checkpoint`.
-
-[Advanced Storage Engine](docs/ADVANCED_STORAGE_ENGINE.md) · [Что изменилось](docs/releases/V1.7.0.md).
-
-## Новое в v1.6.0
-
-- Ограниченные планы compaction и безопасное продвижение SST без перезаписи.
-- Range-aware memtable/SST seek, bounded MultiGet и индекс own writes транзакций.
-- Единый CRC32C/SST codec, потоковый deep verify.
-- Валидированные tuning profiles, maintenance stats и performance regression gate.
-
-[Performance & Scalability](docs/PERFORMANCE_SCALABILITY.md) · [Что изменилось](docs/releases/V1.6.0.md).
-
-## Новое в v1.5.0
-
-- Согласованный MVCC-срез всех семейств, онлайн-экспорт из Rust API и проверка архива без открытия БД.
-- Атомарная публикация архива и восстановленной базы без перезаписи; сверка логических данных после повторного открытия.
-- Отчёты по семействам, ограничения ресурсов и отмена длительных операций.
-- Serializable isolation, транзакционные диапазоны/префиксы, savepoints и расширение FQL.
-- `doctor --json`, согласованный жизненный цикл транзакций и запрет опасного режима `--disable-wal` в одноразовых CLI-командах.
-
-[Резервное копирование](docs/CONSISTENT_BACKUP.md) · [Transaction Engine II](docs/TRANSACTION_ENGINE_II.md) · [Что изменилось](docs/releases/V1.5.0.md).
-
-## Что работает
-
-- Бинарные ключи и значения, `get`, `put`, `delete`, атомарный `WriteBatch`.
-- WAL V1 с CRC32C и режимами `Sync`, `NoSync`, `DisableWal`; восстановление
-  current/previous WAL после аварийного завершения процесса.
-- SSTable V1 (по умолчанию), опциональный V2 RLE, блочный индекс, Bloom-фильтр, ленивое чтение и ограниченные
-  кэши блоков и файловых дескрипторов.
-- Mutable/immutable MVCC memtables, snapshots, потоковые прямые и обратные
-  итераторы, диапазоны, префиксы и MultiGet.
-- Оптимистичные транзакции с snapshot isolation, видимостью своих записей,
-  проверкой конфликтов записи и откатом.
-- Leveled compaction, ограничение L0, сохранение видимых snapshot-версий
-  и безопасная очистка подтверждённых устаревших SSTable.
-- Именованные Column Families с отдельными журналами и LSM-хранилищами.
-- FQL V1, интерактивная консоль и исполнение файлов команд.
-- Диагностика, глубокая проверка данных, MANIFEST checkpoint, логический
-  экспорт и восстановление в новый каталог.
-- Добровольное подключение общего Resource Governor, фонового обслуживания
-  и групповой фиксации WAL.
-
-## Performance Engine II — v1.4.0
-
-Новый режим групповой фиксации объединяет перекрывающиеся `Sync`-записи
-в один обычный WAL V1 frame. Каждый участник получает подтверждение только
-после синхронизации и публикации общего batch. Транзакции и режимы
-`NoSync` / `DisableWal` по-прежнему идут отдельным путём.
-
-```rust
-use forgedb::{Database, GroupCommitOptions, Options, ReadOptions, WriteOptions};
-
-fn main() -> forgedb::Result<()> {
-    let db = Database::open("./data", Options::default())?
-        .with_group_commit(GroupCommitOptions::default())?;
-    db.bulk_load([(b"p/a", b"1"), (b"p/b", b"2")], WriteOptions::sync())?;
-    println!("{:?}", db.multi_get(&[b"p/a", b"p/b"], ReadOptions::default())?);
-    for row in db.scan_reverse(.., ReadOptions::default().with_limit(10))? {
-        println!("{:?}", row?);
-    }
-    db.close()
-}
-```
-
-Параллельное чтение SST, сегментированный блочный кэш, B-tree seek,
-сборка Bloom по уникальным ключам, `scan_prefix` и ограниченный
-`scan_prefetch` ускоряют чтение без изменения форматов хранения.
-`bulk_load` атомарен по порциям, не по всему входу. На Windows чтения
-одного SST используют локальную блокировку позиции файла.
-
-[Контракт API](docs/PERFORMANCE_ENGINE_II.md) · [Сравнительный бенчмарк](docs/BENCHMARK_ENGINES.md) · [Релиз v1.4.0](docs/releases/V1.4.0.md).
-
-## Быстрый запуск на Windows
-
-Rust устанавливать не требуется. Скачайте архив
-`forgedb-v1.10.0-windows-x86_64.zip` и соответствующий `.sha256`
-со [страницы релизов](https://github.com/Onmaynec/ForgeDB/releases) после публикации v1.10.0.
-До публикации используйте [сборку из исходников](#сборка-и-тестирование).
-После [проверки контрольной суммы](docs/QUICKSTART.md) откройте PowerShell
-в каталоге с архивом:
+Verify the downloaded checksum as described in [Quickstart](docs/QUICKSTART.md).
 
 ```powershell
 Expand-Archive .\forgedb-v1.10.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
@@ -174,10 +45,7 @@ Set-Location .\forgedb-cli
 .\forgedb.exe doctor .\data --deep
 ```
 
-## Linux
-
-Скачайте архив `forgedb-v1.10.0-linux-x86_64.tar.gz` и его `.sha256`
-из того же релиза. Выполните в каталоге загрузок:
+### Linux
 
 ```sh
 sha256sum -c forgedb-v1.10.0-linux-x86_64.tar.gz.sha256
@@ -187,16 +55,11 @@ tar -xzf forgedb-v1.10.0-linux-x86_64.tar.gz
 ./forgedb doctor ./data --deep
 ```
 
-Команды создают локальную базу, записывают `hello=world` и проверяют её.
-`get`, `scan` и `doctor` открывают существующую базу в режиме чтения;
-ошибка в пути не приводит к созданию нового хранилища.
+These commands create a database, write hello=world and verify it. get, scan and doctor open an existing database read-only; a mistyped path does not create a new store.
 
-[Полная инструкция для Windows и Linux](docs/QUICKSTART.md).
+## Rust API
 
-## Подключение в Rust
-
-Минимальная поддерживаемая версия — Rust **1.89**. Добавьте Git-зависимость
-с закреплённым тегом после публикации соответствующего релиза.
+Minimum supported Rust: **1.89** (edition 2024). Pin the published Git tag:
 
 ```toml
 [dependencies]
@@ -221,15 +84,11 @@ fn main() -> Result<()> {
 }
 ```
 
-Имя `forgedb` в crates.io занято независимым проектом; этот движок
-в registry не опубликован. [Порядок подготовки Rust-пакетов](docs/REGISTRY.md).
+The crates.io name forgedb belongs to an unrelated project. This engine is not yet published on the registry. See the [registry publication plan](docs/REGISTRY.md).
 
-## CLI и FQL
+## CLI and FQL
 
-CLI рассчитан на работу с локальной базой. В следующих примерах команда
-`forgedb` доступна в `PATH`; из каталога распакованного архива используйте
-`./forgedb` или `.\forgedb.exe` в Windows PowerShell. Именованные семьи
-можно создать, перечислить и использовать отдельно от default-хранилища:
+The examples below assume forgedb is on PATH. Use ./forgedb or .\\forgedb.exe when running from an extracted archive.
 
 ```sh
 forgedb cf create ./data users
@@ -241,15 +100,11 @@ forgedb fql ./data "GET hello" --read-only
 forgedb shell ./data
 ```
 
-Числовой ID берите из `cf list`: значение `1` в примере условно.
-В FQL одна команда на строку. `BEGIN`, `COMMIT` и `ROLLBACK` относятся
-к выбранной семье; весь файл скрипта не является одной транзакцией.
-Для бинарных данных используйте Rust API, FQL binary literals или
-логический архив.
+Use the actual numeric family ID from cf list; 1 is illustrative. FQL accepts one command per line. BEGIN, COMMIT and ROLLBACK apply to the selected family; a whole script is not one transaction. For binary values, use the Rust API, FQL binary literals or logical archives.
 
-[Синтаксис FQL](docs/FQL.md) · [Транзакции](docs/TRANSACTIONS.md) · [Column Families](docs/adr/0015-column-family-isolation.md).
+[FQL](docs/FQL.md) · [Transactions](docs/TRANSACTIONS.md) · [Column families](docs/adr/0015-column-family-isolation.md)
 
-## Восстановление и резервные копии
+## Backup and recovery
 
 ```sh
 forgedb doctor ./data --deep
@@ -260,80 +115,73 @@ forgedb restore ./backup.fdbk ./restored-data
 forgedb doctor ./restored-data --deep
 ```
 
-Экспорт сохраняет видимые бинарные ключи и значения действующих семей,
-с контрольной суммой CRC32C. Восстановление разрешено только в новый
-каталог. Имена семей сохраняются, числовые ID могут измениться.
-`export_archive` использует согласованный MVCC-срез из открытой группы Rust;
-`forgedb archive-verify ./backup.fdbk` проверяет файл без БД. CLI требует
-доступную блокировку исходной базы; для онлайн-экспорта используйте Rust API.
-Для физической копии сначала закройте базу.
+Logical export preserves visible binary keys and values with CRC32C. Restore requires a new directory. Family names survive; numeric IDs may change. The Rust export_archive API captures a consistent MVCC snapshot of an open group; archive-verify validates an archive without opening a database. CLI export requires the source lock to be available. doctor and recovery-plan do not repair data. GC only removes proven retired SSTs that are no longer in use or active; unknown files are not automatically deleted.
 
-`doctor` и `recovery-plan` не ремонтируют данные. GC удаляет лишь SSTable
-с доказанным retirement intent, не занятые читателями и не входящие
-в активную топологию. Неизвестные файлы автоматически не удаляются.
+[Recovery](docs/RECOVERY.md) · [Logical archive format](docs/formats/LOGICAL_ARCHIVE_V1.md)
 
-[Руководство по восстановлению](docs/RECOVERY.md) · [Формат архива](docs/formats/LOGICAL_ARCHIVE_V1.md).
+### Incremental backups (v1.8.0)
 
-## Развитие движка
+```sh
+forgedb backup-create ./data ./copies 1
+forgedb put ./data status updated --sync
+forgedb backup-create ./data ./copies 2
+forgedb backup-list ./copies
+forgedb backup-verify ./copies 2
+forgedb backup-restore ./copies 2 ./restored
+```
 
-| Версия | Направление |
-|---|---|
-| [v1.10.0](docs/releases/V1.10.0.md) | Ротация журналов PITR и политики хранения |
-| [v1.9.0](docs/releases/V1.9.0.md) | Архивирование WAL и восстановление на момент времени |
-| [v1.8.0](docs/releases/V1.8.0.md) | Инкрементальные физические копии и восстановление по поколениям |
-| [v1.7.0](docs/releases/V1.7.0.md) | Advanced Storage Engine |
-| [v1.6.0](docs/releases/V1.6.0.md) | Performance & Scalability |
-| [v1.5.0](docs/releases/V1.5.0.md) | Consistent Backup & Transaction Engine II |
-| [v1.4.1](docs/releases/V1.4.1.md) | Critical Reliability Patch — MVCC, каталог и диагностика |
-| [v1.4.0](docs/releases/V1.4.0.md) | Performance Engine II — group commit, MultiGet, параллельное чтение |
-| [v1.3.0](docs/releases/V1.3.0.md) | Background Engine — ограниченная фоновая очередь и потоковая compaction |
-| [v1.2.0](docs/releases/V1.2.0.md) | Durability & Recovery — retirement journal, checkpoint и проверки WAL |
-| [v1.1.0](docs/releases/V1.1.0.md) | Resource Governor — общий добровольный бюджет ресурсов |
-| [v1.0.1](docs/releases/V1.0.1.md) | Maintenance & Reliability — жизненный цикл чтений, flush/retry |
-| [v1.0.0](docs/releases/V1.0.0.md) | Stable GA — первый стабильный API, логические архивы и CLI |
+Start with an existing closed database and new copies/restored paths. The first generation is a full copy; later generations reuse unchanged SSTs after SHA-256 verification. Each generation preserves journals, metadata, UUIDs and numeric IDs of active families. Keep the whole chain. [Guide](docs/INCREMENTAL_BACKUP.md)
 
-Обычный `Database::open` сохраняет синхронное поведение. Фоновый режим
-подключается через `open_background`, общий бюджет — через
-`open_with_resources`. Подробности и примеры: [Background Engine](docs/BACKGROUND_ENGINE.md)
-и [Resource Governor](docs/RESOURCE_GOVERNOR.md).
+### Point-in-time recovery (v1.9.0)
 
-## Совместимость и ограничения
+```sh
+forgedb put ./shop order pending --sync
+forgedb pitr-init ./shop ./history
+forgedb put ./shop order paid --pitr ./history
+forgedb delete ./shop order --pitr ./history
+forgedb pitr-log ./history
+forgedb pitr-restore ./history ./before-delete --point 1
+forgedb get ./before-delete order
+```
 
-ForgeDB 1.x по умолчанию сохраняет прежние форматы WAL V1, SSTable V1, CURRENT/IDENTITY V1
-и CF_REGISTRY V1. MANIFEST V1 читается, а при writable open мигрируется
-в V2 через безопасную публикацию `CURRENT`. Неизвестные будущие версии
-отклоняются. Перед обновлением сохраните копию закрытой базы.
+For a new database, point 1 restores paid before the deletion. Supply --pitr on each write, or use ColumnFamilies::open_with_pitr in Rust. Select a point by number, Unix milliseconds or family batch end. A transaction is restored as a whole. Archiving requires Sync and a fixed set of families. [Guide](docs/POINT_IN_TIME_RECOVERY.md)
 
-- Внутри одного семейства по умолчанию действует snapshot isolation.
-  Для проверки чтений и диапазонов доступен [Serializable](docs/TRANSACTION_ENGINE_II.md).
-  Поддерживаются точки сохранения.
-- У Column Families отдельные sequence timelines: mixed-family batch,
-  транзакции отсутствуют. `snapshot_all` даёт согласованный логический срез,
-  но не единый sequence number.
-- Range tombstones отсутствуют.
-- Один maintenance worker на writable open; общая очередь для всех семей
-  и параллельная установка compaction не поддерживаются.
-- Лимиты кэшей и Resource Governor охватывают учтённые структуры
-  и участвующие базы, а не весь RSS или все дескрипторы процесса.
-- Проверка CRC32C обнаруживает повреждения, но не заменяет шифрование,
-  аутентификацию и независимые резервные копии. Process-crash тесты
-  не доказывают устойчивость к отключению питания.
+### Journal rotation and retention (v1.10.0)
 
-[Совместимость форматов](docs/COMPATIBILITY.md) · [Гарантии записи](docs/DURABILITY.md) · [Модель угроз](SECURITY.md).
+In a separate fresh directory, enable PITR V2 with an explicit segment size:
 
-## Производительность
+```sh
+forgedb put ./shop-rotated order pending --sync
+forgedb pitr-init ./shop-rotated ./rotated --segment-points 1000
+forgedb put ./shop-rotated order paid --pitr ./rotated
+forgedb pitr-segments ./rotated
+forgedb pitr-prune ./rotated --keep-segments 7
+```
 
-В контрольном сравнении v1.4.0 от 29.11.2026 пропускная способность
-четырёх параллельных `Sync`-writers с group commit выросла примерно в
-2,51 раза, а четырёх readers после compaction без grouping — в 4,61 раза
-относительно v1.3.0. Это результаты двух прогонов на конкретной
-Linux-системе, не универсальная гарантия: одиночная запись, задержки,
-compaction и расход памяти имеют собственные компромиссы.
+Pruning keeps at least seven recent segments if available. Deletion requires --apply. ForgeDB creates and verifies a new base snapshot before pruning; retained point numbers remain stable. Ordinary pitr-init still creates PITR V1. [Retention guide](docs/PITR_RETENTION.md) · [Release notes](docs/releases/V1.10.0.md)
 
-[Методика, таблицы и ограничения сравнения](docs/BENCHMARK_ENGINES.md)
-· [Исходные измерения JSON](docs/benchmarks/V1.4.0-linux-x86_64.json).
+## Performance and compatibility
 
-## Сборка и тестирование
+Group commit combines overlapping Sync writes into one WAL V1 frame; each participant is acknowledged only after sync and publication. Transactions and NoSync/DisableWal use separate paths. Parallel SST reads, segmented cache, B-tree seek, unique-key Bloom construction and bounded prefetch improve reads without altering disk formats. Bulk load is atomic per chunk, not across the whole input. Windows reads from the same SST currently serialize on a file-position lock.
+
+In the recorded v1.4.0 benchmark on one Linux system (two trials, 2026-11-29), four concurrent Sync writers with group commit achieved about 2.51× throughput and four readers after compaction without grouping about 4.61× versus v1.3.0. These are limited measurements, not universal guarantees or evidence of superiority over other engines.
+
+[Benchmark methodology](docs/BENCHMARK_ENGINES.md) · [Raw JSON](docs/benchmarks/V1.4.0-linux-x86_64.json) · [Performance Engine II](docs/PERFORMANCE_ENGINE_II.md)
+
+ForgeDB 1.x defaults to WAL V1, SSTable V1, CURRENT/IDENTITY V1 and CF_REGISTRY V1. MANIFEST V1 is readable and migrates to V2 on writable open through safe CURRENT publication. Unknown future versions are rejected. Back up the closed database before upgrading. SSTable V2 RLE is unreadable by versions before 1.7.0; use logical export and restore into a new directory for downgrade.
+
+### Current limitations
+
+- No network SQL server, encryption at rest, replication or atomic cross-family transactions. Families have independent sequence timelines; snapshot_all is a consistent logical cut, not a global sequence number.
+- Native range tombstones are not implemented; bounded range deletion uses point tombstones.
+- One maintenance worker per writable open; no shared queue across all families or parallel compaction installation.
+- Resource limits cover accounted structures and participating databases, not all process RSS or file descriptors.
+- CRC32C detects corruption but is not encryption or authentication. Process-crash tests do not establish power-loss safety.
+- Background maintenance and shared budgets are opt-in via open_background and open_with_resources.
+
+[Compatibility](docs/COMPATIBILITY.md) · [Durability](docs/DURABILITY.md) · [Security](SECURITY.md)
+
+## Build and test
 
 ```sh
 git clone https://github.com/Onmaynec/ForgeDB.git
@@ -346,27 +194,43 @@ cargo test --locked --workspace --doc
 cargo doc --locked --workspace --no-deps
 ```
 
-CI проверяет Linux, Windows и Rust 1.89, включая восстановление после
-сбоев, совместимость стабильных версий, транзакции и ограничения ресурсов.
-[Политика проверки](docs/VALIDATION.md) · [Участие в разработке](CONTRIBUTING.md).
+CI covers Linux, Windows and Rust 1.89, including crash recovery, compatibility, transactions and resource limits.
 
-## Документация
+## Contribute
 
-- [Оглавление документации](docs/README.md)
-- [Архитектура и модули](docs/ARCHITECTURE.md)
-- [Параметры движка](docs/OPTIONS.md)
-- [Форматы хранения](docs/README.md#форматы-хранения)
-- [Решения по архитектуре (ADR)](docs/README.md#архитектурные-решения)
-- [История выпусков](docs/README.md#история-выпусков) · [CHANGELOG](CHANGELOG.md)
-- [Политика безопасности](SECURITY.md)
+We welcome developers interested in database internals, Rust, systems programming, testing, documentation and reproducible benchmarking.
 
-## Техническая основа
+- [Good first issues](https://github.com/Onmaynec/ForgeDB/labels/good%20first%20issue)
+- [Help wanted](https://github.com/Onmaynec/ForgeDB/labels/help%20wanted)
+- [Contribution guide](CONTRIBUTING.md) and [code of conduct](CODE_OF_CONDUCT.md)
+- [Report bugs or propose improvements](https://github.com/Onmaynec/ForgeDB/issues)
 
-Rust 2024, семь crates: `forgedb`, `forgedb-cli`, `forgedb-core`,
-`forgedb-fs`, `forgedb-wal`, `forgedb-sstable` и `forgedb-manifest`.
-Основной workspace использует собственные форматы и стандартную библиотеку;
-сравнение с внешними движками вынесено в отдельный benchmark workspace.
+Start with a small issue, describe your approach and submit a focused pull request. Correctness and recovery guarantees come first.
 
-Лицензия — [MIT](LICENSE).
+## Documentation and releases
 
-**Важно:** включение `TableCompression::Rle` создаёт SSTable V2, который не читается версиями до 1.7.0. Для downgrade экспортируйте LOGICAL_ARCHIVE V1 и восстановите в новый каталог старой версией. См. [совместимость](docs/COMPATIBILITY.md).
+English is the primary language for new contributions. Existing technical documents are being migrated; untranslated specifications remain authoritative until reviewed.
+
+[Documentation index](docs/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Options](docs/OPTIONS.md) · [Validation](docs/VALIDATION.md) · [Changelog](CHANGELOG.md) · [Latest release notes](RELEASE_NOTES.md)
+
+| Version | Focus |
+|---|---|
+| [1.10.0](docs/releases/V1.10.0.md) | PITR rotation and retention |
+| [1.9.0](docs/releases/V1.9.0.md) | Point-in-time recovery |
+| [1.8.0](docs/releases/V1.8.0.md) | Incremental physical backups |
+| [1.7.0](docs/releases/V1.7.0.md) | Advanced Storage Engine |
+| [1.6.0](docs/releases/V1.6.0.md) | Performance & Scalability |
+| [1.5.0](docs/releases/V1.5.0.md) | Consistent Backup & Transaction Engine II |
+| [1.4.1](docs/releases/V1.4.1.md) | Critical Reliability Patch |
+| [1.4.0](docs/releases/V1.4.0.md) | Performance Engine II |
+| [1.3.0](docs/releases/V1.3.0.md) | Background Engine |
+| [1.2.0](docs/releases/V1.2.0.md) | Durability & Recovery |
+| [1.1.0](docs/releases/V1.1.0.md) | Resource Governor |
+| [1.0.1](docs/releases/V1.0.1.md) | Maintenance & Reliability |
+| [1.0.0](docs/releases/V1.0.0.md) | Stable GA |
+
+The workspace contains seven crates: forgedb, forgedb-cli, forgedb-core, forgedb-fs, forgedb-wal, forgedb-sstable and forgedb-manifest. External engine comparisons live in a separate benchmark workspace.
+
+## License
+
+[MIT](LICENSE).

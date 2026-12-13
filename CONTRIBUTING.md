@@ -1,19 +1,21 @@
-# Участие в разработке ForgeDB
+# Contributing to ForgeDB
 
-ForgeDB ставит корректность, восстановимость и понятные контракты выше результатов benchmark.
+ForgeDB prioritizes correctness, recoverability and clear contracts over benchmark results. Contributions from newcomers and experienced developers are welcome.
 
-## Перед отправкой изменений
+## Getting started
 
-1. Опишите инвариант или контракт, которого касается изменение.
-2. Добавьте unit и integration tests, включая malformed input и граничные случаи.
-3. Зафиксируйте влияние на crash consistency и persisted-форматы.
-4. Обновите русскую документацию и release notes.
-5. Выполните форматирование, Clippy, тесты, doctests, cargo doc и release build на поддерживаемых системах.
-6. Не подключайте готовый storage backend: SQLite, RocksDB, LevelDB, sled, redb и аналоги.
-7. Не добавляйте `unsafe`, `todo!`, `unimplemented!` и runtime-вызовы `unwrap`/`expect`.
-8. Не скрывайте platform-specific падения через `ignore` или отключение Windows CI.
+Choose a [good first issue](https://github.com/Onmaynec/ForgeDB/labels/good%20first%20issue) or a [help wanted task](https://github.com/Onmaynec/ForgeDB/labels/help%20wanted), and describe your approach in the issue. Fork the repository, create a focused branch, and open a pull request.
 
-## Обязательные команды
+## Before submitting changes
+
+1. Describe the affected invariant or contract.
+2. Add unit and integration tests, including malformed inputs and boundary cases.
+3. Document crash-consistency and persisted-format impact.
+4. Update English documentation and release notes.
+5. Run formatting, Clippy, tests, doctests, documentation and release builds on supported platforms.
+6. Do not introduce an existing storage backend (SQLite, RocksDB, LevelDB, sled, redb or equivalents).
+7. Do not add unsafe, todo!, unimplemented!, or runtime unwrap/expect calls.
+8. Do not hide platform-specific failures with ignore or by disabling Windows CI.
 
 ```bash
 cargo fmt --all --check
@@ -24,59 +26,31 @@ cargo doc --locked --workspace --no-deps
 cargo build --locked --workspace --release
 ```
 
-Изменения core-кода также должны проходить на минимальной поддерживаемой версии Rust 1.89.
+Core changes must also pass on the minimum supported Rust version, 1.89.
 
-## Persisted-форматы
+## Persisted formats
 
-Изменение persisted layout требует:
+A layout change requires an ADR, a new format version, an exact field/endianness table, compatibility fixtures, future-version rejection tests, migration and rollback guidance, and updated durability/recovery documentation. Never repurpose reserved fields so an older reader silently misinterprets a new file.
 
-- отдельного ADR;
-- новой версии формата;
-- точной таблицы полей и endianness;
-- compatibility fixtures;
-- rejection tests для неизвестной future version;
-- описания migration и rollback;
-- обновления durability/recovery документации.
+## Write path
 
-Нельзя переиспользовать reserved fields существующей версии так, чтобы старый reader молча интерпретировал новый файл.
+Explain when a batch receives its sequence range and becomes visible, the durability boundary, behavior on partial writes or sync errors, whether recovery can see a partial batch, and resources checked before I/O and allocation.
 
-## Путь записи
+## Pull requests
 
-Любое изменение write path должно отвечать на вопросы:
+Keep PRs small and reviewable. Include the changes, affected invariants, commands run, new tests, persisted-format impact, crash-consistency impact, and known limitations.
 
-- когда batch получает sequence range;
-- когда запись становится видимой;
-- какая операция является durability boundary;
-- что происходит при partial write или sync error;
-- может ли recovery увидеть часть batch;
-- какие ресурсы проверяются до I/O и allocation.
+English is the primary language for all new user-facing and normative documentation, issues and release notes. During migration, preserve historical contracts and measurements.
 
-## Pull request
+## Stable releases and portable archives
 
-PR должен быть небольшим и проверяемым. В описании укажите:
+Since v1.0.0, public API changes require SemVer compatibility notes. LOGICAL_ARCHIVE V1 needs tests for CRC32C, malformed lengths, unknown future versions, binary keys, refusal to overwrite and absence of partial restored targets. New formats must not silently change WAL/SST/MANIFEST. scripts/check.sh and scripts/check.ps1 use the lockfile and fail on the first error.
 
-- что изменено;
-- затронутые инварианты;
-- выполненные команды;
-- новые тесты;
-- persisted-format impact;
-- crash-consistency impact;
-- известные ограничения.
+The release workflow creates an immutable annotated tag from a verified main commit, builds and tests both CLI targets, verifies SHA-256, and only then publishes a stable GitHub Release. Do not release GA with failing Windows/MSRV CI or present unresolved issues #31/#35/#27 as implemented features.
 
-Вся пользовательская и нормативная документация проекта ведётся на русском языке.
+## Documentation style
 
-## Стабильный релиз и переносимые архивы
-
-Начиная с v1.0.0, изменения public API сопровождаются SemVer compatibility notes. Для LOGICAL_ARCHIVE V1 нужны тесты CRC32C, malformed lengths/unknown future versions, бинарных ключей, отказа от overwrite и отсутствия partial restored target; новый формат не должен незаметно менять WAL/SST/MANIFEST. Скрипты `scripts/check.sh` и `scripts/check.ps1` используют lockfile и останавливаются при первой ошибке.
-
-Release workflow создаёт immutable annotated tag из уже проверенного main commit, собирает и тестирует оба CLI, сверяет SHA-256 и только после этого публикует stable GitHub Release. Нельзя выпускать GA с красным Windows/MSRV CI или выдавать нерешённые Issue #31/#35/#27 за реализованные функции.
-
-## Оформление документации
-
-- README начинается с названия, фирменного логотипа, текущей версии и краткого описания.
-- Руководства используют один заголовок первого уровня, разделы по задачам,
-  короткие абзацы, списки, таблицы и исполняемые примеры.
-- Новые документы добавляются в [оглавление](docs/README.md); примеры и
-  названия параметров сверяются с публичным API.
-- Исторические релизы, ADR, форматы и измерения не переизлагаются как
-  доказательства новых функций. Ограничения указываются явно.
+- Start the README with the project name, logo, current version and summary.
+- Use one top-level heading per guide, task-oriented sections, short paragraphs, tables and runnable examples.
+- Link new documents from the [documentation index](docs/README.md); verify examples and parameter names against the public API.
+- Do not recast historical releases, ADRs, formats or measurements as evidence for new features. Explicitly state limitations.
