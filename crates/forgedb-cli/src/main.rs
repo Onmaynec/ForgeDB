@@ -50,6 +50,55 @@ fn run() -> Result<()> {
             ensure_no_extra(arguments)?;
             archive::restore(&input, &target)
         }
+        "backup-list" => {
+            let repository = required(&mut arguments, "repository")?;
+            ensure_no_extra(arguments)?;
+            for report in
+                forgedb::list_incremental_backups(repository, forgedb::CheckpointLimits::default())?
+            {
+                print_backup(&report);
+            }
+            Ok(())
+        }
+        "backup-create" | "backup-verify" | "backup-restore" => {
+            let source = if command == "backup-create" {
+                Some(required(&mut arguments, "database")?)
+            } else {
+                None
+            };
+            let repository = required(&mut arguments, "repository")?;
+            let generation = required(&mut arguments, "generation")?
+                .parse::<u32>()
+                .map_err(|_| Error::invalid_argument("generation", "ожидается номер поколения"))?;
+            let target = if command == "backup-restore" {
+                Some(required(&mut arguments, "new_database")?)
+            } else {
+                None
+            };
+            ensure_no_extra(arguments)?;
+            let limits = forgedb::CheckpointLimits::default();
+            let report = if let Some(path) = source {
+                forgedb::create_incremental_backup(
+                    path,
+                    repository,
+                    generation,
+                    Options::default(),
+                    limits,
+                )?
+            } else if let Some(path) = target {
+                forgedb::restore_incremental_backup(
+                    repository,
+                    generation,
+                    path,
+                    Options::default(),
+                    limits,
+                )?
+            } else {
+                forgedb::verify_incremental_backup(repository, generation, limits)?
+            };
+            print_backup(&report);
+            Ok(())
+        }
         "physical-checkpoint" => {
             let path = PathBuf::from(required(&mut arguments, "database")?);
             let target = PathBuf::from(required(&mut arguments, "new_database")?);
@@ -911,6 +960,24 @@ fn print_group(name: &str, values: &[String]) {
     }
 }
 
+fn print_backup(report: &forgedb::IncrementalBackupReport) {
+    println!(
+        "generation={} families={} files={} bytes={} reused_files={} reused_bytes={} stored_bytes={}",
+        report.generation,
+        report.families,
+        report.files,
+        report.bytes,
+        report.reused_files,
+        report.reused_bytes,
+        report.bytes - report.reused_bytes
+    );
+    print!("manifest_sha256=");
+    for byte in report.manifest_sha256 {
+        print!("{byte:02x}");
+    }
+    println!();
+}
+
 fn usage() -> String {
     [
         "Использование:",
@@ -919,6 +986,10 @@ fn usage() -> String {
         "  forgedb export <каталог> <new-archive.fdbk>",
         "  forgedb archive-verify <archive.fdbk>",
         "  forgedb restore <archive.fdbk> <new-каталог>",
+        "  forgedb backup-create <каталог> <репозиторий> <поколение 1..128>",
+        "  forgedb backup-list <репозиторий>",
+        "  forgedb backup-verify <репозиторий> <поколение>",
+        "  forgedb backup-restore <репозиторий> <поколение> <новый-каталог>",
         "  forgedb physical-checkpoint <каталог> <new-каталог> [max-bytes]",
         "  forgedb maintenance-all <каталог> <flush|compact|checkpoint-manifest>",
         "  forgedb delete-range <каталог> <start> <end-exclusive> <max-keys>",

@@ -1,6 +1,6 @@
 <img src="docs/assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.7.0 — Advanced Storage Engine** · встраиваемый движок хранения данных на Rust.
+**v1.8.0 — Инкрементальные резервные копии** · встраиваемый движок хранения данных на Rust.
 
 ForgeDB — локальное key-value хранилище с собственной LSM-структурой,
 журналом записи и многоверсионным чтением (MVCC). Библиотека не использует
@@ -10,6 +10,28 @@ ForgeDB — локальное key-value хранилище с собствен�
 
 > ForgeDB не является сетевым SQL-сервером. Шифрование, репликация и атомарные
 > транзакции между семействами не реализованы.
+
+## Новое в v1.8.0
+
+Храните несколько точек восстановления закрытой базы. Первое поколение
+содержит полную копию, последующие повторно используют неизменившиеся SST
+после сверки SHA-256. Каждая точка сохраняет журналы, метаданные, UUID
+и числовые ID всех действующих семейств.
+
+```sh
+forgedb backup-create ./data ./copies 1
+forgedb put ./data status updated --sync
+forgedb backup-create ./data ./copies 2
+forgedb backup-list ./copies
+forgedb backup-verify ./copies 2
+forgedb backup-restore ./copies 2 ./restored
+```
+
+Пример предполагает существующую закрытую базу `./data` и новые пути
+`./copies` и `./restored`. Сохраняйте всю цепочку. Восстановление доступно
+для выбранного поколения. Восстановления по времени (PITR) пока нет.
+
+[Руководство и Rust API](docs/INCREMENTAL_BACKUP.md) · [Что изменилось](docs/releases/V1.8.0.md).
 
 ## Новое в v1.7.0
 
@@ -95,13 +117,14 @@ fn main() -> forgedb::Result<()> {
 ## Быстрый запуск на Windows
 
 Rust устанавливать не требуется. Скачайте архив
-`forgedb-v1.7.0-windows-x86_64.zip` и соответствующий `.sha256`
-из [релиза v1.7.0](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.7.0).
+`forgedb-v1.8.0-windows-x86_64.zip` и соответствующий `.sha256`
+со [страницы релизов](https://github.com/Onmaynec/ForgeDB/releases) после публикации v1.8.0.
+До публикации используйте [сборку из исходников](#сборка-и-тестирование).
 После [проверки контрольной суммы](docs/QUICKSTART.md) откройте PowerShell
 в каталоге с архивом:
 
 ```powershell
-Expand-Archive .\forgedb-v1.7.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
+Expand-Archive .\forgedb-v1.8.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
 Set-Location .\forgedb-cli
 .\forgedb.exe put .\data hello world --sync
 .\forgedb.exe get .\data hello
@@ -110,12 +133,12 @@ Set-Location .\forgedb-cli
 
 ## Linux
 
-Скачайте архив `forgedb-v1.7.0-linux-x86_64.tar.gz` и его `.sha256`
+Скачайте архив `forgedb-v1.8.0-linux-x86_64.tar.gz` и его `.sha256`
 из того же релиза. Выполните в каталоге загрузок:
 
 ```sh
-sha256sum -c forgedb-v1.7.0-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.7.0-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.8.0-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.8.0-linux-x86_64.tar.gz
 ./forgedb put ./data hello world --sync
 ./forgedb get ./data hello
 ./forgedb doctor ./data --deep
@@ -130,11 +153,11 @@ tar -xzf forgedb-v1.7.0-linux-x86_64.tar.gz
 ## Подключение в Rust
 
 Минимальная поддерживаемая версия — Rust **1.89**. Добавьте Git-зависимость
-с закреплённым стабильным тегом:
+с закреплённым тегом после публикации соответствующего релиза.
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.7.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.8.0" }
 ```
 
 ```rust
@@ -212,6 +235,7 @@ forgedb doctor ./restored-data --deep
 
 | Версия | Направление |
 |---|---|
+| [v1.8.0](docs/releases/V1.8.0.md) | Инкрементальные физические копии и восстановление по поколениям |
 | [v1.7.0](docs/releases/V1.7.0.md) | Advanced Storage Engine |
 | [v1.6.0](docs/releases/V1.6.0.md) | Performance & Scalability |
 | [v1.5.0](docs/releases/V1.5.0.md) | Consistent Backup & Transaction Engine II |
@@ -235,8 +259,9 @@ ForgeDB 1.x по умолчанию сохраняет прежние форма
 в V2 через безопасную публикацию `CURRENT`. Неизвестные будущие версии
 отклоняются. Перед обновлением сохраните копию закрытой базы.
 
-- Транзакции предоставляют snapshot isolation, но не serializable isolation;
-  нет predicate/range locks, savepoints и защиты от write skew.
+- Внутри одного семейства по умолчанию действует snapshot isolation.
+  Для проверки чтений и диапазонов доступен [Serializable](docs/TRANSACTION_ENGINE_II.md).
+  Поддерживаются точки сохранения.
 - У Column Families отдельные sequence timelines: mixed-family batch,
   транзакции отсутствуют. `snapshot_all` даёт согласованный логический срез,
   но не единый sequence number.

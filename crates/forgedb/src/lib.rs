@@ -12,6 +12,7 @@ mod database;
 mod entry_cursor;
 #[cfg(test)]
 mod fault;
+mod incremental;
 mod inventory;
 mod iterator;
 mod managed_fs;
@@ -50,6 +51,10 @@ pub use forgedb_core::{
     InternalKeyComparator, Limits, Result, SequenceNumber, ValueType, WriteBatch,
 };
 pub use forgedb_sstable::{CacheStats, TableCompression, TableHandleStats};
+pub use incremental::{
+    IncrementalBackupReport, create_incremental_backup, list_incremental_backups,
+    restore_incremental_backup, verify_incremental_backup,
+};
 pub use inventory::FileInventory;
 pub use iterator::DbIterator;
 pub use obsolete::{CleanupReport, GcPlan};

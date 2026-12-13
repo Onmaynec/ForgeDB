@@ -458,3 +458,51 @@ fn advanced_storage_cli_preserves_legacy_checkpoint_and_new_commands()
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn backup_generation_cli_roundtrip_and_argument_checks() -> Result<(), Box<dyn std::error::Error>> {
+    let root = root("incremental")?;
+    let db = root.join("source");
+    let repo = root.join("repository");
+    let target = root.join("restored");
+    let source = as_text(&db);
+    let repository = as_text(&repo);
+    let destination = as_text(&target);
+    for args in [
+        vec!["backup-create", source, repository, "1"],
+        vec!["backup-verify", repository, "0"],
+        vec!["backup-restore", repository, "invalid", destination],
+        vec!["backup-list", repository, "extra"],
+    ] {
+        assert!(!cli(&args)?.status.success());
+    }
+    assert!(!db.exists() && !repo.exists() && !target.exists());
+    for args in [
+        vec!["put", source, "key", "first", "--sync"],
+        vec!["compact", source],
+        vec!["backup-create", source, repository, "1"],
+        vec!["put", source, "key", "second", "--sync"],
+        vec!["backup-create", source, repository, "2"],
+        vec!["backup-verify", repository, "2"],
+        vec!["backup-restore", repository, "2", destination],
+    ] {
+        let out = cli(&args)?;
+        assert!(out.status.success(), "{}", message(&out));
+    }
+    let listed = cli(&["backup-list", repository])?;
+    assert!(listed.status.success(), "{}", message(&listed));
+    let listing = String::from_utf8(listed.stdout)?;
+    assert!(listing.contains("generation=1") && listing.contains("generation=2"));
+    assert!(listing.contains("reused_files=1"));
+    assert_eq!(listing.matches("manifest_sha256=").count(), 2);
+    assert!(
+        !cli(&["backup-restore", repository, "1", destination])?
+            .status
+            .success()
+    );
+    assert_eq!(cli(&["get", destination, "key"])?.stdout, b"second\n");
+    fs::rename(repo.join("GEN-000001"), repo.join("moved"))?;
+    assert!(!cli(&["backup-list", repository])?.status.success());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
