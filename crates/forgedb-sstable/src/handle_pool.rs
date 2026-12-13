@@ -1,7 +1,7 @@
 //! Bounded native SST read-handle cache for point and streaming reads.
 //!
 //! Pool lock protects metadata and admission only. Pinned handles cannot be
-//! evicted; Unix positional reads share a descriptor without sharing its cursor.
+//! evicted; Unix and Windows positional reads share a descriptor without sharing its cursor.
 //! Старые VersionSet разделяют один pool через Arc, а ownership удаления SST
 //! по-прежнему определяется reference-aware TableReader lifetime.
 
@@ -134,7 +134,7 @@ impl TableHandlePool {
         read(&mut file)
     }
 
-    /// Uses positional I/O on Unix, a per-file cursor lock elsewhere.
+    /// Uses positional I/O on Unix and Windows, a per-file cursor lock elsewhere.
     /// No duplicate file descriptors; pinned handles count toward the capacity.
     pub fn with_reader<T>(
         &self,
@@ -143,7 +143,7 @@ impl TableHandlePool {
         metadata: &TableMeta,
         read: impl FnOnce(&mut dyn RandomAccessReader) -> Result<T>,
     ) -> Result<T> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             let lease = self.pin(path, identity, metadata)?;
             let waiting = Gauge::enter(&self.waiting);
@@ -156,7 +156,7 @@ impl TableHandlePool {
             };
             read(&mut reader)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         self.with_file(path, identity, metadata, |file| read(file))
     }
 
@@ -177,6 +177,20 @@ impl TableHandlePool {
                 "table_cache_capacity",
                 "table cache capacity должен быть больше нуля",
             ));
+        }
+        // A sequential reader normally owns the hottest handle. No LRU
+        // mutation or PathBuf allocation is necessary when its rank is unchanged.
+        if let Some(h) = state.opened.get(path)
+            && h.access == state.clock
+            && h.identity == identity
+            && h.number == metadata.file_number
+        {
+            let file = Arc::clone(&h.file);
+            state.hits = state.hits.saturating_add(1);
+            return Ok(HandleLease {
+                pool: self,
+                file: Some(file),
+            });
         }
         // Capacity includes pinned handles. Wait when every resident handle is
         // active; never close a pinned descriptor or temporarily oversubscribe.
@@ -257,7 +271,7 @@ impl TableHandlePool {
         let previous = state
             .opened
             .get(path)
-            .ok_or(Error::InternalInvariant {
+            .ok_or_else(|| Error::InternalInvariant {
                 invariant: "I-SST-HANDLE-LRU",
                 reason: "открытый reader отсутствует в pool".to_owned(),
             })?
@@ -270,10 +284,13 @@ impl TableHandlePool {
         }
         let access = state.tick();
         state.lru.insert((access, path.to_path_buf()));
-        let entry = state.opened.get_mut(path).ok_or(Error::InternalInvariant {
-            invariant: "I-SST-HANDLE-LRU",
-            reason: "открытый reader отсутствует в pool".to_owned(),
-        })?;
+        let entry = state
+            .opened
+            .get_mut(path)
+            .ok_or_else(|| Error::InternalInvariant {
+                invariant: "I-SST-HANDLE-LRU",
+                reason: "открытый reader отсутствует в pool".to_owned(),
+            })?;
         entry.access = access;
         Ok(HandleLease {
             pool: self,
@@ -386,17 +403,21 @@ impl Drop for HandleLease<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct PositionedReader<'a> {
     file: &'a File,
     offset: u64,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl std::io::Read for PositionedReader<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        use std::os::unix::fs::FileExt;
-        let count = self.file.read_at(buffer, self.offset)?;
+        #[cfg(unix)]
+        let count = std::os::unix::fs::FileExt::read_at(self.file, buffer, self.offset)?;
+        // seek_read may update the OS cursor. Every read supplies an explicit
+        // offset and with_file holds the exclusive guard for cursor-based I/O.
+        #[cfg(windows)]
+        let count = std::os::windows::fs::FileExt::seek_read(self.file, buffer, self.offset)?;
         self.offset = self
             .offset
             .checked_add(count as u64)
@@ -405,7 +426,7 @@ impl std::io::Read for PositionedReader<'_> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl std::io::Seek for PositionedReader<'_> {
     fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
         use std::io::{ErrorKind, SeekFrom};

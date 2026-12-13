@@ -10,11 +10,13 @@ const CACHE: usize = 16 * 1024 * 1024;
 const MEMTABLE: usize = 4 * 1024 * 1024;
 const THREADS: usize = 4;
 
+type Visitor<'a> = dyn FnMut(&[u8], &[u8]) -> Result<()> + 'a;
+
 trait Engine: Send + Sync + Sized {
     fn open(path: &Path, create: bool) -> Result<Self>;
     fn put(&self, key: &[u8], value: &[u8]) -> Result<()>;
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
-    fn scan(&self, visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()>;
+    fn scan(&self, visit: &mut Visitor<'_>) -> Result<()>;
     fn maintain(&mut self) -> Result<()>;
     fn close(self) -> Result<()> {
         drop(self);
@@ -51,7 +53,7 @@ impl<const GROUP: bool> Engine for Forge<GROUP> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(self.0.get(key)?)
     }
-    fn scan(&self, visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
+    fn scan(&self, visit: &mut Visitor<'_>) -> Result<()> {
         #[cfg(feature = "v140")]
         let scan = self.0.scan_prefetch(.., Default::default())?;
         #[cfg(not(feature = "v140"))]
@@ -76,6 +78,8 @@ impl<const GROUP: bool> Engine for Forge<GROUP> {
 #[cfg(any(feature = "redb-fjall", feature = "rocks"))]
 mod external {
     use super::*;
+    #[cfg(feature = "redb-fjall")]
+    use redb::{ReadableDatabase, ReadableTable};
 
     #[cfg(feature = "rocks")]
     pub struct Rock(rocksdb::DB);
@@ -103,7 +107,7 @@ mod external {
         fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
             Ok(self.0.get(key)?)
         }
-        fn scan(&self, visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
+        fn scan(&self, visit: &mut Visitor<'_>) -> Result<()> {
             for row in self.0.iterator(rocksdb::IteratorMode::Start) {
                 let (key, value) = row?;
                 visit(&key, &value)?;
@@ -117,9 +121,10 @@ mod external {
         }
     }
     #[cfg(feature = "redb-fjall")]
-    const TABLE: redb::TableDefinition<&[u8], &[u8]> = redb::TableDefinition::new("entries");
+    pub(super) const TABLE: redb::TableDefinition<&[u8], &[u8]> =
+        redb::TableDefinition::new("entries");
     #[cfg(feature = "redb-fjall")]
-    pub struct Red(redb::Database);
+    pub struct Red(pub(super) redb::Database);
     #[cfg(feature = "redb-fjall")]
     impl Engine for Red {
         fn open(path: &Path, create: bool) -> Result<Self> {
@@ -141,7 +146,7 @@ mod external {
         }
         fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
             let mut txn = self.0.begin_write()?;
-            txn.set_durability(redb::Durability::Immediate);
+            txn.set_durability(redb::Durability::Immediate)?;
             {
                 txn.open_table(TABLE)?.insert(key, value)?;
             }
@@ -153,7 +158,7 @@ mod external {
             let table = txn.open_table(TABLE)?;
             Ok(table.get(key)?.map(|entry| entry.value().to_vec()))
         }
-        fn scan(&self, visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
+        fn scan(&self, visit: &mut Visitor<'_>) -> Result<()> {
             use redb::ReadableTable;
             let txn = self.0.begin_read()?;
             let table = txn.open_table(TABLE)?;
@@ -164,15 +169,15 @@ mod external {
             Ok(())
         }
         fn maintain(&mut self) -> Result<()> {
-            let _ = self.0.compact()?;
+            let _ = self.0.compact(redb::CompactionMode::Balanced)?;
             Ok(())
         }
     }
 
     #[cfg(feature = "redb-fjall")]
     pub struct Fjall {
-        keyspace: fjall::Keyspace,
-        partition: fjall::PartitionHandle,
+        pub(super) keyspace: fjall::Database,
+        pub(super) partition: fjall::Keyspace,
     }
     #[cfg(feature = "redb-fjall")]
     impl Engine for Fjall {
@@ -180,19 +185,14 @@ mod external {
             if !create && !path.exists() {
                 return Err("missing Fjall directory".into());
             }
-            let keyspace = fjall::Config::new(path)
+            let keyspace = fjall::Database::builder(path)
                 .cache_size(CACHE as u64)
-                .max_write_buffer_size((2 * MEMTABLE) as u64)
-                .flush_workers(1)
-                .compaction_workers(1)
+                .worker_threads(2)
                 .manual_journal_persist(true)
                 .open()?;
-            let partition = keyspace.open_partition(
-                "entries",
-                fjall::PartitionCreateOptions::default()
-                    .max_memtable_size(MEMTABLE as u32)
-                    .compression(fjall::CompressionType::None),
-            )?;
+            let partition = keyspace.keyspace("entries", || {
+                fjall::KeyspaceCreateOptions::default().max_memtable_size(MEMTABLE as u64)
+            })?;
             Ok(Self {
                 keyspace,
                 partition,
@@ -210,9 +210,9 @@ mod external {
         fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
             Ok(self.partition.get(key)?.map(|value| value.to_vec()))
         }
-        fn scan(&self, visit: &mut dyn FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
+        fn scan(&self, visit: &mut Visitor<'_>) -> Result<()> {
             for row in self.partition.iter() {
-                let (key, value) = row?;
+                let (key, value) = row.into_inner()?;
                 visit(&key, &value)?;
             }
             Ok(())
@@ -253,16 +253,17 @@ fn metric(name: &str, elapsed: Duration, operations: usize, mut latencies: Vec<u
         if latencies.is_empty() {
             0
         } else {
-            latencies[((latencies.len() - 1) * p) / 100]
+            latencies[(latencies.len() * p).div_ceil(1000) - 1]
         }
     };
     println!(
-        "{{\"case\":\"{name}\",\"operations\":{operations},\"ms\":{:.3},\"ops_per_sec\":{:.2},\"p50_ns\":{},\"p95_ns\":{},\"p99_ns\":{}}}",
+        "{{\"case\":\"{name}\",\"operations\":{operations},\"ms\":{:.3},\"ops_per_sec\":{:.2},\"p50_ns\":{},\"p95_ns\":{},\"p99_ns\":{},\"p999_ns\":{}}}",
         elapsed.as_secs_f64() * 1000.0,
         operations as f64 / elapsed.as_secs_f64().max(0.000000001),
-        percentile(50),
-        percentile(95),
-        percentile(99)
+        percentile(500),
+        percentile(950),
+        percentile(990),
+        percentile(999)
     );
 }
 fn phase(name: &str, n: usize, mut operation: impl FnMut(usize) -> Result<()>) -> Result<()> {
@@ -430,8 +431,14 @@ fn run<E: Engine>(args: &[String], path: &Path, n: usize) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(feature = "v140")]
+mod suite;
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    #[cfg(feature = "v140")]
+    if args.get(1).is_some_and(|s| s == "suite") {
+        return suite::run(&args);
+    }
     if args.len() != 5 {
         return Err(
             "usage: <run|crash-writer|recover> <forge|rocks|redb|fjall> <fresh-directory> <keys>"

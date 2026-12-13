@@ -88,6 +88,8 @@ jobs:
         run: python scripts/check_compatibility.py --baseline v1.8.0
       - name: Проверка совместимости v1.9.0
         run: python scripts/check_compatibility.py --baseline v1.9.0
+      - name: Проверка совместимости v1.10.0
+        run: python scripts/check_compatibility.py --baseline v1.10.0
       - run: python scripts/check_docs.py
       - run: python scripts/check_workflow_pins.py
       - run: python scripts/check_diagnostics.py
@@ -97,6 +99,22 @@ jobs:
       - name: Engine benchmark smoke (ForgeDB only)
         if: runner.os == 'Linux'
         run: python scripts/benchmark_engines.py --engine forge --engine forge-group --keys 128
+      - name: Проверка матрицы и регрессий чтения с v1.10.0
+        if: runner.os == 'Linux'
+        run: |
+          python scripts/test_benchmark_matrix.py
+          cargo test --locked --manifest-path scripts/benchmarks/engines/Cargo.toml
+          bash scripts/benchmarks/engines/build_reference.sh
+          python scripts/benchmark_matrix.py --against target/engine-reference/release/forgedb-reference --cases scan reverse --mb 25 --trials 5 --cache warm --tolerance .30 --output target/paired
+          python scripts/benchmark_matrix.py --engines forge-pipeline --cases A B C D E F borrowed multi --threads 4 --mb 1 --ops 64 --output target/smoke
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always() && runner.os == 'Linux'
+        with:
+          name: read-regression-${{ github.run_attempt }}
+          path: |
+            target/paired*.json
+            target/paired*.html
+          if-no-files-found: warn
       - name: Проверка registry workspace
         if: runner.os == 'Linux'
         shell: bash

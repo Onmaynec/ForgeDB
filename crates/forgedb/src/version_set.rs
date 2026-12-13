@@ -7,7 +7,7 @@ use crate::resources::{Lease, reserve};
 use forgedb_core::{DatabaseId, Error, Limits, Result, SequenceNumber};
 use forgedb_manifest::ManifestState;
 use forgedb_sstable::{
-    BlockCache, CacheStats, TableHandlePool, TableHandleStats, TableLookup, TableMeta, TableReader,
+    BlockCache, CacheStats, PinnedLookup, TableHandlePool, TableHandleStats, TableMeta, TableReader,
 };
 
 use crate::table_scan::TableSnapshotLookup;
@@ -272,6 +272,19 @@ impl VersionSet {
         _verify_checksums: bool,
         fill_cache: bool,
     ) -> Result<TableSnapshotLookup> {
+        Ok(match self.pin_at(user_key, snapshot, fill_cache)? {
+            PinnedLookup::Missing => TableSnapshotLookup::Missing,
+            PinnedLookup::Tombstone => TableSnapshotLookup::Tombstone,
+            PinnedLookup::Value(value) => TableSnapshotLookup::Value(value.as_ref().to_vec()),
+        })
+    }
+
+    pub(crate) fn pin_at(
+        &self,
+        user_key: &[u8],
+        snapshot: Option<SequenceNumber>,
+        fill_cache: bool,
+    ) -> Result<PinnedLookup> {
         let Some(level_zero) = self.levels.first() else {
             return Err(Error::InternalInvariant {
                 invariant: "I-VERSIONSET-L0-PRESENT",
@@ -282,14 +295,11 @@ impl VersionSet {
             if !table.metadata.may_contain_user_key(user_key) {
                 continue;
             }
-            let lookup = table.reader.get_at_cached_with_policy(
-                user_key,
-                snapshot,
-                &self.block_cache,
-                fill_cache,
-            )?;
-            if lookup != TableLookup::Missing {
-                return Ok(convert_lookup(lookup));
+            let lookup = table
+                .reader
+                .pin_at(user_key, snapshot, &self.block_cache, fill_cache)?;
+            if !matches!(lookup, PinnedLookup::Missing) {
+                return Ok(lookup);
             }
         }
         for level in self.levels.iter().skip(1) {
@@ -302,17 +312,14 @@ impl VersionSet {
             else {
                 continue;
             };
-            let lookup = table.reader.get_at_cached_with_policy(
-                user_key,
-                snapshot,
-                &self.block_cache,
-                fill_cache,
-            )?;
-            if lookup != TableLookup::Missing {
-                return Ok(convert_lookup(lookup));
+            let lookup = table
+                .reader
+                .pin_at(user_key, snapshot, &self.block_cache, fill_cache)?;
+            if !matches!(lookup, PinnedLookup::Missing) {
+                return Ok(lookup);
             }
         }
-        Ok(TableSnapshotLookup::Missing)
+        Ok(PinnedLookup::Missing)
     }
 
     /// Проверка write-write conflict использует SSTable index и Bloom filter:
@@ -582,14 +589,6 @@ impl VersionSet {
     #[must_use]
     pub(crate) fn directory(&self) -> &Path {
         &self.directory
-    }
-}
-
-pub(crate) fn convert_lookup(lookup: TableLookup) -> TableSnapshotLookup {
-    match lookup {
-        TableLookup::Missing => TableSnapshotLookup::Missing,
-        TableLookup::Tombstone => TableSnapshotLookup::Tombstone,
-        TableLookup::Value(value) => TableSnapshotLookup::Value(value),
     }
 }
 

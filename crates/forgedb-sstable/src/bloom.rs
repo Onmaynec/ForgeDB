@@ -213,18 +213,14 @@ impl BloomFilter {
 }
 
 fn hash_pair(input: &[u8]) -> (u64, u64) {
-    let first = fnv1a64(input, 0xcbf2_9ce4_8422_2325);
-    let second = fnv1a64(input, 0x8422_2325_cbf2_9ce4) | 1;
-    (first, second)
-}
-
-fn fnv1a64(input: &[u8], seed: u64) -> u64 {
-    let mut hash = seed;
-    for byte in input {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    // Two independent FNV lanes in one pass. Preserve the on-disk hashes.
+    let mut a = 0xcbf2_9ce4_8422_2325u64;
+    let mut b = 0x8422_2325_cbf2_9ce4u64;
+    for &byte in input {
+        a = (a ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        b = (b ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
-    hash
+    (a, b | 1)
 }
 
 fn read_u16(input: &[u8], offset: usize) -> Result<u16> {

@@ -42,6 +42,7 @@ pub struct WalWriter<W: WritableFile> {
     path: PathBuf,
     file_number: u64,
     bytes_written: u64,
+    scratch: Vec<u8>,
 }
 
 impl<W: WritableFile> WalWriter<W> {
@@ -52,7 +53,8 @@ impl<W: WritableFile> WalWriter<W> {
         limits: &Limits,
         sync: bool,
     ) -> Result<u64> {
-        let frame = WalCodec::encode_frame(sequence_start, batch, limits)?;
+        let mut frame = std::mem::take(&mut self.scratch);
+        WalCodec::encode_frame_into(sequence_start, batch, limits, &mut frame)?;
         self.file
             .write_all(&frame)
             .map_err(|source| Error::io("append_wal_frame", Some(self.path.clone()), source))?;
@@ -75,6 +77,10 @@ impl<W: WritableFile> WalWriter<W> {
                 limit: u64::MAX,
                 observed: u64::MAX,
             })?;
+        if frame.capacity() <= 256 * 1024 {
+            frame.clear();
+            self.scratch = frame;
+        }
         Ok(self.bytes_written)
     }
 
@@ -123,6 +129,7 @@ pub fn create_wal<F: FileSystem>(
     drop(file);
     filesystem.sync_directory(directory)?;
     Ok(WalWriter {
+        scratch: Vec::new(),
         file: filesystem.open_appendable(&path)?,
         path,
         file_number,
@@ -153,6 +160,7 @@ pub(crate) fn create_staged_wal<F: FileSystem>(
     filesystem.rename_atomic(&temporary, &path)?;
     filesystem.sync_directory(directory)?;
     Ok(WalWriter {
+        scratch: Vec::new(),
         file: filesystem.open_appendable(&path)?,
         path,
         file_number,
@@ -201,6 +209,7 @@ where
     };
     Ok((
         WalWriter {
+            scratch: Vec::new(),
             file: filesystem.open_appendable(&path)?,
             path,
             file_number,

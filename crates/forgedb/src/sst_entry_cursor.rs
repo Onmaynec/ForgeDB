@@ -9,12 +9,6 @@ use crate::entry_cursor::EntryCursor;
 use forgedb_core::{DatabaseId, Error, InternalKey, Limits, Result, SequenceNumber};
 use forgedb_sstable::{TableEntry, TableHandlePool, TableMeta, TableReader};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct BlockHandle {
-    offset: u64,
-    length: u64,
-}
-
 /// Ленивый cursor SSTable V1: в памяти находятся index и только один data block.
 #[derive(Debug)]
 pub(crate) struct SstEntryCursor {
@@ -31,8 +25,7 @@ pub(crate) struct SstEntryCursor {
     limits: Limits,
     verify_checksums: bool,
     format_version: u16,
-    data_handles: Vec<BlockHandle>,
-    separators: Vec<InternalKey>,
+    blocks: Vec<forgedb_sstable::ScanBlock>,
     full_scan: bool,
     next_block: usize,
     block_entries: Vec<TableEntry>,
@@ -46,7 +39,8 @@ pub(crate) struct SstEntryCursor {
     finished: bool,
     reverse: bool,
     prefetch: bool,
-    prefetched: Option<(Vec<u8>, Option<Lease>)>,
+    prefetched: Vec<Vec<u8>>,
+    prefetch_lease: Option<Lease>,
     #[cfg(test)]
     blocks_loaded: usize,
     #[cfg(test)]
@@ -123,7 +117,7 @@ impl SstEntryCursor {
     ) -> Result<Self> {
         // For ordinary scans the immutable VersionSet already pins a validated
         // reader/index. Deep verification and compaction reopen metadata.
-        let (blocks, full_scan, format_version) = {
+        let (mut blocks, full_scan, format_version) = {
             let fresh;
             let reader = if let Some(reader) = validated_reader {
                 reader
@@ -144,21 +138,8 @@ impl SstEntryCursor {
             let (blocks, full_scan) = reader.scan_blocks(bounds.0, bounds.1);
             (blocks, full_scan, reader.format_version())
         };
-        let (mut separators, mut data_handles): (Vec<_>, Vec<_>) = blocks
-            .into_iter()
-            .map(|block| {
-                (
-                    block.separator,
-                    BlockHandle {
-                        offset: block.offset,
-                        length: block.length,
-                    },
-                )
-            })
-            .unzip();
         if reverse {
-            data_handles.reverse();
-            separators.reverse();
+            blocks.reverse();
         }
         // Public pooled cursors obtain even the first block from the shared pool.
         let file = if pool.is_none() {
@@ -167,18 +148,13 @@ impl SstEntryCursor {
             None
         };
         let budget = filesystem.0.as_ref().map(|r| Arc::clone(&r.iterators));
-        let index_bytes = data_handles
+        let index_bytes = blocks
             .capacity()
-            .saturating_mul(std::mem::size_of::<BlockHandle>())
+            .saturating_mul(std::mem::size_of::<forgedb_sstable::ScanBlock>())
             .saturating_add(
-                separators
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<InternalKey>()),
-            )
-            .saturating_add(
-                separators
+                blocks
                     .iter()
-                    .map(|key| key.user_key().len())
+                    .map(|b| b.separator.user_key().len())
                     .fold(0, usize::saturating_add),
             )
             .saturating_add(std::mem::size_of::<Self>())
@@ -199,8 +175,7 @@ impl SstEntryCursor {
             limits: *limits,
             verify_checksums,
             format_version,
-            data_handles,
-            separators,
+            blocks,
             full_scan,
             next_block: 0,
             block_entries: Vec::new(),
@@ -214,7 +189,8 @@ impl SstEntryCursor {
             finished: false,
             reverse,
             prefetch,
-            prefetched: None,
+            prefetched: Vec::new(),
+            prefetch_lease: None,
             #[cfg(test)]
             blocks_loaded: 0,
             #[cfg(test)]
@@ -291,9 +267,11 @@ impl SstEntryCursor {
         self.index_bytes.saturating_add(self.block_bytes) as u64
     }
 
-    fn read_data_payload(&mut self, handle: BlockHandle) -> Result<Vec<u8>> {
-        const READ_AHEAD_BYTES: u64 = 128 * 1024;
-        if let Some((bytes, _lease)) = self.prefetched.take() {
+    fn read_data_payload(&mut self) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.prefetched.pop() {
+            if self.prefetched.is_empty() {
+                self.prefetch_lease = None;
+            }
             return check_block(
                 &self.path,
                 bytes,
@@ -302,49 +280,83 @@ impl SstEntryCursor {
                 self.format_version,
             );
         }
-        // One adjacent encoded block only; no extra file/worker. If the
-        // optional governor lease is unavailable we fall back to one read.
-        let next = self
-            .data_handles
-            .get(self.next_block)
-            .copied()
-            .filter(|next| {
-                self.prefetch
-                    && !self.reverse
-                    && handle.offset.checked_add(handle.length) == Some(next.offset)
-                    && handle.length.saturating_add(next.length) <= READ_AHEAD_BYTES
-            });
-        let extra = next.and_then(|next| {
-            reserve(self.budget.as_ref(), next.length as usize)
-                .ok()
-                .map(|lease| (next.length, lease))
-        });
-        let length = usize::try_from(handle.length).map_err(|_| Error::ResourceLimit {
+        let current = self.next_block - 1;
+        let handle = &self.blocks[current];
+        // Promote long sequential runs from 1 to 2, 4 and 8 adjacent
+        // encoded blocks. Reverse reads also issue one ascending file read.
+        let window = if !self.prefetch {
+            1
+        } else {
+            match current {
+                0 => 1,
+                1..=2 => 2,
+                3..=6 => 4,
+                _ => 8,
+            }
+        };
+        let mut first = handle.offset;
+        let mut span = handle.length;
+        let mut count = 1;
+        for next in self.blocks.iter().skip(self.next_block).take(window - 1) {
+            let adjacent = if self.reverse {
+                next.offset.checked_add(next.length) == Some(first)
+            } else {
+                first.checked_add(span) == Some(next.offset)
+            };
+            if !adjacent || span.saturating_add(next.length) > 128 * 1024 {
+                break;
+            }
+            span += next.length;
+            first = first.min(next.offset);
+            count += 1;
+        }
+        if count > 1 {
+            match reserve(self.budget.as_ref(), (span - handle.length) as usize) {
+                Ok(lease) => self.prefetch_lease = lease,
+                Err(_) => {
+                    count = 1;
+                    span = handle.length;
+                    first = handle.offset;
+                }
+            }
+        }
+        let total = usize::try_from(span).map_err(|_| Error::ResourceLimit {
             resource: "sstable_block_length",
             limit: usize::MAX as u64,
-            observed: handle.length,
+            observed: span,
         })?;
-        let total = length
-            .checked_add(extra.as_ref().map_or(0, |(bytes, _)| *bytes as usize))
-            .ok_or(Error::ResourceLimit {
-                resource: "read_ahead_length",
-                limit: usize::MAX as u64,
-                observed: u64::MAX,
-            })?;
         let read = |file: &mut dyn forgedb_fs::RandomAccessReader| {
-            read_exact_at(file, &self.path, handle.offset, total, "read_sstable_block")
+            read_exact_at(file, &self.path, first, total, "read_sstable_block")
         };
         let mut bytes = if let Some(pool) = &self.pool {
             pool.with_reader(&self.path, self.database_id, &self.metadata, read)?
         } else {
-            let file = self.file.as_mut().ok_or(Error::InternalInvariant {
+            let file = self.file.as_mut().ok_or_else(|| Error::InternalInvariant {
                 invariant: "I-SST-CURSOR-FILE",
                 reason: "cursor не имеет ни pooled handle, ни собственного файла".into(),
             })?;
             read(file)?
         };
-        if let Some((_, lease)) = extra {
-            self.prefetched = Some((bytes.split_off(length), lease));
+        // Split from the high end so each extra block is copied at most once.
+        if count > 1 {
+            let run = &self.blocks[current..current + count];
+            if self.reverse {
+                let current_bytes = bytes.split_off((handle.offset - first) as usize);
+                for block in &run[1..count - 1] {
+                    self.prefetched
+                        .push(bytes.split_off((block.offset - first) as usize));
+                }
+                // Do not retain capacity charged to the current decoded block.
+                bytes.shrink_to_fit();
+                self.prefetched.push(bytes);
+                self.prefetched.reverse();
+                bytes = current_bytes;
+            } else {
+                for block in run[1..].iter().rev() {
+                    self.prefetched
+                        .push(bytes.split_off((block.offset - first) as usize));
+                }
+            }
         }
         check_block(
             &self.path,
@@ -356,24 +368,16 @@ impl SstEntryCursor {
     }
 
     fn load_next_block(&mut self) -> Result<()> {
-        if self.next_block < self.data_handles.len() {
-            let handle =
-                *self
-                    .data_handles
-                    .get(self.next_block)
-                    .ok_or(Error::InternalInvariant {
-                        invariant: "I-SST-CURSOR-BLOCK-INDEX",
-                        reason: "index data block cursor вышел за границы".to_owned(),
-                    })?;
+        if self.next_block < self.blocks.len() {
             self.next_block = self.next_block.checked_add(1).ok_or(Error::ResourceLimit {
                 resource: "sstable_cursor_block_index",
                 limit: u64::MAX,
                 observed: u64::MAX,
             })?;
-            let payload = self.read_data_payload(handle)?;
+            let payload = self.read_data_payload()?;
             let mut entries = decode_data_block(&self.path, &payload, self.limits)?;
             if entries.last().map(|entry| &entry.internal_key)
-                != self.separators.get(self.next_block - 1)
+                != Some(&self.blocks[self.next_block - 1].separator)
             {
                 return Err(corruption(
                     &self.path,
@@ -567,6 +571,9 @@ impl EntryCursor for SstEntryCursor {
         }
     }
 
+    fn current_mut(&mut self) -> Option<&mut TableEntry> {
+        self.block_entries.get_mut(self.position)
+    }
     fn advance(&mut self) -> Result<()> {
         if self.current().is_none() {
             return Err(Error::InternalInvariant {

@@ -30,6 +30,10 @@ pub(crate) struct PreparedBatch {
 #[derive(Debug, Default)]
 pub(crate) struct MvccMemTable {
     entries: BTreeMap<InternalKey, Vec<u8>>,
+    // Whole batches only. Layers share one WAL and a single governor lease.
+    frozen: Vec<BTreeMap<InternalKey, Vec<u8>>>,
+    layer_bytes: usize,
+    max_frozen: usize,
     memory_usage: usize,
     budget: Option<Arc<Budget>>,
     charge: Option<Lease>,
@@ -41,6 +45,52 @@ impl MvccMemTable {
             budget,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn configure_layers(&mut self, maximum: usize, limit: usize) -> Result<()> {
+        if maximum > 8 || !self.frozen.is_empty() {
+            return Err(Error::invalid_argument(
+                "immutable_memtables",
+                "ожидается 0..8 до первой заморозки",
+            ));
+        }
+        self.layer_bytes = limit.div_ceil(maximum + 1);
+        self.max_frozen = maximum;
+        Ok(())
+    }
+
+    pub(crate) fn successor(&self) -> Self {
+        Self {
+            budget: self.budget.clone(),
+            layer_bytes: self.layer_bytes,
+            max_frozen: self.max_frozen,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn frozen_count(&self) -> usize {
+        self.frozen.len()
+    }
+
+    fn tables(&self) -> impl Iterator<Item = &BTreeMap<InternalKey, Vec<u8>>> {
+        std::iter::once(&self.entries).chain(self.frozen.iter().rev())
+    }
+
+    fn lookup(
+        &self,
+        user_key: &[u8],
+        snapshot: SequenceNumber,
+    ) -> Option<(&InternalKey, &Vec<u8>)> {
+        if self.is_empty() {
+            return None;
+        }
+        let bound = lookup_bound(user_key, snapshot)?;
+        self.tables().find_map(|table| {
+            table
+                .range(&bound..)
+                .next()
+                .filter(|(k, _)| k.user_key() == user_key)
+        })
     }
 
     pub(crate) fn get_at(&self, user_key: &[u8], snapshot: Option<SequenceNumber>) -> MemLookup {
@@ -56,11 +106,7 @@ impl MvccMemTable {
         user_key: &[u8],
         snapshot: Option<SequenceNumber>,
     ) -> Option<Option<&[u8]>> {
-        let bound = lookup_bound(user_key, snapshot?)?;
-        let (key, value) = self.entries.range(bound..).next()?;
-        if key.user_key() != user_key {
-            return None;
-        }
+        let (key, value) = self.lookup(user_key, snapshot?)?;
         Some(match key.value_type() {
             ValueType::Deletion => None,
             ValueType::Value => Some(value.as_slice()),
@@ -69,11 +115,7 @@ impl MvccMemTable {
 
     /// B-tree seek instead of visiting every preceding user key.
     pub(crate) fn latest_sequence(&self, user_key: &[u8]) -> Option<SequenceNumber> {
-        let bound = lookup_bound(user_key, SequenceNumber::new(u64::MAX).ok()?)?;
-        self.entries
-            .range(bound..)
-            .next()
-            .filter(|(key, _)| key.user_key() == user_key)
+        self.lookup(user_key, SequenceNumber::new(u64::MAX).ok()?)
             .map(|(key, _)| key.sequence())
     }
 
@@ -121,6 +163,11 @@ impl MvccMemTable {
             self.entries.insert(entry.internal_key, entry.value);
         }
         self.memory_usage = prepared.memory_usage;
+        if self.frozen.len() < self.max_frozen
+            && self.memory_usage >= self.layer_bytes.saturating_mul(self.frozen.len() + 1)
+        {
+            self.frozen.push(std::mem::take(&mut self.entries));
+        }
         if let Some(charge) = prepared.charge {
             if let Some(existing) = &mut self.charge {
                 existing.absorb(charge);
@@ -132,7 +179,7 @@ impl MvccMemTable {
 
     #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.frozen.is_empty()
     }
 
     #[must_use]
@@ -161,11 +208,13 @@ impl MvccMemTable {
             )
             .ok()
         });
-        self.entries
-            .range((
-                lower.map_or(Bound::Unbounded, Bound::Included),
-                upper.map_or(Bound::Unbounded, Bound::Included),
-            ))
+        self.tables()
+            .flat_map(move |table| {
+                table.range((
+                    lower.as_ref().map_or(Bound::Unbounded, Bound::Included),
+                    upper.as_ref().map_or(Bound::Unbounded, Bound::Included),
+                ))
+            })
             .filter(move |(key, _)| {
                 range.contains(key.user_key()) && snapshot.is_some_and(|seq| key.sequence() <= seq)
             })
@@ -197,22 +246,40 @@ impl MvccMemTable {
         range: &crate::iterator::OwnedRange,
         snapshot: Option<SequenceNumber>,
     ) -> Vec<TableEntry> {
-        self.entries_in_range(range, snapshot)
+        if self.is_empty() {
+            return Vec::new();
+        }
+        // Only the newest visible mutation of a key is needed for this
+        // snapshot. Preserve tombstones, which hide older SST entries.
+        let mut previous: Option<&[u8]> = None;
+        let mut entries: Vec<_> = self
+            .entries_in_range(range, snapshot)
+            .filter(|(key, _)| previous.replace(key.user_key()) != Some(key.user_key()))
             .map(|(key, value)| TableEntry {
                 internal_key: key.clone(),
                 value: value.clone(),
             })
-            .collect()
+            .collect();
+        if !self.frozen.is_empty() {
+            entries.sort_unstable_by(|a, b| a.internal_key.cmp(&b.internal_key));
+            entries.dedup_by(|a, b| a.internal_key.user_key() == b.internal_key.user_key());
+        }
+        entries
     }
 
     pub(crate) fn table_entries(&self) -> Vec<TableEntry> {
-        self.entries
-            .iter()
+        let mut entries: Vec<_> = self
+            .tables()
+            .flatten()
             .map(|(internal_key, value)| TableEntry {
                 internal_key: internal_key.clone(),
                 value: value.clone(),
             })
-            .collect()
+            .collect();
+        if !self.frozen.is_empty() {
+            entries.sort_unstable_by(|a, b| a.internal_key.cmp(&b.internal_key));
+        }
+        entries
     }
 }
 

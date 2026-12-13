@@ -54,6 +54,22 @@ impl WriteBatch {
         self.put_cf(ColumnFamilyId::DEFAULT, key, value)
     }
 
+    /// Добавляет Put в default column family, принимая оба буфера без копирования.
+    pub fn put_owned(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        self.limits.validate_key(&key)?;
+        self.limits.validate_value(&value)?;
+        let column_family = ColumnFamilyId::DEFAULT;
+        let size = put_encoded_size(column_family, key.len(), value.len())?;
+        self.reserve_operation(size)?;
+        self.operations.push(BatchOperation::Put {
+            column_family,
+            key,
+            value,
+        });
+        self.encoded_size += size;
+        Ok(())
+    }
+
     /// Добавляет Put в указанную column family.
     pub fn put_cf(
         &mut self,

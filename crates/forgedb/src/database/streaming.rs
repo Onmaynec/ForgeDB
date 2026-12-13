@@ -134,6 +134,28 @@ impl StreamingDatabase {
         Ok(self)
     }
 
+    /// Адаптивная очередь поверх Group Commit. Один лидер синхронизирует WAL,
+    /// пока следующие вызовы заполняют ограниченную очередь. Настройка
+    /// не увеличивает memtable_size и не меняет формат WAL.
+    pub fn with_write_pipeline(mut self, options: WritePipelineOptions) -> Result<Self> {
+        self.inner.ensure_open()?;
+        if self.inner.options.read_only {
+            return Err(Error::ReadOnly);
+        }
+        let group = GroupCommit::pipeline(options)?;
+        self.inner.lock_state()?.mutable.configure_layers(
+            options.immutable_memtables,
+            self.inner.options.memtable_size,
+        )?;
+        self.group_commit = Some(Arc::new(group));
+        Ok(self)
+    }
+
+    /// Число замороженных таблиц текущего WAL без предыдущего WAL на flush.
+    pub fn immutable_memtable_count(&self) -> Result<usize> {
+        Ok(self.inner.lock_state()?.mutable.frozen_count())
+    }
+
     /// In-memory counters for the optional group-commit queue.
     #[must_use]
     pub fn group_commit_stats(&self) -> Option<GroupCommitStats> {
@@ -285,6 +307,44 @@ impl StreamingDatabase {
         self.inner.get(key)
     }
 
+    /// Передаёт значение без копии из декодированного SST-блока.
+    /// MemTable отдаёт отдельную копию. Callback работает вне блокировок,
+    /// но удерживает блок и версию до своего возврата.
+    pub fn with_value<R>(
+        &self,
+        key: impl AsRef<[u8]>,
+        options: ReadOptions,
+        visit: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>> {
+        let key = key.as_ref();
+        self.inner.ensure_open()?;
+        self.inner.options.limits()?.validate_key(key)?;
+        let (_lease, snapshot, version) = {
+            let state = self.inner.lock_state()?;
+            let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
+            if let Some(value) = state.mutable.get_at_ref(key, snapshot).or_else(|| {
+                state
+                    .pending_flush
+                    .as_ref()?
+                    .memtable
+                    .get_at_ref(key, snapshot)
+            }) {
+                let owned = value.map(<[u8]>::to_vec);
+                drop(state);
+                return Ok(owned.as_deref().map(visit));
+            }
+            (
+                state.read_lock_lease()?,
+                snapshot,
+                Arc::clone(&state.version),
+            )
+        };
+        Ok(match version.pin_at(key, snapshot, options.fill_cache)? {
+            forgedb_sstable::PinnedLookup::Value(value) => Some(visit(value.as_ref())),
+            _ => None,
+        })
+    }
+
     /// Выполняет snapshot-aware point lookup.
     pub fn get_with_options(
         &self,
@@ -327,7 +387,9 @@ impl StreamingDatabase {
             limits.validate_key(key.as_ref())?;
         }
         let mut order: Vec<_> = (0..keys.len()).collect();
-        order.sort_unstable_by(|a, b| keys[*a].as_ref().cmp(keys[*b].as_ref()));
+        if !keys.is_sorted_by(|a, b| a.as_ref() <= b.as_ref()) {
+            order.sort_unstable_by(|a, b| keys[*a].as_ref().cmp(keys[*b].as_ref()));
+        }
         let mut results = vec![None; keys.len()];
         let mut misses = Vec::new();
         let mut used = 0usize;
@@ -344,9 +406,13 @@ impl StreamingDatabase {
                         .get_at_ref(key, snapshot)
                 });
                 match lookup {
-                    Some(Some(value)) => {
-                        fill_multi_get(&mut results, group, value, &mut used, budget)?
-                    }
+                    Some(Some(value)) => fill_multi_get(
+                        &mut results,
+                        group,
+                        std::borrow::Cow::Borrowed(value),
+                        &mut used,
+                        budget,
+                    )?,
                     Some(None) => {}
                     None => misses.push(group),
                 }
@@ -367,7 +433,13 @@ impl StreamingDatabase {
             )? {
                 // One disk lookup per distinct key. Charge all duplicate output
                 // copies before allocating any of them.
-                fill_multi_get(&mut results, group, &value, &mut used, budget)?;
+                fill_multi_get(
+                    &mut results,
+                    group,
+                    std::borrow::Cow::Owned(value),
+                    &mut used,
+                    budget,
+                )?;
             }
         }
         Ok(results)
@@ -381,14 +453,36 @@ impl StreamingDatabase {
         rows: impl IntoIterator<Item = (K, V)>,
         options: WriteOptions,
     ) -> Result<usize> {
+        self.ingest(rows.into_iter().map(Ok), options, |batch, k, v| {
+            batch.put(k, v)
+        })
+    }
+
+    /// Потоковая загрузка готовых буферов без их копирования в WriteBatch.
+    /// При ошибке успешно записанные пакеты сохраняются.
+    pub fn bulk_load_owned(
+        &self,
+        rows: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>,
+        options: WriteOptions,
+    ) -> Result<usize> {
+        self.ingest(rows.into_iter().map(Ok), options, WriteBatch::put_owned)
+    }
+
+    pub(super) fn ingest<K: AsRef<[u8]>, V: AsRef<[u8]>>(
+        &self,
+        rows: impl IntoIterator<Item = Result<(K, V)>>,
+        options: WriteOptions,
+        append: impl Fn(&mut WriteBatch, K, V) -> Result<()>,
+    ) -> Result<usize> {
         self.inner.ensure_open()?;
         let limits = self.inner.options.limits()?;
         let mut batch = WriteBatch::with_limits(limits);
         let mut memory = 0usize;
         let mut committed = 0usize;
-        for (key, value) in rows {
-            let key = key.as_ref();
-            let value = value.as_ref();
+        for row in rows {
+            let (k, v) = row?;
+            let key = k.as_ref();
+            let value = v.as_ref();
             limits.validate_key(key)?;
             limits.validate_value(value)?;
             // Conservative charge includes current MVCC per-entry accounting.
@@ -396,6 +490,11 @@ impl StreamingDatabase {
             let estimated_encoded = key.len().saturating_add(value.len()).saturating_add(32);
             if !batch.is_empty()
                 && (batch.len() >= limits.max_batch_operations.min(1024)
+                    || self.group_commit.as_ref().is_some_and(|group| {
+                        group.exceeds_queue_size(
+                            batch.encoded_size().saturating_add(estimated_encoded),
+                        )
+                    })
                     || memory.saturating_add(charge) > self.inner.options.memtable_size
                     || batch.encoded_size().saturating_add(estimated_encoded)
                         > limits.max_batch_size)
@@ -406,7 +505,7 @@ impl StreamingDatabase {
                 batch = WriteBatch::with_limits(limits);
                 memory = 0;
             }
-            batch.put(key, value)?;
+            append(&mut batch, k, v)?;
             memory = memory.saturating_add(charge);
         }
         if !batch.is_empty() {
@@ -507,7 +606,8 @@ impl StreamingDatabase {
     where
         R: RangeBounds<Vec<u8>>,
     {
-        self.scan_direction(range, read_options, false, false)
+        let sequential = read_options.limit.is_none() && self.inner.filesystem.0.is_none();
+        self.scan_direction(range, read_options, false, sequential)
     }
 
     /// Descending binary user-key scan, preserving MVCC and range limits.
@@ -516,7 +616,8 @@ impl StreamingDatabase {
         range: R,
         read_options: ReadOptions,
     ) -> Result<DbIterator> {
-        self.scan_direction(range, read_options, true, false)
+        let sequential = read_options.limit.is_none() && self.inner.filesystem.0.is_none();
+        self.scan_direction(range, read_options, true, sequential)
     }
 
     /// Scan the lexicographic range of an arbitrary binary prefix.
@@ -548,45 +649,48 @@ impl StreamingDatabase {
         self.inner.ensure_open()?;
         let owned_range = OwnedRange::from_range(&range)?;
         let limits = self.inner.options.limits()?;
-        let (lock_lease, snapshot, version, mut sources, memory_lease) = {
-            let state = self.inner.lock_state()?;
-            let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
-            let memory_lease = reserve(
-                self.inner.filesystem.0.as_ref().map(|r| &r.iterators),
-                state
-                    .mutable
-                    .range_charge(&owned_range, snapshot)
-                    .saturating_add(
-                        state
-                            .pending_flush
-                            .as_ref()
-                            .map_or(0, |p| p.memtable.range_charge(&owned_range, snapshot)),
-                    ),
-            )?;
-            let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = vec![(
-                0,
-                Box::new(crate::entry_cursor::VecEntryCursor::new(ordered_entries(
-                    state.mutable.range_entries(&owned_range, snapshot),
-                    reverse,
-                ))),
-            )];
-            if let Some(pending) = &state.pending_flush {
-                sources.push((
-                    1,
+        let (lock_lease, snapshot, version, mut sources, memory_lease) =
+            {
+                let state = self.inner.lock_state()?;
+                let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
+                let memory_lease =
+                    if let Some(governor) = &self.inner.filesystem.0 {
+                        reserve(
+                            Some(&governor.iterators),
+                            state
+                                .mutable
+                                .range_charge(&owned_range, snapshot)
+                                .saturating_add(state.pending_flush.as_ref().map_or(0, |p| {
+                                    p.memtable.range_charge(&owned_range, snapshot)
+                                })),
+                        )?
+                    } else {
+                        None
+                    };
+                let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = vec![(
+                    0,
                     Box::new(crate::entry_cursor::VecEntryCursor::new(ordered_entries(
-                        pending.memtable.range_entries(&owned_range, snapshot),
+                        state.mutable.range_entries(&owned_range, snapshot),
                         reverse,
                     ))),
-                ));
-            }
-            (
-                state.read_lock_lease()?,
-                snapshot,
-                Arc::clone(&state.version),
-                sources,
-                memory_lease,
-            )
-        };
+                )];
+                if let Some(pending) = &state.pending_flush {
+                    sources.push((
+                        1,
+                        Box::new(crate::entry_cursor::VecEntryCursor::new(ordered_entries(
+                            pending.memtable.range_entries(&owned_range, snapshot),
+                            reverse,
+                        ))),
+                    ));
+                }
+                (
+                    state.read_lock_lease()?,
+                    snapshot,
+                    Arc::clone(&state.version),
+                    sources,
+                    memory_lease,
+                )
+            };
         if snapshot.is_none() {
             return Ok(DbIterator::empty(snapshot, read_options.limit));
         }
@@ -1016,15 +1120,6 @@ impl StreamingDatabase {
             return Err(Error::ReadOnly);
         }
 
-        // All public mutation paths share the gate, including group commit.
-        let _write_guard = self.lock_write_gate()?;
-        self.inner.ensure_open()?;
-        if batch.is_empty() && read_set.is_none() && predicates.is_empty() {
-            return Ok(());
-        }
-        if !batch.is_empty() {
-            self.apply_write_stall()?;
-        }
         let snapshot_sequence = snapshot.sequence();
         let threshold = snapshot_sequence.map_or(0, SequenceNumber::get);
         // Borrow keys from the bounded sets; copy only reported conflicts.
@@ -1039,10 +1134,29 @@ impl StreamingDatabase {
         if let Some(read_set) = read_set {
             keys.extend(read_set.iter().map(Vec::as_slice));
         }
+        // All public mutation paths share the gate, including group commit.
+        let _write_guard = self.lock_write_gate()?;
+        self.inner.ensure_open()?;
+        if batch.is_empty() && read_set.is_none() && predicates.is_empty() {
+            return Ok(());
+        }
+        if !batch.is_empty() {
+            self.apply_write_stall()?;
+        }
         let (version, mut conflicts) = {
             let state = self.inner.lock_state()?;
             if !batch.is_empty() {
                 ensure_writer_healthy(&state)?;
+            }
+            // Gate prevents new mutations. Equal horizons exclude conflicts,
+            // including predicates, regardless of concurrent compaction.
+            if state.last_sequence == snapshot_sequence {
+                drop(state);
+                if batch.is_empty() {
+                    return Ok(());
+                }
+                return self
+                    .retry_after_memtable_full(|| self.inner.write_ref(&batch, write_options));
             }
             // Check raw mutations, including tombstones and absent-key ABA.
             // Active snapshot retention keeps mutations newer than its horizon.
@@ -1118,7 +1232,7 @@ impl StreamingDatabase {
 fn fill_multi_get(
     results: &mut [Option<Vec<u8>>],
     group: &[usize],
-    value: &[u8],
+    value: std::borrow::Cow<'_, [u8]>,
     used: &mut usize,
     budget: usize,
 ) -> Result<()> {
@@ -1131,8 +1245,11 @@ fn fill_multi_get(
         });
     }
     *used = next;
-    for &index in group {
-        results[index] = Some(value.to_vec());
+    if let Some((&first, rest)) = group.split_first() {
+        for &index in rest {
+            results[index] = Some(value.to_vec());
+        }
+        results[first] = Some(value.into_owned());
     }
     Ok(())
 }

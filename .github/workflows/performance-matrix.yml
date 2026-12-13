@@ -1,0 +1,62 @@
+name: ForgeDB performance matrix
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Профиль измерений на Linux
+        type: choice
+        required: true
+        options:
+          - engines
+          - scaling
+          - soak
+          - pitr
+          - paired
+      mb:
+        description: Размер базы в десятичных МБ
+        type: choice
+        required: true
+        options: ['100', '1000']
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Запуск выбранного профиля
+        env:
+          PROFILE: ${{ inputs.profile }}
+          SIZE: ${{ inputs.mb }}
+        run: |
+          set -euo pipefail
+          case "$PROFILE" in
+            engines)
+              bash scripts/benchmarks/engines/build_native.sh
+              args=(--engines forge rocks redb fjall leveldb lmdb --cases scan C A B D E F --ops 5000 --trials 3) ;;
+            scaling)
+              args=(--engines forge --cases C multi borrowed --cache warm --threads 1 2 4 8 16 32 64 --ops 32768 --trials 3) ;;
+            soak)
+              args=(--engines forge-pipeline --cases B --threads 16 --seconds 3600 --cache warm) ;;
+            pitr)
+              args=(--engines pitr-v1 pitr-v2 --cases write restore --ops 2048 --trials 3 --cache cold) ;;
+            paired)
+              bash scripts/benchmarks/engines/build_reference.sh
+              args=(--against target/engine-reference/release/forgedb-reference --cases scan reverse C multi --ops 4096 --trials 7) ;;
+            *) exit 2 ;;
+          esac
+          python scripts/benchmark_matrix.py --mb "$SIZE" "${args[@]}" --output target/results/matrix
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: performance-${{ inputs.profile }}-${{ inputs.mb }}MB
+          path: target/results/
+          if-no-files-found: error
