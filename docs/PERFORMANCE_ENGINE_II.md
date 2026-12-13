@@ -4,6 +4,23 @@
 
 Цель — ускорить hot paths без изменения публичных гарантий WAL/SST/MANIFEST. Старые форматы и способы открытия базы сохраняются.
 
+Run the [binary prefix and MultiGet example](../crates/forgedb/examples/prefix_multiget.rs):
+
+```sh
+cargo run --locked -p forgedb --example prefix_multiget
+```
+
+Expected output:
+
+```text
+prefix: [ff, 00] = first
+prefix: [ff, 01] = second
+multi_get: second
+multi_get: <missing>
+multi_get: first
+multi_get: second
+```
+
 ## Групповой WAL commit
 
 ```rust
