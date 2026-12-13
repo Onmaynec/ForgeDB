@@ -1,17 +1,23 @@
-# ForgeDB v1.10.0 — Journal Rotation and Backup Retention
+# ForgeDB v1.11.0 — Read Acceleration and Grouped Writes
 
-The PITR journal can now be split into segments, and history can be pruned without renumbering the remaining restore points. Pruning requires only the archive itself.
+In seven paired tests on a 100 MB database on a Linux test system, the median full warm scan decreased from 249 ms to 101 ms compared with v1.10.0. Results may differ on other hardware or with a different SST layout.
 
-## What changed
+## Reads
 
-- `pitr-init --segment-points N` enables PITR V2. After N complete batches, the next write automatically opens a new segment.
-- `pitr-segments` verifies the archive and reports point numbers, time intervals and record sizes by segment.
-- `pitr-prune --keep-segments K` previews a plan. `--before-ms` additionally protects recent data. `--expect-plan` checks that the archive and conditions match the preview.
-- `--apply` creates a full snapshot at the new boundary, verifies the retained journal and publishes HEAD before deleting replaced files. The earliest available point is reported as `base_point`.
-- The Rust API includes `create_segmented_pitr_archive`, `list_pitr_segments`, `plan_pitr_prune`, `apply_pitr_prune`, and policy and plan types.
+- Positional reads on shared SST handles on Windows, independent offsets and tests for concurrent reads of the same file.
+- Adaptive adjacent-block reads in both directions, eight-byte CRC32C processing, fewer copies in iterators and MultiGet, and faster repeated LRU hits.
+- The new Rust method `Database::with_value` processes a value directly in a decoded SST block. Values in MemTable use a copy.
 
-## Upgrading
+## Writes
 
-The live database format is unchanged. PITR V1 remains the default. To enable rotation, create a new archive with an explicit segment size. Preserve the old history separately. Before applying a prune plan, close the writer and allow space for a temporary database and a complete new snapshot. Minimum Rust version: 1.89.
+- Optional `with_write_pipeline` extends Group Commit. Configure queue bounds, overload behavior and the number of frozen MemTables within a single WAL budget.
+- WAL encoding reuses a buffer. Transactions do less work under the lock. Added `bulk_load_owned` and `import_sorted_sst`. Imports assign local sequence numbers and acknowledge individual batches.
+- Long compaction sequences periodically retire obsolete files. Non-overlapping tables promoted automatically between intermediate levels may retain their physical SST.
 
-[Step-by-step guide](docs/PITR_RETENTION.md) · [Compatibility](docs/COMPATIBILITY.md)
+## Compatibility and measurements
+
+Live database, WAL, SST and PITR V1/V2 formats are unchanged. No migration is required. Synchronous writes are acknowledged only after successful WAL synchronization. The new grouping and freezing modes remain disabled for ordinary opens.
+
+- [Methodology, commands and GitHub Actions profiles](docs/BENCHMARK_MATRIX.md)
+- [Measured results, limitations and raw data](docs/benchmarks/v1.11.0/README.md)
+- [Write and import configuration](docs/WRITE_PATH.md)

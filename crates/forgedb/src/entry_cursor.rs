@@ -8,6 +8,9 @@ pub(crate) trait EntryCursor: Debug + Send {
     /// Возвращает текущую entry без перемещения cursor.
     fn current(&self) -> Option<&TableEntry>;
 
+    /// Only the merge iterator may move fields out, immediately before advance.
+    fn current_mut(&mut self) -> Option<&mut TableEntry>;
+
     /// Перемещает cursor на следующую entry.
     fn advance(&mut self) -> Result<()>;
 
@@ -40,6 +43,9 @@ impl EntryCursor for VecEntryCursor {
         self.entries.get(self.position)
     }
 
+    fn current_mut(&mut self) -> Option<&mut TableEntry> {
+        self.entries.get_mut(self.position)
+    }
     fn advance(&mut self) -> Result<()> {
         if self.current().is_none() {
             return Err(Error::InternalInvariant {

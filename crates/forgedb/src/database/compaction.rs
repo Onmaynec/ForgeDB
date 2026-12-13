@@ -487,19 +487,28 @@ impl StreamingDatabase {
             owner.control.ensure_healthy()?;
             let _maintenance = owner.lock_maintenance()?;
             self.flush_barrier()?;
-            while self.inner.compact_once(start, end, true)? {}
-            self.try_cleanup_retired();
-            Ok(())
+            self.compact_series(start, end, true)
         } else {
             self.inner.flush()?;
-            while self.inner.compact_once(start, end, true)? {}
-            self.try_cleanup_retired();
-            Ok(())
+            self.compact_series(start, end, true)
         }
     }
 
     pub(super) fn compact_if_needed(&self) -> Result<()> {
-        while self.inner.compact_once(None, None, false)? {}
+        self.compact_series(None, None, false)
+    }
+
+    fn compact_series(&self, start: Option<&[u8]>, end: Option<&[u8]>, force: bool) -> Result<()> {
+        // A large flush can trigger thousands of consecutive promotions. Run
+        // the existing pin-aware, journal-verified GC between installations.
+        let mut installed = 0;
+        while self.inner.compact_once(start, end, force)? {
+            installed += 1;
+            if installed == 16 {
+                self.try_cleanup_retired();
+                installed = 0;
+            }
+        }
         self.try_cleanup_retired();
         Ok(())
     }
@@ -662,7 +671,10 @@ fn pick_compaction(
                 version,
                 level,
                 seed.clone(),
-                clear_path,
+                // With no target overlap, automatic promotion to an intermediate
+                // level can retain the original table. Final/manual merges
+                // still rewrite for version and tombstone reclamation.
+                clear_path || (!force && level + 2 < version.level_count()),
                 options.max_compaction_bytes,
                 oldest_snapshot,
             )?;

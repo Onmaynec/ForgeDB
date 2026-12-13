@@ -2,7 +2,7 @@
 
 <img src="assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.10.0 — Ротация журналов и хранение резервных копий** · справочник по библиотеке и CLI.
+**v1.11.0 — Ускорение чтения и групповая запись** · справочник по библиотеке и CLI.
 
 [README проекта](../README.md) · [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases) · [История изменений](../CHANGELOG.md)
 
@@ -14,6 +14,7 @@
 ## Начало работы
 
 - [Первый запуск на Windows и Linux](QUICKSTART.md)
+- [Сайт ForgeDB на GitHub Pages](../site/README.md)
 - [FQL V1: команды, скрипты и консоль](FQL.md)
 - [Настройка движка и лимитов](OPTIONS.md)
 - [Миграция к стабильному API](MIGRATION_TO_V1.md)
@@ -35,6 +36,8 @@
 
 ## Производительность и ресурсы
 
+- [Матрица нагрузок и обнаружение регрессий](BENCHMARK_MATRIX.md)
+- [Результаты измерений v1.11.0](benchmarks/v1.11.0/README.md)
 - [Resource Governor: FD и память](RESOURCE_GOVERNOR.md)
 - [Background Engine: очередь, backpressure и остановка](BACKGROUND_ENGINE.md)
 - [Performance Engine II: группировка WAL и чтение](PERFORMANCE_ENGINE_II.md)
@@ -124,6 +127,7 @@ ADR описывают контекст, решение и последстви�
 
 - [JSON-диагностика doctor](DIAGNOSTICS_JSON.md)
 - [Performance & Scalability — руководство](PERFORMANCE_SCALABILITY.md)
+- [ForgeDB v1.11.0 — Ускорение чтения и групповая запись](releases/V1.11.0.md)
 - [ForgeDB v1.10.0 — Ротация журналов и хранение резервных копий](releases/V1.10.0.md)
 - [ForgeDB v1.9.0 — Восстановление на момент времени](releases/V1.9.0.md)
 - [ForgeDB v1.8.0 — Инкрементальные резервные копии](releases/V1.8.0.md)

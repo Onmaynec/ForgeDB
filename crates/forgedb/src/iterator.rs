@@ -311,13 +311,13 @@ impl DbIterator {
     fn queue_current(&mut self, source_index: usize) -> Result<()> {
         loop {
             let (position, key, priority) = {
-                let source = self
-                    .sources
-                    .get(source_index)
-                    .ok_or(Error::InternalInvariant {
-                        invariant: "I-MERGE-SOURCE-INDEX",
-                        reason: "source index выходит за границы".to_owned(),
-                    })?;
+                let source =
+                    self.sources
+                        .get(source_index)
+                        .ok_or_else(|| Error::InternalInvariant {
+                            invariant: "I-MERGE-SOURCE-INDEX",
+                            reason: "source index выходит за границы".to_owned(),
+                        })?;
                 let Some(entry) = source.cursor.current() else {
                     return Ok(());
                 };
@@ -337,7 +337,9 @@ impl DbIterator {
                 position
             };
             match position {
-                RangePosition::Before => self.advance_source(source_index)?,
+                RangePosition::Before => {
+                    self.advance_source(source_index, key, false)?;
+                }
                 RangePosition::Inside => {
                     self.heap.push(HeapItem {
                         key,
@@ -352,24 +354,19 @@ impl DbIterator {
         }
     }
 
-    fn advance_source(&mut self, source_index: usize) -> Result<()> {
-        let source = self
-            .sources
-            .get_mut(source_index)
-            .ok_or(Error::InternalInvariant {
-                invariant: "I-MERGE-SOURCE-INDEX",
-                reason: "source index выходит за границы".to_owned(),
-            })?;
-        // Проверка порядка требует только internal key. Раньше здесь
-        // клонировали TableEntry целиком, включая потенциально огромный value.
-        let current_key = source
-            .cursor
-            .current()
-            .map(|entry| entry.internal_key.clone())
-            .ok_or(Error::InternalInvariant {
-                invariant: "I-MERGE-SOURCE-POSITION",
-                reason: "advance вызван для завершённого source".to_owned(),
-            })?;
+    fn advance_source(
+        &mut self,
+        source_index: usize,
+        current_key: InternalKey,
+        retain: bool,
+    ) -> Result<Option<TableEntry>> {
+        let source =
+            self.sources
+                .get_mut(source_index)
+                .ok_or_else(|| Error::InternalInvariant {
+                    invariant: "I-MERGE-SOURCE-INDEX",
+                    reason: "source index выходит за границы".to_owned(),
+                })?;
         if source.previous.as_ref().is_some_and(|previous| {
             if self.reverse {
                 previous <= &current_key
@@ -382,29 +379,34 @@ impl DbIterator {
                 "source internal keys не строго возрастают",
             ));
         }
-        source.previous = Some(current_key);
-        source.cursor.advance()
-    }
-
-    fn consume_item(&mut self, item: HeapItem, retain_value: bool) -> Result<Option<TableEntry>> {
-        // В невидимых MVCC версиях и уже скрытых записях не копируем value:
-        // валидируем heap key через ссылку и сразу двигаем cursor дальше.
-        let entry = self
-            .sources
-            .get(item.source_index)
-            .and_then(|source| source.cursor.current())
-            .ok_or(Error::InternalInvariant {
+        let entry = source
+            .cursor
+            .current_mut()
+            .ok_or_else(|| Error::InternalInvariant {
                 invariant: "I-MERGE-SOURCE-POSITION",
-                reason: "heap ссылается на завершённый source".to_owned(),
+                reason: "нет текущей записи".to_owned(),
             })?;
-        if entry.internal_key != item.key {
+        if entry.internal_key != current_key {
             return Err(Error::InternalInvariant {
                 invariant: "I-MERGE-HEAP-KEY",
                 reason: "heap key не совпадает с source cursor".to_owned(),
             });
         }
-        let visible_entry = retain_value.then(|| entry.clone());
-        self.advance_source(item.source_index)?;
+        // Recycle the previous sort key as a placeholder for the exhausted slot.
+        let old = source.previous.replace(current_key);
+        let visible_entry = retain.then(|| TableEntry {
+            internal_key: match old {
+                Some(key) => std::mem::replace(&mut entry.internal_key, key),
+                None => entry.internal_key.clone(),
+            },
+            value: std::mem::take(&mut entry.value),
+        });
+        source.cursor.advance()?;
+        Ok(visible_entry)
+    }
+
+    fn consume_item(&mut self, item: HeapItem, retain_value: bool) -> Result<Option<TableEntry>> {
+        let visible_entry = self.advance_source(item.source_index, item.key, retain_value)?;
         self.queue_current(item.source_index)?;
         Ok(visible_entry)
     }

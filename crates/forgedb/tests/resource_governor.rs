@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -16,11 +17,19 @@ impl Directory {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("forgedb-governor-{}-{stamp}", std::process::id()));
-        fs::create_dir(&path)
-            .map_err(|source| Error::io("test_directory", Some(path.clone()), source))?;
-        Ok(Self(path))
+        static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let id = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "forgedb-governor-{}-{stamp}-{id}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(source) if source.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(source) => return Err(Error::io("test_directory", Some(path), source)),
+            }
+        }
     }
 }
 impl Drop for Directory {

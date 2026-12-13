@@ -136,6 +136,18 @@ impl WalCodec {
         batch: &WriteBatch,
         limits: &Limits,
     ) -> Result<Vec<u8>> {
+        let mut frame = Vec::new();
+        Self::encode_frame_into(sequence_start, batch, limits, &mut frame)?;
+        Ok(frame)
+    }
+
+    /// Encode directly after a reserved header. The output is valid only on success.
+    pub fn encode_frame_into(
+        sequence_start: SequenceNumber,
+        batch: &WriteBatch,
+        limits: &Limits,
+        frame: &mut Vec<u8>,
+    ) -> Result<()> {
         batch.validate_against(limits)?;
         if batch.is_empty() {
             return Err(Error::invalid_argument(
@@ -145,50 +157,19 @@ impl WalCodec {
         }
         sequence_start.inclusive_end(batch.len())?;
 
-        let mut payload = Vec::with_capacity(batch.encoded_size());
-        for operation in batch.operations() {
-            match operation {
-                BatchOperation::Put {
-                    column_family,
-                    key,
-                    value,
-                } => {
-                    payload.push(u8::from(ValueType::Value));
-                    encode_varint32(column_family.get(), &mut payload);
-                    encode_length(key.len(), &mut payload)?;
-                    encode_length(value.len(), &mut payload)?;
-                    payload.extend_from_slice(key);
-                    payload.extend_from_slice(value);
-                }
-                BatchOperation::Delete { column_family, key } => {
-                    payload.push(u8::from(ValueType::Deletion));
-                    encode_varint32(column_family.get(), &mut payload);
-                    encode_length(key.len(), &mut payload)?;
-                    encode_varint32(0, &mut payload);
-                    payload.extend_from_slice(key);
-                }
-            }
-        }
-        if payload.len() != batch.encoded_size() {
-            return Err(Error::InternalInvariant {
-                invariant: "I-WAL-PAYLOAD-SIZE",
-                reason: "расчётный размер WriteBatch не совпал с кодированным payload".to_owned(),
-            });
-        }
-
-        let payload_length = u32::try_from(payload.len()).map_err(|_| Error::ResourceLimit {
-            resource: "wal_payload_length",
-            limit: u64::from(u32::MAX),
-            observed: u64::try_from(payload.len()).unwrap_or(u64::MAX),
-        })?;
-        let total_length_usize =
-            WAL_FRAME_HEADER_SIZE
-                .checked_add(payload.len())
-                .ok_or(Error::ResourceLimit {
-                    resource: "wal_frame_length",
-                    limit: u64::from(u32::MAX),
-                    observed: u64::MAX,
-                })?;
+        let payload_length =
+            u32::try_from(batch.encoded_size()).map_err(|_| Error::ResourceLimit {
+                resource: "wal_payload_length",
+                limit: u64::from(u32::MAX),
+                observed: u64::try_from(batch.encoded_size()).unwrap_or(u64::MAX),
+            })?;
+        let total_length_usize = WAL_FRAME_HEADER_SIZE
+            .checked_add(batch.encoded_size())
+            .ok_or(Error::ResourceLimit {
+                resource: "wal_frame_length",
+                limit: u64::from(u32::MAX),
+                observed: u64::MAX,
+            })?;
         let total_length = u32::try_from(total_length_usize).map_err(|_| Error::ResourceLimit {
             resource: "wal_frame_length",
             limit: u64::from(u32::MAX),
@@ -200,7 +181,39 @@ impl WalCodec {
             observed: u64::try_from(batch.len()).unwrap_or(u64::MAX),
         })?;
 
-        let mut frame = vec![0_u8; WAL_FRAME_HEADER_SIZE];
+        frame.clear();
+        frame.reserve(total_length_usize);
+        frame.resize(WAL_FRAME_HEADER_SIZE, 0);
+        for operation in batch.operations() {
+            match operation {
+                BatchOperation::Put {
+                    column_family,
+                    key,
+                    value,
+                } => {
+                    frame.push(u8::from(ValueType::Value));
+                    encode_varint32(column_family.get(), frame);
+                    encode_length(key.len(), frame)?;
+                    encode_length(value.len(), frame)?;
+                    frame.extend_from_slice(key);
+                    frame.extend_from_slice(value);
+                }
+                BatchOperation::Delete { column_family, key } => {
+                    frame.push(u8::from(ValueType::Deletion));
+                    encode_varint32(column_family.get(), frame);
+                    encode_length(key.len(), frame)?;
+                    encode_varint32(0, frame);
+                    frame.extend_from_slice(key);
+                }
+            }
+        }
+        if frame.len() != total_length_usize {
+            return Err(Error::InternalInvariant {
+                invariant: "I-WAL-PAYLOAD-SIZE",
+                reason: "расчётный размер WriteBatch не совпал с кодированным payload".to_owned(),
+            });
+        }
+
         frame[0..4].copy_from_slice(FRAME_MAGIC);
         frame[4..8].copy_from_slice(&total_length.to_le_bytes());
         frame[12] = WRITE_BATCH_RECORD;
@@ -209,11 +222,10 @@ impl WalCodec {
         frame[16..24].copy_from_slice(&sequence_start.get().to_le_bytes());
         frame[24..28].copy_from_slice(&operation_count.to_le_bytes());
         frame[28..32].copy_from_slice(&payload_length.to_le_bytes());
-        frame.extend_from_slice(&payload);
 
         let checksum = crc32c(&frame[12..]);
         frame[8..12].copy_from_slice(&checksum.to_le_bytes());
-        Ok(frame)
+        Ok(())
     }
 
     /// Проверяет и декодирует ровно один полный кадр WAL V1 без заголовка файла.
@@ -487,6 +499,24 @@ mod tests {
             WalHeader::decode(&future, id, 7),
             Err(Error::UnsupportedFormat { found: 2, .. })
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn reusable_frame_does_not_keep_stale_payload_or_header_bytes() -> Result<()> {
+        let limits = Limits::default();
+        let mut frame = vec![0xff; 70000];
+        for size in [64000, 0, 1, 128, 1024] {
+            let mut batch = WriteBatch::new();
+            batch.put(b"k", vec![2; size])?;
+            batch.delete(b"other")?;
+            WalCodec::encode_frame_into(SequenceNumber::FIRST, &batch, &limits, &mut frame)?;
+            assert_eq!(frame.len(), WAL_FRAME_HEADER_SIZE + batch.encoded_size());
+            assert_eq!(
+                WalCodec::decode_frame(&frame, &limits)?.batch.operations(),
+                batch.operations()
+            );
+        }
         Ok(())
     }
 

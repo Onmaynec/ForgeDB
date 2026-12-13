@@ -1,6 +1,8 @@
 <img src="docs/assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.10.0 — Ротация журналов и хранение резервных копий** · встраиваемый движок хранения данных на Rust.
+**v1.11.0 — Ускорение чтения и групповая запись** · встраиваемый движок хранения данных на Rust.
+
+[Сайт ForgeDB](https://onmaynec.github.io/ForgeDB/) · [Быстрый старт](https://onmaynec.github.io/ForgeDB/#start) · [English](https://onmaynec.github.io/ForgeDB/en/)
 
 ForgeDB — локальное key-value хранилище с собственной LSM-структурой,
 журналом записи и многоверсионным чтением (MVCC). Библиотека не использует
@@ -10,6 +12,20 @@ ForgeDB — локальное key-value хранилище с собствен�
 
 > ForgeDB не является сетевым SQL-сервером. Шифрование, репликация и атомарные
 > транзакции между семействами не реализованы.
+
+## Новое в v1.11.0
+
+В семи парных прогонах на одной базе 100 МБ прямой прогретый проход
+занял 101 мс вместо 249 мс. Это измерение на Linux с конкретным набором
+SST. [Таблицы, сырые результаты и ограничения](docs/benchmarks/v1.11.0/README.md)
+показывают также разницу с RocksDB, redb, Fjall, LevelDB и LMDB.
+
+- [Чтение](docs/READ_PATH.md) с адаптивным предварительным чтением и
+  обработкой значений без копирования из декодированного блока.
+- [Запись](docs/WRITE_PATH.md) с адаптивной группировкой, ограниченной очередью,
+  несколькими неизменяемыми MemTable и проверкой импортируемых SST.
+- [Матрица измерений](docs/BENCHMARK_MATRIX.md) для Linux с HTML-графиками
+  и автоматическим сравнением с тегом v1.10.0.
 
 ## Новое в v1.10.0
 
@@ -160,14 +176,14 @@ fn main() -> forgedb::Result<()> {
 ## Быстрый запуск на Windows
 
 Rust устанавливать не требуется. Скачайте архив
-`forgedb-v1.10.0-windows-x86_64.zip` и соответствующий `.sha256`
-со [страницы релизов](https://github.com/Onmaynec/ForgeDB/releases) после публикации v1.10.0.
+`forgedb-v1.11.0-windows-x86_64.zip` и соответствующий `.sha256`
+со [страницы релизов](https://github.com/Onmaynec/ForgeDB/releases) после публикации v1.11.0.
 До публикации используйте [сборку из исходников](#сборка-и-тестирование).
 После [проверки контрольной суммы](docs/QUICKSTART.md) откройте PowerShell
 в каталоге с архивом:
 
 ```powershell
-Expand-Archive .\forgedb-v1.10.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
+Expand-Archive .\forgedb-v1.11.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
 Set-Location .\forgedb-cli
 .\forgedb.exe put .\data hello world --sync
 .\forgedb.exe get .\data hello
@@ -176,12 +192,12 @@ Set-Location .\forgedb-cli
 
 ## Linux
 
-Скачайте архив `forgedb-v1.10.0-linux-x86_64.tar.gz` и его `.sha256`
+Скачайте архив `forgedb-v1.11.0-linux-x86_64.tar.gz` и его `.sha256`
 из того же релиза. Выполните в каталоге загрузок:
 
 ```sh
-sha256sum -c forgedb-v1.10.0-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.10.0-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.11.0-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.11.0-linux-x86_64.tar.gz
 ./forgedb put ./data hello world --sync
 ./forgedb get ./data hello
 ./forgedb doctor ./data --deep
@@ -200,7 +216,7 @@ tar -xzf forgedb-v1.10.0-linux-x86_64.tar.gz
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.10.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.11.0" }
 ```
 
 ```rust
@@ -278,6 +294,7 @@ forgedb doctor ./restored-data --deep
 
 | Версия | Направление |
 |---|---|
+| [v1.11.0](docs/releases/V1.11.0.md) | Ускорение чтения и групповая запись |
 | [v1.10.0](docs/releases/V1.10.0.md) | Ротация журналов PITR и политики хранения |
 | [v1.9.0](docs/releases/V1.9.0.md) | Архивирование WAL и восстановление на момент времени |
 | [v1.8.0](docs/releases/V1.8.0.md) | Инкрементальные физические копии и восстановление по поколениям |

@@ -1,0 +1,40 @@
+{
+  "protocol": 1,
+  "revision": "v1.10.0-dirty",
+  "host": {
+    "cpu": "AMD EPYC 9V45 96-Core Processor",
+    "cpus": 9,
+    "kernel": "6.18.64",
+    "filesystem": "ext2/ext3"
+  },
+  "plan": {
+    "engines": [
+      "forge-pipeline"
+    ],
+    "cases": [
+      "B"
+    ],
+    "mb": [
+      100
+    ],
+    "threads": [
+      16
+    ],
+    "cache": [
+      "warm"
+    ],
+    "ops": 2000,
+    "seconds": 180,
+    "trials": 1
+  },
+  "complete": true,
+  "binaries": {
+    "forge-pipeline": "f8afa33290498bfdbe04513cdb3b9971e2731462ef54c8f80a0fd9fbd68b1421"
+  },
+  "versions": {},
+  "engine_build": "ForgeDB 1.11.0 development, base 9890159",
+  "results": [
+    {"engine":"forge-pipeline","rows":97657,"case":"load","threads":1,"cache":"new","operations":191,"seconds":0,"ops":191,"ns":595710427,"p50_ns":1327103,"p95_ns":15466495,"p99_ns":17039359,"p999_ns":18087935,"read_rows":0,"write_rows":97657,"read_bytes":0,"write_bytes":287391744,"rchar":254792087,"wchar":285906930,"peak_kib":13740,"cpu_pct":80.58,"ops_s":320.626,"disk_bytes":101384192,"space_amp":1.0138,"read_amp":null,"write_amp":2.8739,"trial":1},
+    {"engine":"forge-pipeline","rows":97657,"case":"B","threads":16,"cache":"warm","operations":2000,"seconds":180,"ops":5234461,"ns":180004510761,"p50_ns":30207,"p95_ns":2752511,"p99_ns":6029311,"p999_ns":23592959,"read_rows":4972819,"write_rows":261642,"read_bytes":425984,"write_bytes":3863310336,"rchar":74333713659,"wchar":3078997361,"peak_kib":68140,"cpu_pct":107.47,"ops_s":29079.61,"disk_bytes":108351488,"space_amp":1.0835,"read_amp":0.0001,"write_amp":14.4196,"trial":1}
+  ]
+}

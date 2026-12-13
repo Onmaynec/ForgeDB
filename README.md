@@ -10,11 +10,23 @@ An open-source embedded key-value storage engine built from scratch in Rust. For
 
 [Quickstart](#quickstart) · [Rust API](#rust-api) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Русская версия](README.ru.md)
 
-**v1.10.0 — Journal Rotation and Backup Retention**
+**v1.11.0 — Read Acceleration and Grouped Writes (main branch)** · Latest published release: v1.10.0
+
+[Project website](https://onmaynec.github.io/ForgeDB/) · [Quickstart on the website](https://onmaynec.github.io/ForgeDB/en/#start)
 
 ## Why ForgeDB?
 
 ForgeDB prioritizes correctness, crash recovery, explicit resource limits and documented on-disk compatibility over premature optimization. It is intended for local applications, embedded storage and developers interested in database internals. It is not a networked SQL server.
+
+## What's new in v1.11.0
+
+In seven paired Linux benchmark runs on a 100 MB database, the median full warm forward scan fell from 249 ms to 101 ms versus v1.10.0. Results depend on hardware and SST layout. [Measurements, raw data and limitations](docs/benchmarks/v1.11.0/README.md) include comparisons with RocksDB, redb, Fjall, LevelDB and LMDB.
+
+- [Read path](docs/READ_PATH.md): positional Windows SST reads, adaptive prefetch and processing values directly in decoded blocks.
+- [Write path](docs/WRITE_PATH.md): adaptive group commit, bounded queue, multiple immutable memtables and validated SST import.
+- [Benchmark matrix](docs/BENCHMARK_MATRIX.md): Linux profiles, HTML charts and automated comparison against v1.10.0.
+
+[Version 1.11.0 release notes](docs/releases/V1.11.0.md).
 
 ## Capabilities
 
@@ -31,7 +43,7 @@ ForgeDB prioritizes correctness, crash recovery, explicit resource limits and do
 
 ## Quickstart
 
-Download the appropriate binary and matching SHA-256 file from [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.10.0). Rust is not required for prebuilt binaries. Use new directories for these examples.
+For the last verified published release (v1.10.0), download the appropriate binary and matching SHA-256 file from [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.10.0). Rust is not required for prebuilt binaries. Use new directories for these examples.
 
 ### Windows (PowerShell)
 
@@ -59,7 +71,7 @@ These commands create a database, write hello=world and verify it. get, scan and
 
 ## Rust API
 
-Minimum supported Rust: **1.89** (edition 2024). Pin the published Git tag:
+Minimum supported Rust: **1.89** (edition 2024). Pin a published Git tag (v1.10.0 shown; check GitHub Releases for newer published versions):
 
 ```toml
 [dependencies]
@@ -162,7 +174,7 @@ Pruning keeps at least seven recent segments if available. Deletion requires --a
 
 ## Performance and compatibility
 
-Group commit combines overlapping Sync writes into one WAL V1 frame; each participant is acknowledged only after sync and publication. Transactions and NoSync/DisableWal use separate paths. Parallel SST reads, segmented cache, B-tree seek, unique-key Bloom construction and bounded prefetch improve reads without altering disk formats. Bulk load is atomic per chunk, not across the whole input. Windows reads from the same SST currently serialize on a file-position lock.
+Group commit combines overlapping Sync writes into one WAL V1 frame; each participant is acknowledged only after sync and publication. Transactions and NoSync/DisableWal use separate paths. Parallel SST reads, segmented cache, B-tree seek, unique-key Bloom construction and bounded prefetch improve reads without altering disk formats. Bulk load is atomic per chunk, not across the whole input. In v1.4.0, Windows reads from the same SST serialized on a file-position lock; v1.11.0 introduces positional reads.
 
 In the recorded v1.4.0 benchmark on one Linux system (two trials, 2026-11-29), four concurrent Sync writers with group commit achieved about 2.51× throughput and four readers after compaction without grouping about 4.61× versus v1.3.0. These are limited measurements, not universal guarantees or evidence of superiority over other engines.
 
@@ -215,6 +227,7 @@ English is the primary language for new contributions. Existing technical docume
 
 | Version | Focus |
 |---|---|
+| [1.11.0](docs/releases/V1.11.0.md) | Read acceleration and grouped writes |
 | [1.10.0](docs/releases/V1.10.0.md) | PITR rotation and retention |
 | [1.9.0](docs/releases/V1.9.0.md) | Point-in-time recovery |
 | [1.8.0](docs/releases/V1.8.0.md) | Incremental physical backups |
