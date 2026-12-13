@@ -54,7 +54,7 @@ header {
   align-items: center;
 }
 .top { justify-content: space-between; height: calc(var(--header) - 1px); gap: 20px }
-.brand { font-size: 24px; font-weight: 700; letter-spacing: -.055em; gap: 8px; line-height: 1 }
+.brand { font-size: 24px; font-weight: 700; letter-spacing: -.04em; gap: 8px; line-height: 1 }
 .brand img { width: 43px; height: auto }
 .nav { height: 100%; gap: clamp(18px, 2.45vw, 40px); font-size: 14px; color: #b5b7c1; letter-spacing: -.015em }
 .nav a { display: grid; align-items: center; position: relative; height: 100% }
@@ -147,11 +147,11 @@ summary::-webkit-details-marker { display: none }
 h1 {
   font-size: clamp(84px, 8.52vw, 125px);
   line-height: 1.06;
-  letter-spacing: -.076em;
-  margin: 21px 0 23px -.051em;
+  letter-spacing: -.051em;
+  margin: 21px 0 26px -.051em;
   font-weight: 700;
 }
-h1 .accent { letter-spacing: -.07em }
+h1 .accent { letter-spacing: -.055em }
 p { color: var(--text); letter-spacing: -.016em }
 .pitch p {
   font-size: clamp(18px, 1.51vw, 22px);
@@ -184,13 +184,20 @@ p { color: var(--text); letter-spacing: -.016em }
   transform: translate(-50%,-50%);
   mask-image: radial-gradient(ellipse closest-side, #000 45%, #0009 73%, transparent 100%);
 }
+@media (min-width: 721px) {
+  .board {
+    mask-image: radial-gradient(ellipse closest-side, #000 45%, #0009 73%, transparent 100%),
+                linear-gradient(to right, transparent 12%, #000 26%);
+    mask-composite: intersect;
+  }
+}
 .pulse { stroke-dasharray: 6 94; animation: flow 5s infinite linear }
 @keyframes flow { to { stroke-dashoffset: -100 } }
 
 .section { padding-block: clamp(60px, 6vw, 94px); border-top: 1px solid var(--line) }
 #start { background: #0c0d10; padding-block: clamp(50px, 5vw, 76px) }
 .split { display: grid; grid-template-columns: minmax(0, .8fr) minmax(0, 1.2fr); gap: clamp(44px, 6vw, 92px); align-items: start }
-h2 { font-size: clamp(34px, 3.2vw, 48px); line-height: 1.16; letter-spacing: -.052em }
+h2 { font-size: clamp(34px, 3.2vw, 48px); line-height: 1.16; letter-spacing: -.039em }
 h3 { font-size: 23px; line-height: 1.28; letter-spacing: -.036em }
 .cursor { color: var(--orange); margin-left: .04em }
 .intro { padding-top: 9px }
@@ -377,6 +384,10 @@ footer .brand img { width: 34px }
   .bar { height: 52px; padding-inline: 14px 8px }
   .tabs { gap: 4.8vw }
   .tabs button svg { display: none }
+  .lab pre, .steps pre { white-space: pre-wrap; overflow-wrap: anywhere }
+  pre code { white-space: normal }
+  .line { white-space: pre-wrap; display: block; min-height: 1lh; padding-left: 2.35em; text-indent: -2.35em }
+  .line::before { text-indent: 0 }
   .guides { grid-template-columns: 1fr }
   .guides a { padding-block: 13px }
   footer .wrap { gap: 16px; justify-content: center }

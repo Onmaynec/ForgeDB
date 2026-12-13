@@ -41,7 +41,7 @@ const sections = all('main section')
 const links = all('.nav a')
 let current
 function markSection() {
-  const bottom = window.scrollY + innerHeight >= document.documentElement.scrollHeight - 2
+  const bottom = window.scrollY > 0 && window.scrollY + innerHeight >= document.documentElement.scrollHeight - 2
   const active = bottom ? sections.at(-1) : sections.filter(section =>
     section.getBoundingClientRect().top <= Math.max(100, innerHeight * .26)).at(-1)
   if (!active || active === current) return
@@ -55,7 +55,7 @@ window.addEventListener('scroll', markSection, {passive:true})
 window.addEventListener('resize', markSection)
 markSection()
 for (const link of all('.locale a')) {
-  link.addEventListener('click', () => { link.hash = current?.id === 'overview' ? '' : current.id })
+  link.addEventListener('click', () => { link.hash = !current || current.id === 'overview' ? '' : current.id })
 }
 
 function choose(id) {
@@ -67,7 +67,13 @@ function choose(id) {
   }
 }
 for (const button of all('[data-example]')) {
-  button.addEventListener('click', () => choose(button.dataset.example))
+  button.addEventListener('click', () => {
+    choose(button.dataset.example)
+    const start = select('#start')
+    if (matchMedia('(max-width: 860px)').matches && start.getBoundingClientRect().top < 0) {
+      start.scrollIntoView()
+    }
+  })
 }
 choose('rust')
 

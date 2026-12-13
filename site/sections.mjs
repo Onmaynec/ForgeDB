@@ -70,7 +70,7 @@ export function architecture(t) {
               <button data-point="${i}" aria-pressed="${i===1}"><span>0${i}</span>${state}</button>`).join('')}
           </div>
           <div class="bar"><span>CLI</span>${copy(t)}</div>
-          <pre tabindex="0" aria-label="PITR"><code>${highlight(recovery(1)).replace('class="num">1<', 'class="num" data-recovery-point>1<')}</code></pre>
+          <pre tabindex="0" aria-label="PITR"><code>${highlight(recovery(1), true)}</code></pre>
           <div class="result" aria-live="polite">${icon('terminal',18)}order <span>→</span>
             <strong data-null="${t('ключ отсутствует','key missing')}">paid</strong></div>
         </div>

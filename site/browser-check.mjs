@@ -73,8 +73,8 @@ for (const lang of ['ru','en']) {
       console.log(lang, width, result)
       if (result !== 'pass') throw Error(`${lang} ${width}px failed: ${result}`)
     }
-    for (const width of [390,1440]) {
-      chrome(folder + 'index.html', width, width === 390 ? 1180 : 1120, `${previews}/${lang}-${width}.png`)
+    for (const width of [390,768,1440]) {
+      chrome(folder + 'index.html', width, width === 390 ? 4900 : 3650, `${previews}/${lang}-${width}.png`)
     }
     if (lang === 'en') {
       const card = '<style>header,.release,.actions,.section,footer{display:none}.hero{height:630px}h1{font-size:106px}</style>'

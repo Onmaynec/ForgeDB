@@ -17,19 +17,27 @@ permissions:
 
 jobs:
   build:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       (github.event.workflow_run.event == 'workflow_dispatch' ||
+        contains(github.event.workflow_run.head_commit.message, 'release: v')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Определить опубликованный стабильный релиз
+        id: version
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag=$(gh release view --json tagName --jq .tagName)
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "FORGEDB_RELEASE=$tag" >> "$GITHUB_ENV"
       - name: Собрать сайт и проверить ссылки
         run: |
@@ -48,7 +56,7 @@ jobs:
           path: |
             site/previews
             site/dist/assets/social.png
-      - name: Проверить примеры с опубликованными Rust API и CLI
+      - name: Скачать и проверить архив Linux
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -63,14 +71,39 @@ jobs:
             ./forgedb get ./data hello | grep -Fx world
             ./forgedb doctor ./data --deep
           )
-          PATH="$RUNNER_TEMP/cli:$PATH" node site/test-examples.mjs
+      - name: Проверить Rust API, FQL и PITR
+        run: PATH="$RUNNER_TEMP/cli:$PATH" node site/test-examples.mjs
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         with:
           path: site/dist
 
-  deploy:
+  windows:
     needs: build
+    runs-on: windows-latest
+    timeout-minutes: 5
+    env:
+      FORGEDB_RELEASE: ${{ needs.build.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Скачать архив Windows и контрольную сумму
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $archive = "forgedb-$env:FORGEDB_RELEASE-windows-x86_64.zip"
+          gh release download $env:FORGEDB_RELEASE --dir "$env:RUNNER_TEMP" -p $archive -p "$archive.sha256"
+      - name: Запустить пример PowerShell с сайта
+        run: |
+          node --input-type=module -e "import {examples} from './site/examples.mjs'; console.log(examples(ru => ru).find(s => s.id === 'windows').code)" > "$env:RUNNER_TEMP/example.ps1"
+          if ($LASTEXITCODE) { throw 'Cannot generate example' }
+          Set-Location "$env:RUNNER_TEMP"
+          $result = & ./example.ps1
+          if ($LASTEXITCODE -or $result -notcontains 'world') { throw 'Invalid result' }
+
+  deploy:
+    needs: [build, windows]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:

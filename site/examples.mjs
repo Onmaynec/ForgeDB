@@ -17,10 +17,10 @@ export function examples(t) {
   return [
     {
       id: 'rust', name: 'Rust', icon: 'rust',
-      intro: t('Откройте каталог своего Rust-проекта и добавьте ForgeDB из Git.',
+      intro: t('В каталоге Rust-проекта подключите ForgeDB из Git.',
                'Open your Rust project and add ForgeDB from Git.'),
       install: `cargo add forgedb --git ${repo}.git --tag ${version}`,
-      note: t('Подставьте пример в <code>src/main.rs</code> и выполните <code>cargo run</code>. Пакет <code>forgedb</code> на crates.io принадлежит другому проекту.',
+      note: t('Вставьте пример в <code>src/main.rs</code> и выполните <code>cargo run</code>. Пакет <code>forgedb</code> на crates.io принадлежит другому проекту.',
               'Use this example in <code>src/main.rs</code> and run <code>cargo run</code>. The <code>forgedb</code> package on crates.io is a different project.'),
       code: `use forgedb::{Database, Options, Result, WriteOptions};
 
@@ -94,8 +94,8 @@ function escape(text) {
 }
 
 // Only tokenize the small, fixed examples at build time.
-export function highlight(code) {
-  const token = /b?"[^"]*"|'[^']*'|\b(?:use|fn|let|if|throw|else|BEGIN|PUT|GET|COMMIT|SCAN|LIMIT|FROM|TO|EXIT)\b|\b[A-Z]\w+|\b\w+(?=!?\()|--?[\w-]+|\$\w+|\b\d+\b/g
+export function highlight(code, markPoint = false) {
+  const token = /b?"[^"]*"|'[^']*'|\b(?:use|fn|let|if|throw|else|BEGIN|PUT|GET|COMMIT|SCAN|LIMIT|FROM|TO|EXIT)\b|\b[A-Z]\w+|\b\w+(?=!?\()|(?<!\w)--?[\w-]+|\$\w+|\b\d+\b/g
   return code.split('\n').map(line => {
     let html = '', last = 0
     for (const match of line.matchAll(token)) {
@@ -103,7 +103,8 @@ export function highlight(code) {
       html += escape(line.slice(last, match.index))
       const cls = /["']/.test(word) ? 'str' : /^(use|fn|let|if|throw|else|[A-Z]+)$/.test(word)
         ? 'kw' : /^[A-Z$]/.test(word) ? 'type' : /^[0-9-]/.test(word) ? 'num' : 'fn'
-      html += `<span class="${cls}">${escape(word)}</span>`
+      const point = markPoint && line.slice(0, match.index).endsWith('--point ')
+      html += `<span class="${cls}"${point ? ' data-recovery-point' : ''}>${escape(word)}</span>`
       last = match.index + word.length
     }
     return `<span class="line">${html}${escape(line.slice(last))}</span>`
