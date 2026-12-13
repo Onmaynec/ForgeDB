@@ -1,0 +1,88 @@
+name: ForgeDB Pages
+
+on:
+  pull_request:
+    paths: ['site/**', '.github/workflows/pages.yml']
+  push:
+    branches: [main]
+    paths: ['site/**', '.github/workflows/pages.yml']
+  workflow_run:
+    workflows: ['ForgeDB Stable Release']
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Определить опубликованный стабильный релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release view --json tagName --jq .tagName)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "FORGEDB_RELEASE=$tag" >> "$GITHUB_ENV"
+      - name: Собрать сайт и проверить ссылки
+        run: |
+          node site/build.mjs
+          node site/check.mjs
+          node --check site/assets/app.js
+          python3 scripts/check_workflow_pins.py
+      - name: Проверить интерфейс и собрать превью
+        run: node site/browser-check.mjs
+      - name: Снимки для ревью
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: site-previews
+          retention-days: 7
+          path: |
+            site/previews
+            site/dist/assets/social.png
+      - name: Проверить примеры с опубликованными Rust API и CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/cli"
+          archive="forgedb-$FORGEDB_RELEASE-linux-x86_64.tar.gz"
+          gh release download "$FORGEDB_RELEASE" --dir "$RUNNER_TEMP/cli" -p "$archive" -p "$archive.sha256"
+          (
+            cd "$RUNNER_TEMP/cli"
+            sha256sum -c "$archive.sha256"
+            tar -xzf "$archive"
+            ./forgedb put ./data hello world --sync
+            ./forgedb get ./data hello | grep -Fx world
+            ./forgedb doctor ./data --deep
+          )
+          PATH="$RUNNER_TEMP/cli:$PATH" node site/test-examples.mjs
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        with:
+          path: site/dist
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Публикация сайта
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

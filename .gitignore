@@ -9,3 +9,5 @@ __pycache__/
 *.pyc
 
 /scripts/benchmarks/engines/target/
+/site/dist/
+/site/previews/
