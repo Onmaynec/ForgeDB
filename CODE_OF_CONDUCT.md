@@ -1,20 +1,9 @@
-# Кодекс поведения
+# Code of Conduct
 
-Участники ForgeDB должны общаться уважительно, конкретно и конструктивно. Обсуждайте технические решения,
-инварианты, воспроизводимые факты и доказательства, а не личные качества людей.
+ForgeDB participants must communicate respectfully, specifically and constructively. Discuss technical decisions, invariants, reproducible facts and evidence rather than personal qualities.
 
-Недопустимы:
+Harassment, insults, threats, discrimination, disclosure of private information, deliberate disruption of technical discussions, pressure over architectural disagreements, and public disclosure of unpatched vulnerability details are unacceptable.
 
-- оскорбления, травля и угрозы;
-- дискриминация;
-- публикация чужой приватной информации;
-- намеренное срывание технических обсуждений;
-- давление на участников из-за несогласия с архитектурным решением;
-- публичное раскрытие деталей неисправленной уязвимости.
+Criticism of code is welcome and necessary, but it should explain risks and propose a verifiable path to improvement. Maintainers may edit or remove material, close discussions or restrict participation when these rules are violated.
 
-Критика кода допустима и необходима, но должна объяснять риск и предлагать проверяемый путь улучшения.
-Maintainers могут редактировать или удалять материалы, закрывать обсуждения и ограничивать участие при нарушении
-этих правил.
-
-Сообщить о проблеме поведения можно приватно maintainer проекта. Отчёт должен содержать ссылки, даты и достаточный
-контекст для объективного рассмотрения.
+Report conduct concerns privately to a project maintainer. Include links, dates and sufficient context for an objective review.

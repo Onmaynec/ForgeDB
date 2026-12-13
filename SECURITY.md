@@ -1,76 +1,48 @@
-# Политика безопасности
+# Security Policy
 
-ForgeDB 1.x — стабильный локальный embedded KV engine для доверенной среды Windows/Linux. Он не рассчитан на недоверенную файловую систему, злоумышленного администратора или критичную инфраструктуру без независимого backup/monitoring и тестов восстановления приложения. Стабильный статус не означает наличие encryption, ACL или отказоустойчивого кластера.
+ForgeDB 1.x is a stable local embedded KV engine for trusted Windows/Linux environments. It is not designed for an untrusted filesystem, malicious administrator, or critical infrastructure without independent backups, monitoring and application-level recovery tests. Stable status does not imply encryption, ACLs or a fault-tolerant cluster.
 
-## Сообщение об уязвимости
+## Reporting vulnerabilities
 
-Используйте приватное сообщение об уязвимости GitHub для этого репозитория. Не публикуйте exploit details
-в открытом issue до того, как maintainers смогут исследовать проблему и подготовить исправление.
+Use private GitHub vulnerability reporting for this repository. Do not publish exploit details in public issues before maintainers can investigate and prepare a fix.
 
-В отчёте желательно указать:
+Include the affected version and commit, OS and filesystem, minimal reproducer, confidentiality/integrity/availability impact, whether malformed persisted files or local access are required, and potential recovery/durability impact.
 
-- затронутую версию и commit;
-- операционную систему и файловую систему;
-- минимальный reproducer;
-- влияние на confidentiality, integrity или availability;
-- необходимость malformed persisted-файла или локального доступа;
-- возможное влияние на recovery и durability.
+## Current threat model
 
-## Текущая модель угроз
+ForgeDB treats paths and configuration; keys, values and batch contents; IDENTITY, internal keys and WAL bytes; lengths, counters, sequence numbers and version fields; and physically truncated or intentionally corrupted files as untrusted.
 
-ForgeDB считает недоверенными:
+Parsers use checked arithmetic, exact layout boundaries and configured allocation limits. Unknown versions, nonzero reserved fields and checksum mismatches are rejected.
 
-- пути и конфигурацию;
-- ключи, значения и batch contents;
-- `IDENTITY`, internal keys и WAL bytes;
-- длины, счётчики, sequence numbers и version fields;
-- физически усечённые или намеренно повреждённые файлы.
+## Corruption and lifecycle controls (including v1.0.0)
 
-Parsers используют checked arithmetic, точные границы layout и настроенные allocation limits. Неизвестные версии,
-ненулевые reserved fields и checksum mismatch отклоняются.
+- Exclusive process-level lock and database identity in the WAL.
+- CRC32C for headers and full frames; bounded varint and length fields.
+- Consistent sequence ranges and full batch decoding before application.
+- No resynchronization after mid-file corruption; trailing partial frames are safe only at EOF.
+- SSTable V1 checksum, structural and boundary checks.
+- MANIFEST V1/V2 and safe version installation through CURRENT.
+- Snapshot-aware recovery after WAL rotation, flush and compaction.
+- Protection against partial WriteBatch recovery.
+- WAL/MANIFEST synchronization before close() succeeds, with retry on failure.
+- Reference-aware removal of proven obsolete SSTables only, without deleting unverified orphan files.
 
-## Контроль повреждений и жизненного цикла (включая v1.0.0)
+## Non-goals
 
-- exclusive process-level lock;
-- database identity в WAL;
-- CRC32C заголовка и полных кадров;
-- bounded varint и length fields;
-- непротиворечивый sequence range;
-- полное декодирование batch до применения;
-- запрет resynchronization после mid-file corruption;
-- безопасный trailing partial frame только в конце файла;
-- контроль checksums, структуры и границ SSTable V1;
-- MANIFEST V1/V2 и безопасная установка версии через CURRENT;
-- snapshot-aware recovery после WAL rotation, flush и compaction;
-- защита от частичного `WriteBatch` при recovery;
-- синхронизация WAL/MANIFEST до завершения `close()` с возможностью retry при ошибке;
-- reference-aware удаление только доказанно устаревших SSTable, без удаления непроверенных orphan-файлов.
+ForgeDB does not currently provide encryption at rest, authentication or authorization, tamper-proof storage, secure deletion, protection from administrators or processes with write access to database files, cryptographic WAL integrity, protection from rolling back an old directory copy, or a network security boundary.
 
-## Что не предоставляется
+CRC32C detects accidental corruption; it does not protect against an active attacker.
 
-ForgeDB пока не предоставляет:
+## Stable v1.0.0: export, verification and supply chain
 
-- encryption at rest;
-- authentication или authorization;
-- tamper-proof storage;
-- secure deletion;
-- защиту от администратора или процесса с правом изменять файлы базы;
-- криптографическую целостность WAL;
-- защиту от rollback старой копии каталога;
-- сетевой security boundary.
+LOGICAL_ARCHIVE V1 uses CRC32C, strict version/length/EOF checks, increasing-key validation and staged restore into a new directory. CRC32C is not a signature or encryption. Store and transfer archives over trusted channels and encrypt externally if necessary. At v1.0.0, named families were exported through independent MVCC snapshots without a common atomic time boundary; see [consistent backup](docs/CONSISTENT_BACKUP.md) for subsequent changes.
 
-CRC32C предназначен для обнаружения случайного повреждения, а не для защиты от активного атакующего.
+doctor --deep and CLI get/scan must not modify the database; corrupted or unknown versions return errors. The stable v1.0.0 release builds from an annotated tag on Windows/Linux, runs end-to-end smoke checks and verifies SHA-256 assets before stable publication. SHA-256 detects accidental modification of downloaded files but does not replace a trusted release provenance chain.
 
-## Stable v1.0.0: экспорт, проверка и supply chain
+See [GA readiness](docs/GA_READINESS.md), issues #31 and #35 for unsupported boundaries.
 
-Новый LOGICAL_ARCHIVE V1 использует CRC32C, strict version/length/EOF checks, проверку возрастающих ключей и staging restore в новый каталог. **CRC32C не является подписью или шифрованием**: архив нужно хранить и передавать через доверенные каналы и при необходимости шифровать внешними средствами. Данные нескольких named families экспортируются через независимые MVCC snapshots, без общей atomic time boundary.
-
-Команда `doctor --deep` и CLI `get/scan` не должны изменять базу; на повреждения и незнакомые версии возвращаются ошибки. GitHub stable release v1.0.0 собирается из аннотированного tag на Windows/Linux, выполняет end-to-end smoke и проверяет SHA-256 вложений до публикации как Stable. SHA-256 помогает выявлять случайное изменение скачанного файла, но не заменяет доверенную цепочку получения релиза.
-
-Список не реализованных границ: [GA_READINESS.md](docs/GA_READINESS.md), issues #31 и #35.
-
-Подробнее: [гарантии записи](docs/DURABILITY.md) · [восстановление](docs/RECOVERY.md) · [документация](docs/README.md).
+[Durability](docs/DURABILITY.md) · [Recovery](docs/RECOVERY.md) · [Documentation](docs/README.md)
 
 ## v1.6.0
 
-Внешние Actions закреплены по полным commit SHA; CI проверяет pinning. Общий SST codec проверяет restart boundaries и varint overflow; index count проверяется до allocation. Неподписанные SHA-256 assets не являются криптографическим доказательством происхождения. SBOM, signature, воспроизводимые builds и дополнительные проверки symlink/hard-link гонок остаются отдельной задачей.
+External Actions are pinned to full commit SHAs; CI checks pinning. The common SST codec checks restart boundaries and varint overflow; index counts are checked before allocation. Unsigned SHA-256 assets are not cryptographic proof of origin. SBOMs, signatures, reproducible builds and additional symlink/hard-link race checks remain separate work.

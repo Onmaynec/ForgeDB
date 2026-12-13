@@ -1,36 +1,23 @@
-# ForgeDB v1.11.0 — Ускорение чтения и групповая запись
+# ForgeDB v1.11.0 — Read Acceleration and Grouped Writes
 
-На стенде Linux в семи парных испытаниях базы 100 МБ медиана полного
-прогретого прохода снизилась с 249 до 101 мс относительно v1.10.0.
-На другом оборудовании и при другой разбивке на SST результат может отличаться.
+In seven paired tests on a 100 MB database on a Linux test system, the median full warm scan decreased from 249 ms to 101 ms compared with v1.10.0. Results may differ on other hardware or with a different SST layout.
 
-## Чтение
+## Reads
 
-- Позиционные обращения к общему SST-дескриптору на Windows, независимые
-  смещения и проверка параллельного чтения одного файла.
-- Адаптивное чтение смежных блоков в обоих направлениях, CRC32C по восемь
-  байт, меньше копий в итераторе и MultiGet, ускорение повторных попаданий в LRU.
-- Новый метод Rust `Database::with_value` позволяет обработать значение прямо
-  в декодированном SST-блоке. Для данных в MemTable используется копия.
+- Positional reads on shared SST handles on Windows, independent offsets and tests for concurrent reads of the same file.
+- Adaptive adjacent-block reads in both directions, eight-byte CRC32C processing, fewer copies in iterators and MultiGet, and faster repeated LRU hits.
+- The new Rust method `Database::with_value` processes a value directly in a decoded SST block. Values in MemTable use a copy.
 
-## Запись
+## Writes
 
-- Опциональный `with_write_pipeline` расширяет Group Commit. Настраиваются
-  границы очереди, реакция на перегрузку и количество замороженных MemTable
-  в рамках бюджета одного WAL.
-- WAL кодируется в переиспользуемый буфер. У транзакций сокращена работа
-  под блокировкой. Добавлены `bulk_load_owned` и `import_sorted_sst`.
-  Импорт назначает локальные sequence и подтверждает отдельные пакеты.
-- Длинная серия компакций периодически освобождает устаревшие файлы.
-  Непересекающиеся таблицы при автоматическом продвижении между
-  промежуточными уровнями могут сохранять физический SST.
+- Optional `with_write_pipeline` extends Group Commit. Configure queue bounds, overload behavior and the number of frozen MemTables within a single WAL budget.
+- WAL encoding reuses a buffer. Transactions do less work under the lock. Added `bulk_load_owned` and `import_sorted_sst`. Imports assign local sequence numbers and acknowledge individual batches.
+- Long compaction sequences periodically retire obsolete files. Non-overlapping tables promoted automatically between intermediate levels may retain their physical SST.
 
-## Совместимость и измерения
+## Compatibility and measurements
 
-Форматы рабочей базы, WAL, SST и PITR V1/V2 сохранены. Миграция не нужна.
-Синхронная запись подтверждается только после успешной синхронизации WAL.
-Для обычного открытия новые режимы группировки и заморозки не включаются.
+Live database, WAL, SST and PITR V1/V2 formats are unchanged. No migration is required. Synchronous writes are acknowledged only after successful WAL synchronization. The new grouping and freezing modes remain disabled for ordinary opens.
 
-- [Методика, команды и профили GitHub Actions](docs/BENCHMARK_MATRIX.md)
-- [Фактические результаты, ограничения и исходные данные](docs/benchmarks/v1.11.0/README.md)
-- [Настройка записи и импорта](docs/WRITE_PATH.md)
+- [Methodology, commands and GitHub Actions profiles](docs/BENCHMARK_MATRIX.md)
+- [Measured results, limitations and raw data](docs/benchmarks/v1.11.0/README.md)
+- [Write and import configuration](docs/WRITE_PATH.md)
