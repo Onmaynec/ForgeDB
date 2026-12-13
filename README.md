@@ -2,6 +2,8 @@
 
 **v1.10.0 — Ротация журналов и хранение резервных копий** · встраиваемый движок хранения данных на Rust.
 
+[Сайт ForgeDB](https://onmaynec.github.io/ForgeDB/) · [Быстрый старт](https://onmaynec.github.io/ForgeDB/#start) · [English](https://onmaynec.github.io/ForgeDB/en/)
+
 ForgeDB — локальное key-value хранилище с собственной LSM-структурой,
 журналом записи и многоверсионным чтением (MVCC). Библиотека не использует
 готовые storage backends; основной Cargo workspace не имеет сторонних
