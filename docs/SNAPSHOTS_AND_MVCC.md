@@ -4,6 +4,21 @@
 
 > Исторический контракт v0.3. Современный согласованный снимок семей см. в [Consistent Backup & Recovery](CONSISTENT_BACKUP.md).
 
+Run the [snapshot example](../crates/forgedb/examples/snapshot_reads.rs) from the repository root:
+
+```sh
+cargo run --locked -p forgedb --example snapshot_reads
+```
+
+Expected output:
+
+```text
+snapshot: pending
+latest: paid
+```
+
+The example uses a temporary database and releases its snapshot before closing.
+
 ## Модель sequence
 
 Каждая операция `WriteBatch` получает непрерывный диапазон глобальных ненулевых sequence numbers. Более новый sequence всегда логически новее более старого.
