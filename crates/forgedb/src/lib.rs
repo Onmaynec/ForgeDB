@@ -44,13 +44,13 @@ pub use column_families::{
 };
 pub use database::{
     BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,
-    MaintenanceStats, StreamingDatabase as Database,
+    MaintenanceStats, StreamingDatabase as Database, WritePipelineOptions,
 };
 pub use forgedb_core::{
     BatchOperation, ColumnFamilyId, DatabaseId, Error, InternalKey, InternalKeyCodec,
     InternalKeyComparator, Limits, Result, SequenceNumber, ValueType, WriteBatch,
 };
-pub use forgedb_sstable::{CacheStats, TableCompression, TableHandleStats};
+pub use forgedb_sstable::{CacheStats, TableCompression, TableHandleStats, TableMeta};
 pub use incremental::pitr::retention::{
     PitrPrunePlan, PitrRetention, PitrSegment, PitrSegments, apply_pitr_prune, list_pitr_segments,
     plan_pitr_prune,

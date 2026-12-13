@@ -257,6 +257,25 @@ impl TableMeta {
     }
 }
 
+/// A short-lived pin of one decoded block. No cache mutex is held.
+#[doc(hidden)]
+pub enum PinnedLookup {
+    Missing,
+    Tombstone,
+    Value(PinnedValue),
+}
+
+#[doc(hidden)]
+pub struct PinnedValue {
+    block: std::sync::Arc<Vec<TableEntry>>,
+    slot: usize,
+}
+impl AsRef<[u8]> for PinnedValue {
+    fn as_ref(&self) -> &[u8] {
+        &self.block[self.slot].value
+    }
+}
+
 /// Результат point lookup внутри одного SSTable.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TableLookup {
@@ -373,6 +392,7 @@ impl std::fmt::Debug for TableReader {
 
 /// Validated range of one encoded data block. Internal engine integration.
 #[doc(hidden)]
+#[derive(Debug)]
 pub struct ScanBlock {
     pub separator: InternalKey,
     pub offset: u64,
@@ -636,31 +656,49 @@ impl TableReader {
         cache: &BlockCache,
         fill_cache: bool,
     ) -> Result<TableLookup> {
+        Ok(match self.pin_at(user_key, snapshot, cache, fill_cache)? {
+            PinnedLookup::Missing => TableLookup::Missing,
+            PinnedLookup::Tombstone => TableLookup::Tombstone,
+            PinnedLookup::Value(value) => TableLookup::Value(value.as_ref().to_vec()),
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn pin_at(
+        &self,
+        user_key: &[u8],
+        snapshot: Option<SequenceNumber>,
+        cache: &BlockCache,
+        fill_cache: bool,
+    ) -> Result<PinnedLookup> {
         self.limits.validate_key(user_key)?;
         let Some(snapshot) = snapshot else {
-            return Ok(TableLookup::Missing);
+            return Ok(PinnedLookup::Missing);
         };
         let Some(first) = self.first_candidate_block(user_key) else {
-            return Ok(TableLookup::Missing);
+            return Ok(PinnedLookup::Missing);
         };
         for (index, _) in self.index.iter().enumerate().skip(first) {
             let entries = self.cached_entries_with_policy(index, cache, fill_cache)?;
             let first = entries.partition_point(|entry| entry.internal_key.user_key() < user_key);
-            for entry in entries.iter().skip(first) {
+            for (slot, entry) in entries.iter().enumerate().skip(first) {
                 match entry.internal_key.user_key().cmp(user_key) {
                     Ordering::Less => continue,
-                    Ordering::Greater => return Ok(TableLookup::Missing),
+                    Ordering::Greater => return Ok(PinnedLookup::Missing),
                     Ordering::Equal if entry.internal_key.sequence() > snapshot => continue,
                     Ordering::Equal => {
                         return match entry.internal_key.value_type() {
-                            ValueType::Deletion => Ok(TableLookup::Tombstone),
-                            ValueType::Value => Ok(TableLookup::Value(entry.value.clone())),
+                            ValueType::Deletion => Ok(PinnedLookup::Tombstone),
+                            ValueType::Value => Ok(PinnedLookup::Value(PinnedValue {
+                                block: entries,
+                                slot,
+                            })),
                         };
                     }
                 }
             }
         }
-        Ok(TableLookup::Missing)
+        Ok(PinnedLookup::Missing)
     }
 
     /// Newest persisted sequence ключа, если она строго новее `after`.
@@ -719,7 +757,7 @@ impl TableReader {
         let handle = self
             .index
             .get(index)
-            .ok_or(Error::InternalInvariant {
+            .ok_or_else(|| Error::InternalInvariant {
                 invariant: "I-TABLE-BLOCK-INDEX",
                 reason: "позиция блока вне проверенного SSTable index".to_owned(),
             })?
@@ -760,7 +798,7 @@ impl TableReader {
             invariant: "I-SST-READER-MUTEX",
             reason: "mutex random-access SST reader poisoned".to_owned(),
         })?;
-        let file = reader.as_mut().ok_or(Error::InternalInvariant {
+        let file = reader.as_mut().ok_or_else(|| Error::InternalInvariant {
             invariant: "I-SST-UNPOOLED-READER",
             reason: "unpooled reader потерял исходный file handle".to_owned(),
         })?;
@@ -833,7 +871,7 @@ pub fn build_table_with_compression<F: FileSystem>(
         .iter()
         .map(|entry| entry.internal_key.sequence())
         .min()
-        .ok_or(Error::InternalInvariant {
+        .ok_or_else(|| Error::InternalInvariant {
             invariant: "I-SST-NONEMPTY-SEQUENCE",
             reason: "непустой набор entries не имеет sequence".to_owned(),
         })?;
@@ -841,7 +879,7 @@ pub fn build_table_with_compression<F: FileSystem>(
         .iter()
         .map(|entry| entry.internal_key.sequence())
         .max()
-        .ok_or(Error::InternalInvariant {
+        .ok_or_else(|| Error::InternalInvariant {
             invariant: "I-SST-NONEMPTY-SEQUENCE",
             reason: "непустой набор entries не имеет sequence".to_owned(),
         })?;
@@ -865,10 +903,12 @@ pub fn build_table_with_compression<F: FileSystem>(
         if !data_builder.is_empty()
             && data_builder.projected_size(&encoded_key, &entry.value)? > options.data_block_size
         {
-            let separator = data_builder.last_key().ok_or(Error::InternalInvariant {
-                invariant: "I-SST-BLOCK-SEPARATOR",
-                reason: "непустой data block не имеет последнего ключа".to_owned(),
-            })?;
+            let separator = data_builder
+                .last_key()
+                .ok_or_else(|| Error::InternalInvariant {
+                    invariant: "I-SST-BLOCK-SEPARATOR",
+                    reason: "непустой data block не имеет последнего ключа".to_owned(),
+                })?;
             let payload = data_builder.finish()?;
             let handle =
                 write_data_block(&mut file, &temp_path, &payload, &mut offset, compression)?;
@@ -885,10 +925,12 @@ pub fn build_table_with_compression<F: FileSystem>(
         data_builder.add(&encoded_key, &entry.value)?;
     }
     if !data_builder.is_empty() {
-        let separator = data_builder.last_key().ok_or(Error::InternalInvariant {
-            invariant: "I-SST-BLOCK-SEPARATOR",
-            reason: "непустой data block не имеет последнего ключа".to_owned(),
-        })?;
+        let separator = data_builder
+            .last_key()
+            .ok_or_else(|| Error::InternalInvariant {
+                invariant: "I-SST-BLOCK-SEPARATOR",
+                reason: "непустой data block не имеет последнего ключа".to_owned(),
+            })?;
         let payload = data_builder.finish()?;
         let handle = write_data_block(&mut file, &temp_path, &payload, &mut offset, compression)?;
         index_entries.push((separator, handle));
@@ -951,7 +993,7 @@ pub fn build_table_with_compression<F: FileSystem>(
 
     let smallest_user_key = entries
         .first()
-        .ok_or(Error::InternalInvariant {
+        .ok_or_else(|| Error::InternalInvariant {
             invariant: "I-SST-FIRST-ENTRY",
             reason: "непустой SSTable не имеет first entry".to_owned(),
         })?
@@ -960,7 +1002,7 @@ pub fn build_table_with_compression<F: FileSystem>(
         .to_vec();
     let largest_user_key = entries
         .last()
-        .ok_or(Error::InternalInvariant {
+        .ok_or_else(|| Error::InternalInvariant {
             invariant: "I-SST-LAST-ENTRY",
             reason: "непустой SSTable не имеет last entry".to_owned(),
         })?
@@ -1394,7 +1436,7 @@ impl DataBlockBuilder {
         let unshared = key
             .len()
             .checked_sub(shared)
-            .ok_or(Error::InternalInvariant {
+            .ok_or_else(|| Error::InternalInvariant {
                 invariant: "I-SST-PREFIX-LENGTH",
                 reason: "shared prefix больше key length".to_owned(),
             })?;
@@ -1447,7 +1489,7 @@ impl DataBlockBuilder {
         let unshared = key
             .len()
             .checked_sub(shared)
-            .ok_or(Error::InternalInvariant {
+            .ok_or_else(|| Error::InternalInvariant {
                 invariant: "I-SST-PREFIX-LENGTH",
                 reason: "shared prefix больше key length".to_owned(),
             })?;
@@ -1550,7 +1592,7 @@ pub fn decode_data_block(payload: &[u8], limits: &Limits) -> Result<Vec<TableEnt
     let mut entries = Vec::new();
     let mut offset = 0_usize;
     let mut previous_key = Vec::<u8>::new();
-    let mut previous_internal: Option<InternalKey> = None;
+
     let mut next_restart = 0;
     while offset < restart_start {
         let entry_offset = offset;
@@ -1612,13 +1654,12 @@ pub fn decode_data_block(payload: &[u8], limits: &Limits) -> Result<Vec<TableEnt
                 observed: u64::try_from(encoded_length.max(value_length)).unwrap_or(u64::MAX),
             });
         }
-        let mut encoded_key = Vec::with_capacity(encoded_length);
-        encoded_key.extend_from_slice(&previous_key[..shared]);
-        encoded_key.extend_from_slice(&payload[offset..key_end]);
-        let internal_key = InternalKeyCodec::decode(&encoded_key, limits)?;
-        if previous_internal
-            .as_ref()
-            .is_some_and(|previous| previous >= &internal_key)
+        previous_key.truncate(shared);
+        previous_key.extend_from_slice(&payload[offset..key_end]);
+        let internal_key = InternalKeyCodec::decode(&previous_key, limits)?;
+        if entries
+            .last()
+            .is_some_and(|previous: &TableEntry| previous.internal_key >= internal_key)
         {
             return Err(Error::corruption(
                 "SSTable data block",
@@ -1632,8 +1673,7 @@ pub fn decode_data_block(payload: &[u8], limits: &Limits) -> Result<Vec<TableEnt
                 "tombstone содержит value bytes",
             ));
         }
-        previous_key = encoded_key;
-        previous_internal = Some(internal_key.clone());
+
         entries.push(TableEntry {
             internal_key,
             value,
@@ -1791,11 +1831,11 @@ fn build_properties(
     filter_size: u64,
     limits: &Limits,
 ) -> Result<TableProperties> {
-    let first = entries.first().ok_or(Error::InternalInvariant {
+    let first = entries.first().ok_or_else(|| Error::InternalInvariant {
         invariant: "I-SST-PROPERTIES-FIRST",
         reason: "properties требуют непустой SSTable".to_owned(),
     })?;
-    let last = entries.last().ok_or(Error::InternalInvariant {
+    let last = entries.last().ok_or_else(|| Error::InternalInvariant {
         invariant: "I-SST-PROPERTIES-LAST",
         reason: "properties требуют непустой SSTable".to_owned(),
     })?;
@@ -2684,7 +2724,7 @@ mod tests {
                 let metadata = &metadata;
                 move || {
                     pool.with_reader(&paths[0], identity, &metadata[0], |reader| {
-                        // Same-file position is independent on Unix.
+                        // Same-file readers have independent logical offsets.
                         reader
                             .seek(SeekFrom::Start(0))
                             .map_err(|e| Error::io("test_seek", None, e))?;
@@ -2715,7 +2755,7 @@ mod tests {
                 }
             });
             let parallel = done_rx.recv_timeout(Duration::from_secs(5));
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             {
                 let result = pool.with_reader(&paths[0], identity, &metadata[0], |reader| {
                     reader

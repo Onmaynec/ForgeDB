@@ -111,9 +111,7 @@ impl StorageEngine {
                 ..VersionEdit::default()
             };
             append_manifest_edit(&mut state, &rotation, limits)?;
-            let replacement = MvccMemTable::with_budget(
-                self.filesystem.0.as_ref().map(|r| Arc::clone(&r.memtables)),
-            );
+            let replacement = state.mutable.successor();
             let frozen = std::mem::replace(&mut state.mutable, replacement);
             state.pending_flush = Some(PendingFlush {
                 memtable: Arc::new(frozen),

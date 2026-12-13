@@ -6,11 +6,12 @@ mod fault_tests;
 mod flush;
 mod group_commit;
 mod maintenance;
+mod sorted_import;
 mod streaming;
 mod write_path;
 
 pub use background::{BackgroundOptions, BackgroundStats, BackgroundTask};
-pub use group_commit::{GroupCommitOptions, GroupCommitStats};
+pub use group_commit::{GroupCommitOptions, GroupCommitStats, WritePipelineOptions};
 pub use maintenance::MaintenanceStats;
 pub use streaming::StreamingDatabase;
 

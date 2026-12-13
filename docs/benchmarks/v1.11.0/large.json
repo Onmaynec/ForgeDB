@@ -1,0 +1,45 @@
+{
+  "protocol": 1,
+  "revision": "v1.10.0-dirty",
+  "host": {
+    "cpu": "AMD EPYC 9V45 96-Core Processor",
+    "cpus": 9,
+    "kernel": "6.18.64",
+    "filesystem": "ext2/ext3"
+  },
+  "plan": {
+    "engines": [
+      "forge"
+    ],
+    "cases": [
+      "scan",
+      "C"
+    ],
+    "mb": [
+      10000
+    ],
+    "threads": [
+      1
+    ],
+    "cache": [
+      "cold",
+      "warm"
+    ],
+    "ops": 4096,
+    "seconds": 0,
+    "trials": 1
+  },
+  "complete": true,
+  "binaries": {
+    "forge": "f8afa33290498bfdbe04513cdb3b9971e2731462ef54c8f80a0fd9fbd68b1421"
+  },
+  "versions": {},
+  "engine_build": "ForgeDB 1.11.0 development, base 9890159",
+  "results": [
+    {"engine":"forge","rows":9765625,"case":"load","threads":1,"cache":"new","operations":19074,"seconds":0,"ops":19074,"ns":108050459969,"p50_ns":1884159,"p95_ns":26214399,"p99_ns":39321599,"p999_ns":100663295,"read_rows":0,"write_rows":9765625,"read_bytes":61440,"write_bytes":30440734720,"rchar":30408537500,"wchar":30286312865,"peak_kib":85880,"cpu_pct":74.55,"ops_s":176.529,"disk_bytes":10135949312,"space_amp":1.0136,"read_amp":null,"write_amp":3.0441,"trial":1},
+    {"engine":"forge","rows":9765625,"case":"scan","threads":1,"cache":"cold","operations":1,"seconds":0,"ops":1,"ns":20954168786,"p50_ns":21206401023,"p95_ns":21206401023,"p99_ns":21206401023,"p999_ns":21206401023,"read_rows":9765625,"write_rows":0,"read_bytes":10196123648,"write_bytes":0,"rchar":10084376171,"wchar":147,"peak_kib":178412,"cpu_pct":92.44,"ops_s":0.048,"disk_bytes":10135949312,"space_amp":1.0136,"read_amp":1.0196,"write_amp":null,"trial":1},
+    {"engine":"forge","rows":9765625,"case":"scan","threads":1,"cache":"warm","operations":1,"seconds":0,"ops":1,"ns":15142296316,"p50_ns":15166603263,"p95_ns":15166603263,"p99_ns":15166603263,"p999_ns":15166603263,"read_rows":9765625,"write_rows":0,"read_bytes":9763659776,"write_bytes":0,"rchar":10084373291,"wchar":147,"peak_kib":281464,"cpu_pct":84.8,"ops_s":0.066,"disk_bytes":10135949312,"space_amp":1.0136,"read_amp":0.9764,"write_amp":null,"trial":1},
+    {"engine":"forge","rows":9765625,"case":"C","threads":1,"cache":"cold","operations":4096,"seconds":0,"ops":4096,"ns":702270766,"p50_ns":157695,"p95_ns":204799,"p99_ns":286719,"p999_ns":2752511,"read_rows":4096,"write_rows":0,"read_bytes":80879616,"write_bytes":0,"rchar":63565771,"wchar":126,"peak_kib":91760,"cpu_pct":28.48,"ops_s":5832.508,"disk_bytes":10135949312,"space_amp":1.0136,"read_amp":19.2832,"write_amp":null,"trial":1},
+    {"engine":"forge","rows":9765625,"case":"C","threads":1,"cache":"warm","operations":4096,"seconds":0,"ops":4096,"ns":166057646,"p50_ns":32511,"p95_ns":86015,"p99_ns":163839,"p999_ns":479231,"read_rows":4096,"write_rows":0,"read_bytes":0,"write_bytes":0,"rchar":63562507,"wchar":123,"peak_kib":187264,"cpu_pct":102.37,"ops_s":24666.133,"disk_bytes":10135949312,"space_amp":1.0136,"read_amp":0.0,"write_amp":null,"trial":1}
+  ]
+}

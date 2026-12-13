@@ -24,6 +24,28 @@ impl Default for GroupCommitOptions {
     }
 }
 
+/// Настройки конвейера Sync-записей. Здесь нет асинхронных подтверждений.
+#[derive(Clone, Copy, Debug)]
+pub struct WritePipelineOptions {
+    /// Верхняя граница одной группы и следующей очереди.
+    pub group: GroupCommitOptions,
+    /// Число неизменяемых таблиц внутри одного WAL, от 0 до 8.
+    pub immutable_memtables: usize,
+    /// Вернуть ResourceLimit до приёма в переполненную очередь.
+    /// При false сохраняется прямой путь через общий write gate.
+    pub reject_on_full: bool,
+}
+
+impl Default for WritePipelineOptions {
+    fn default() -> Self {
+        Self {
+            group: GroupCommitOptions::default(),
+            immutable_memtables: 2,
+            reject_on_full: true,
+        }
+    }
+}
+
 /// Счётчики только объединённых успешно записанных WAL batches.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GroupCommitStats {
@@ -45,6 +67,8 @@ struct Request {
 struct Queue {
     requests: VecDeque<Request>,
     active: bool,
+    previous_size: usize,
+    overlap: bool,
     bytes: usize,
     stats: GroupCommitStats,
 }
@@ -56,6 +80,9 @@ pub(super) struct GroupCommit {
     options: GroupCommitOptions,
     queue: Mutex<Queue>,
     changed: Condvar,
+    arrivals: Condvar,
+    adaptive: bool,
+    reject_on_full: bool,
 }
 
 impl GroupCommit {
@@ -73,7 +100,21 @@ impl GroupCommit {
             options,
             queue: Mutex::new(Queue::default()),
             changed: Condvar::new(),
+            arrivals: Condvar::new(),
+            adaptive: false,
+            reject_on_full: false,
         })
+    }
+
+    pub(super) fn pipeline(options: WritePipelineOptions) -> Result<Self> {
+        let mut group = Self::new(options.group)?;
+        group.adaptive = true;
+        group.reject_on_full = options.reject_on_full;
+        Ok(group)
+    }
+
+    pub(super) fn exceeds_queue_size(&self, bytes: usize) -> bool {
+        self.reject_on_full && bytes > self.options.max_bytes
     }
 
     fn lock(&self) -> MutexGuard<'_, Queue> {
@@ -107,12 +148,37 @@ impl GroupCommit {
         if state.requests.len() >= self.options.max_requests
             || bytes > self.options.max_bytes.saturating_sub(state.bytes)
         {
+            if self.reject_on_full {
+                let (resource, limit, observed) =
+                    if state.requests.len() >= self.options.max_requests {
+                        (
+                            "group_commit_requests",
+                            self.options.max_requests,
+                            state.requests.len() + 1,
+                        )
+                    } else {
+                        (
+                            "group_commit_bytes",
+                            self.options.max_bytes,
+                            state.bytes.saturating_add(bytes),
+                        )
+                    };
+                return Err(Error::ResourceLimit {
+                    resource,
+                    limit: limit as u64,
+                    observed: observed as u64,
+                });
+            }
             state.stats.bypassed_requests = state.stats.bypassed_requests.saturating_add(1);
             drop(state);
             return db.write_direct(&batch, WriteOptions::sync());
         }
         state.bytes += bytes;
         state.requests.push_back(Request { batch, reply: tx });
+        if state.active {
+            state.overlap = true;
+            self.arrivals.notify_one();
+        }
         loop {
             match rx.try_recv() {
                 Ok(result) => return result,
@@ -126,11 +192,30 @@ impl GroupCommit {
             }
             if !state.active && !state.requests.is_empty() {
                 state.active = true;
-                drop(state);
+                // While the previous group syncs, followers can validate and
+                // enqueue the next group without acquiring the database gate.
+                // No sleep for an isolated adaptive writer or a ready backlog.
+                let target = if !self.adaptive {
+                    self.options.max_requests
+                } else if !state.overlap && state.requests.len() == 1 {
+                    1
+                } else {
+                    // Grow with sustained concurrency. An underfilled group
+                    // lowers the next target; a quiet queue skips waiting.
+                    state
+                        .previous_size
+                        .saturating_mul(2)
+                        .clamp(2, self.options.max_requests)
+                };
+                let (mut pending, _) = self
+                    .arrivals
+                    .wait_timeout_while(state, self.options.max_delay, |q| {
+                        q.requests.len() < target && q.bytes < self.options.max_bytes
+                    })
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                pending.previous_size = pending.requests.len();
+                pending.overlap = false;
                 let leader = Leader(self);
-                // Only the leader waits. Bounded queue; large writes bypass.
-                std::thread::sleep(self.options.max_delay);
-                let mut pending = self.lock();
                 let requests = std::mem::take(&mut pending.requests);
                 pending.bytes = 0;
                 drop(pending);

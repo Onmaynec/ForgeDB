@@ -7,7 +7,8 @@ publish = false
 [workspace]
 
 [features]
-default = ["v140"]
+default = ["v140", "v1110"]
+v1110 = ["v140"]
 v140 = []
 external = ["redb-fjall", "rocks"]
 redb-fjall = ["dep:redb", "dep:fjall"]
@@ -15,6 +16,6 @@ rocks = ["dep:rocksdb"]
 
 [dependencies]
 forgedb = { path = "../../../crates/forgedb" }
-redb = { version = "=2.6.3", optional = true }
-fjall = { version = "=2.11.2", default-features = false, optional = true }
-rocksdb = { version = "=0.24.0", default-features = false, features = ["bindgen-runtime"], optional = true }
+redb = { version = "=5.0.1", optional = true }
+fjall = { version = "=3.1.13", default-features = false, optional = true }
+rocksdb = { version = "=0.25.0", default-features = false, features = ["bindgen-runtime"], optional = true }

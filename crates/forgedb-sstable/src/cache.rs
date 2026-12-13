@@ -141,12 +141,16 @@ impl BlockCache {
             if let Some(block) = state.blocks.get(&key) {
                 let entries = Arc::clone(&block.entries);
                 let previous = block.access;
+                if previous == state.clock {
+                    state.hits = state.hits.saturating_add(1);
+                    return Ok(entries);
+                }
                 state.lru.remove(&(previous, key.clone()));
                 let current = state.next_access();
                 if let Some(block) = state.blocks.get_mut(&key) {
                     block.access = current;
                 }
-                state.lru.insert((current, key.clone()));
+                state.lru.insert((current, key));
                 state.hits = state.hits.saturating_add(1);
                 return Ok(entries);
             }
