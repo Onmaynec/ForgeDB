@@ -1,4 +1,4 @@
-//! PITR V1. Фиксированный HEAD запечатывает префикс потока целых кадров WAL V1.
+//! PITR V1 и V2. Фиксированный HEAD запечатывает префикс потока целых кадров WAL V1.
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -12,12 +12,23 @@ use crate::{ColumnFamilyId, DatabaseId, Error, Limits, Result};
 
 const MAGIC: &[u8; 8] = b"FGDBPIT1";
 const HEAD_SIZE: usize = 140;
+const SEGMENTED_SIZE: usize = HEAD_SIZE + 64;
+const MAX_SEGMENTS: u64 = 65_536;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Layout {
+    pub points: u64,
+    pub base_point: u64,
+    pub seed: [u8; 32],
+    pub id: DatabaseId,
+}
 const PREFIX: usize = 44;
 const HASH: usize = 32;
 pub(super) const OVERHEAD: u64 = (PREFIX + HASH) as u64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Head {
+    pub layout: Option<Layout>,
     pub base: [u8; 32],
     pub start: u64,
     pub point: u64,
@@ -51,6 +62,7 @@ impl Head {
         hash.update(&base);
         hash.update(&start.to_le_bytes());
         Self {
+            layout: None,
             base,
             start,
             point: 0,
@@ -60,40 +72,78 @@ impl Head {
         }
     }
 
+    pub fn anchor(&self) -> Self {
+        match self.layout {
+            None => Self::first(self.base, self.start),
+            Some(layout) => Self {
+                point: layout.base_point,
+                time: self.start,
+                bytes: 0,
+                digest: layout.seed,
+                ..*self
+            },
+        }
+    }
+
+    pub fn check_points(&self, point: u64, limits: PitrLimits) -> Result<()> {
+        let (base, max) = match self.layout {
+            Some(layout) => (
+                layout.base_point,
+                layout.points.saturating_mul(MAX_SEGMENTS),
+            ),
+            None => (0, u64::MAX),
+        };
+        let count = point
+            .checked_sub(base)
+            .ok_or_else(|| corrupt("номер до базовой точки"))?;
+        limit("pitr_points", limits.max_points.min(max), count)
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(HEAD_SIZE);
         bytes.extend(MAGIC);
-        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(if self.layout.is_some() { 2u32 } else { 1u32 }.to_le_bytes());
         bytes.extend(self.base);
         for n in [self.start, self.point, self.time, self.bytes] {
             bytes.extend(n.to_le_bytes());
         }
         bytes.extend(self.digest);
+        if let Some(layout) = self.layout {
+            bytes.extend(layout.points.to_le_bytes());
+            bytes.extend(layout.base_point.to_le_bytes());
+            bytes.extend(layout.seed);
+            bytes.extend(layout.id.as_bytes());
+        }
         bytes.extend(Sha256::digest(&bytes));
         bytes
     }
 
     pub fn load(io: &ManagedFs, root: &Path, limits: PitrLimits) -> Result<Self> {
         let path = root.join("HEAD");
-        if regular_size(&path)? != HEAD_SIZE as u64 {
+        let size = regular_size(&path)?;
+        if size != HEAD_SIZE as u64 && size != SEGMENTED_SIZE as u64 {
             return Err(corrupt("неверная длина HEAD"));
         }
-        let mut bytes = [0u8; HEAD_SIZE];
+        let mut bytes = vec![0u8; size as usize];
         read_exact(&mut io.open_sequential(&path)?, &mut bytes)?;
         let mut input = bytes.as_slice();
         if &fixed::<8>(&mut input)? != MAGIC {
             return Err(corrupt("сигнатура HEAD"));
         }
         let version = u32::from_le_bytes(fixed(&mut input)?);
-        if version != 1 {
+        if !(1..=2).contains(&version) {
             return Err(Error::UnsupportedFormat {
                 component: "PITR",
                 found: version,
                 minimum_supported: 1,
-                maximum_supported: 1,
+                maximum_supported: 2,
             });
         }
-        let head = Self {
+        if (version == 2) != (bytes.len() == SEGMENTED_SIZE) {
+            return Err(corrupt("длина HEAD не соответствует версии"));
+        }
+        let mut head = Self {
+            layout: None,
             base: fixed(&mut input)?,
             start: u64::from_le_bytes(fixed(&mut input)?),
             point: u64::from_le_bytes(fixed(&mut input)?),
@@ -101,12 +151,29 @@ impl Head {
             bytes: u64::from_le_bytes(fixed(&mut input)?),
             digest: fixed(&mut input)?,
         };
-        if Sha256::digest(&bytes[..HEAD_SIZE - HASH]) != input || head.time < head.start {
+        if version == 2 {
+            let layout = Layout {
+                points: u64::from_le_bytes(fixed(&mut input)?),
+                base_point: u64::from_le_bytes(fixed(&mut input)?),
+                seed: fixed(&mut input)?,
+                id: DatabaseId::from_bytes(fixed(&mut input)?),
+            };
+            if layout.points == 0
+                || !layout.base_point.is_multiple_of(layout.points)
+                || (layout.base_point == 0
+                    && layout.seed != Self::first(head.base, head.start).digest)
+            {
+                return Err(corrupt("неверная граница базового среза"));
+            }
+            head.layout = Some(layout);
+        }
+        if Sha256::digest(&bytes[..bytes.len() - HASH]) != input || head.time < head.start {
             return Err(corrupt("повреждён HEAD"));
         }
-        limit("pitr_points", limits.max_points, head.point)?;
+        head.check_points(head.point, limits)?;
         limit("pitr_log_bytes", limits.max_log_bytes, head.bytes)?;
-        if head.point > head.bytes / (OVERHEAD + WAL_FRAME_HEADER_SIZE as u64) {
+        if head.point - head.anchor().point > head.bytes / (OVERHEAD + WAL_FRAME_HEADER_SIZE as u64)
+        {
             return Err(corrupt("число точек превышает длину потока"));
         }
         Ok(head)
@@ -164,7 +231,7 @@ impl Head {
             .point
             .checked_add(1)
             .ok_or_else(|| corrupt("переполнение номера точки"))?;
-        limit("pitr_points", limits.max_points, point)?;
+        self.check_points(point, limits)?;
         let size = u32::try_from(frame.len()).map_err(|_| corrupt("кадр WAL слишком велик"))?;
         let mut prefix = Vec::with_capacity(PREFIX);
         prefix.extend(b"FPT1");

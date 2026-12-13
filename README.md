@@ -1,6 +1,6 @@
 <img src="docs/assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.9.0 — Восстановление на момент времени** · встраиваемый движок хранения данных на Rust.
+**v1.10.0 — Ротация журналов и хранение резервных копий** · встраиваемый движок хранения данных на Rust.
 
 ForgeDB — локальное key-value хранилище с собственной LSM-структурой,
 журналом записи и многоверсионным чтением (MVCC). Библиотека не использует
@@ -10,6 +10,26 @@ ForgeDB — локальное key-value хранилище с собствен�
 
 > ForgeDB не является сетевым SQL-сервером. Шифрование, репликация и атомарные
 > транзакции между семействами не реализованы.
+
+## Новое в v1.10.0
+
+Включите автоматическую ротацию архивного журнала. Здесь каждые 1000
+пакетов начинают новый сегмент. План очистки сохраняет как минимум семь
+последних сегментов, если в архиве уже столько есть.
+
+```sh
+forgedb put ./shop order pending --sync
+forgedb pitr-init ./shop ./rotated --segment-points 1000
+forgedb put ./shop order paid --pitr ./rotated
+forgedb pitr-segments ./rotated
+forgedb pitr-prune ./rotated --keep-segments 7
+```
+
+Удаление требует `--apply`. Перед ним ForgeDB собирает и проверяет новый
+базовый срез. Номера оставшихся точек сохраняются. Обычный `pitr-init`
+без параметров по-прежнему создаёт PITR V1.
+
+[Политики хранения и пример для PowerShell](docs/PITR_RETENTION.md) · [Что изменилось](docs/releases/V1.10.0.md).
 
 ## Новое в v1.9.0
 
@@ -140,14 +160,14 @@ fn main() -> forgedb::Result<()> {
 ## Быстрый запуск на Windows
 
 Rust устанавливать не требуется. Скачайте архив
-`forgedb-v1.9.0-windows-x86_64.zip` и соответствующий `.sha256`
-со [страницы релизов](https://github.com/Onmaynec/ForgeDB/releases) после публикации v1.9.0.
+`forgedb-v1.10.0-windows-x86_64.zip` и соответствующий `.sha256`
+со [страницы релизов](https://github.com/Onmaynec/ForgeDB/releases) после публикации v1.10.0.
 До публикации используйте [сборку из исходников](#сборка-и-тестирование).
 После [проверки контрольной суммы](docs/QUICKSTART.md) откройте PowerShell
 в каталоге с архивом:
 
 ```powershell
-Expand-Archive .\forgedb-v1.9.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
+Expand-Archive .\forgedb-v1.10.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
 Set-Location .\forgedb-cli
 .\forgedb.exe put .\data hello world --sync
 .\forgedb.exe get .\data hello
@@ -156,12 +176,12 @@ Set-Location .\forgedb-cli
 
 ## Linux
 
-Скачайте архив `forgedb-v1.9.0-linux-x86_64.tar.gz` и его `.sha256`
+Скачайте архив `forgedb-v1.10.0-linux-x86_64.tar.gz` и его `.sha256`
 из того же релиза. Выполните в каталоге загрузок:
 
 ```sh
-sha256sum -c forgedb-v1.9.0-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.9.0-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.10.0-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.10.0-linux-x86_64.tar.gz
 ./forgedb put ./data hello world --sync
 ./forgedb get ./data hello
 ./forgedb doctor ./data --deep
@@ -180,7 +200,7 @@ tar -xzf forgedb-v1.9.0-linux-x86_64.tar.gz
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.9.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.10.0" }
 ```
 
 ```rust
@@ -258,6 +278,7 @@ forgedb doctor ./restored-data --deep
 
 | Версия | Направление |
 |---|---|
+| [v1.10.0](docs/releases/V1.10.0.md) | Ротация журналов PITR и политики хранения |
 | [v1.9.0](docs/releases/V1.9.0.md) | Архивирование WAL и восстановление на момент времени |
 | [v1.8.0](docs/releases/V1.8.0.md) | Инкрементальные физические копии и восстановление по поколениям |
 | [v1.7.0](docs/releases/V1.7.0.md) | Advanced Storage Engine |

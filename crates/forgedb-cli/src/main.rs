@@ -51,7 +51,8 @@ fn run() -> Result<()> {
             ensure_no_extra(arguments)?;
             archive::restore(&input, &target)
         }
-        "pitr-init" | "pitr-info" | "pitr-log" | "pitr-restore" => pitr::run(&command, arguments),
+        "pitr-init" | "pitr-info" | "pitr-log" | "pitr-restore" | "pitr-segments"
+        | "pitr-prune" => pitr::run(&command, arguments),
         "backup-list" => {
             let repository = required(&mut arguments, "repository")?;
             ensure_no_extra(arguments)?;
@@ -999,7 +1000,9 @@ fn usage() -> String {
         "  forgedb export <каталог> <new-archive.fdbk>",
         "  forgedb archive-verify <archive.fdbk>",
         "  forgedb restore <archive.fdbk> <new-каталог>",
-        "  forgedb pitr-init <каталог> <новый-архив>",
+        "  forgedb pitr-init <каталог> <новый-архив> [--segment-points N]",
+        "  forgedb pitr-segments <архив>",
+        "  forgedb pitr-prune <архив> --keep-segments K [--before-ms MS] [--expect-plan SHA256] [--apply]",
         "  forgedb pitr-info <архив>",
         "  forgedb pitr-log <архив> [после-точки] [число-записей]",
         "  forgedb pitr-restore <архив> <новый-каталог> (--latest|--point N|--time-ms MS|--sequence ID SEQ)",

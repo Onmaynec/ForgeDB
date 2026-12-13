@@ -309,11 +309,11 @@ fn corruption_future_version_and_unsealed_tail_never_publish_partial_frames() ->
     let original = fs::read(&stream)?;
     let header = fs::read(&head)?;
     let mut future = header.clone();
-    future[8] = 2;
+    future[8] = 3;
     fs::write(&head, &future)?;
     assert!(matches!(
         c.info(),
-        Err(Error::UnsupportedFormat { found: 2, .. })
+        Err(Error::UnsupportedFormat { found: 3, .. })
     ));
     fs::write(&head, &header)?;
     for index in [0, 5, 16, 23, 41, 70, original.len() - 1] {
