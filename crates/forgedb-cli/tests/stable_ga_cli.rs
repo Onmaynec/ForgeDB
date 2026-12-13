@@ -559,3 +559,91 @@ fn pitr_shell_transaction_is_one_point_and_invalid_targets_never_publish()
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn segmented_pitr_cli_defaults_to_preview_and_rejects_bad_flags_before_removal()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = root("rotate")?;
+    let source = dir.join("db");
+    let history = dir.join("h");
+    let dest = dir.join("copy");
+    let (db, h, copy) = (as_text(&source), as_text(&history), as_text(&dest));
+    assert!(
+        cli(&["put", db, "order", "new", "--sync"])?
+            .status
+            .success()
+    );
+    assert!(
+        !cli(&["pitr-init", db, h, "--segment-points", "0"])?
+            .status
+            .success()
+    );
+    assert!(!history.exists());
+    assert!(
+        cli(&["pitr-init", db, h, "--segment-points", "1"])?
+            .status
+            .success()
+    );
+    for value in ["paid", "shipped", "lost"] {
+        assert!(
+            cli(&["put", db, "order", value, "--pitr", h])?
+                .status
+                .success()
+        );
+    }
+    let head = fs::read(history.join("HEAD"))?;
+    let preview = cli(&["pitr-prune", h, "--keep-segments", "1"])?;
+    assert!(preview.status.success() && preview.stdout.starts_with(b"mode=dry-run "));
+    assert!(message(&preview).contains("remove_segments=2"));
+    for flags in [
+        vec!["--apply"],
+        vec!["--keep-segments", "1", "--apply", "--expect-plan", "bad"],
+        vec!["--keep-segments", "0", "--apply"],
+        vec!["--apply", "--keep-segments", "1", "--apply"],
+        vec!["--keep-segments", "1", "--apply", "--before-ms", "bad"],
+        vec!["--keep-segments", "1", "--apply", "--typo"],
+    ] {
+        let mut cmd = vec!["pitr-prune", h];
+        cmd.extend(flags);
+        assert!(!cli(&cmd)?.status.success());
+    }
+    assert_eq!(fs::read(history.join("HEAD"))?, head);
+    assert!(
+        cli(&[
+            "pitr-prune",
+            h,
+            "--keep-segments",
+            "1",
+            "--before-ms",
+            "0",
+            "--apply"
+        ])?
+        .status
+        .success()
+    );
+    assert_eq!(fs::read(history.join("HEAD"))?, head);
+    assert!(
+        cli(&["pitr-prune", h, "--keep-segments", "1", "--apply"])?
+            .status
+            .success()
+    );
+    assert!(
+        cli(&["pitr-segments", h])?
+            .stdout
+            .starts_with(b"base_point=2 segment_points=1 segments=1")
+    );
+    assert!(
+        !cli(&["pitr-restore", h, copy, "--point", "1"])?
+            .status
+            .success()
+    );
+    assert!(!dest.exists());
+    assert!(
+        cli(&["pitr-restore", h, copy, "--point", "2"])?
+            .status
+            .success()
+    );
+    assert_eq!(cli(&["get", copy, "order"])?.stdout, b"shipped\n");
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

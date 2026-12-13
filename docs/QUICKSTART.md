@@ -6,10 +6,10 @@ CLI нужен для работы с локальной key-value базой ч
 
 ## Windows (PowerShell)
 
-После публикации скачайте `forgedb-v1.9.0-windows-x86_64.zip` и одноимённый `.zip.sha256` из Assets релиза. Откройте PowerShell в каталоге загрузок.
+После публикации скачайте `forgedb-v1.10.0-windows-x86_64.zip` и одноимённый `.zip.sha256` из Assets релиза. Откройте PowerShell в каталоге загрузок.
 
 ```powershell
-$archive = "forgedb-v1.9.0-windows-x86_64.zip"
+$archive = "forgedb-v1.10.0-windows-x86_64.zip"
 $expected = (Get-Content "$archive.sha256").Split(" ")[0]
 $actual = (Get-FileHash $archive -Algorithm SHA256).Hash
 if ($actual -ne $expected) { throw "SHA256 checksum mismatch" }
@@ -26,11 +26,11 @@ CLI создаёт каталог `data`, сохраняет ключ `hello` с
 
 ## Linux (x86-64)
 
-Скачайте `forgedb-v1.9.0-linux-x86_64.tar.gz` и `.tar.gz.sha256` из Assets релиза.
+Скачайте `forgedb-v1.10.0-linux-x86_64.tar.gz` и `.tar.gz.sha256` из Assets релиза.
 
 ```bash
-sha256sum -c forgedb-v1.9.0-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.9.0-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.10.0-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.10.0-linux-x86_64.tar.gz
 ./forgedb put ./data hello world
 ./forgedb get ./data hello
 ./forgedb scan ./data
@@ -43,11 +43,15 @@ tar -xzf forgedb-v1.9.0-linux-x86_64.tar.gz
 записей добавляйте `--pitr <архив>`. В [пошаговом примере](POINT_IN_TIME_RECOVERY.md)
 показано, как восстановить ключ до его удаления.
 
+В v1.10.0 добавьте к `pitr-init` параметр `--segment-points 1000`, чтобы
+включить [автоматическую ротацию](PITR_RETENTION.md). Для просмотра
+сегментов используйте `pitr-segments`.
+
 ## Копии по поколениям
 
 Начиная с v1.8.0, CLI поддерживает `backup-create`, `backup-list`,
 `backup-verify` и `backup-restore`. См. [пошаговый пример](INCREMENTAL_BACKUP.md).
-До выхода сборок v1.9.0 соберите CLI из исходников соответствующей ветки
+До выхода сборок v1.10.0 соберите CLI из исходников соответствующей ветки
 командой `cargo build --locked --release -p forgedb-cli`.
 
 ## Проверка состояния и перенос базы (v1.0.0)
@@ -90,7 +94,7 @@ CLI требует свободную блокировку базы. Онлай�
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.9.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.10.0" }
 ```
 
 Пример:

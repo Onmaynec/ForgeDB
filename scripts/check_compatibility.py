@@ -33,14 +33,19 @@ def verify(exe, db, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0", "v1.6.0", "v1.7.0", "v1.8.0"])
+    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0", "v1.6.0", "v1.7.0", "v1.8.0", "v1.9.0"])
     base = parser.parse_args().baseline
     current_target = ROOT / "target" / "release" / EXE
     run("cargo", "build", "--locked", "--release", "-p", "forgedb-cli")
     with tempfile.TemporaryDirectory(prefix="forgedb-compat-") as temporary:
         root = Path(temporary)
         old = root / "old"
-        run("git", "worktree", "add", "--detach", old, base)
+        revision = base
+        if base == "v1.9.0" and not output("git", "tag", "--list", base):
+            # До публикации тега используем проверенный коммит PR #95.
+            revision = "d08820095f44045b9e5c97cf8a3635094978a3b5"
+            print(f"Базовая сборка {base} из PR #95, {revision}")
+        run("git", "worktree", "add", "--detach", old, revision)
         try:
             run("cargo", "build", "--locked", "--release", "-p", "forgedb-cli", cwd=old)
             previous = old / "target" / "release" / EXE
@@ -125,6 +130,34 @@ def main():
                 offset = end + 32
             if offset != len(stream) or digest != head[76:108]:
                 raise RuntimeError("Неверная граница PITR")
+            if base == "v1.9.0":
+                run(previous, "pitr-info", history)
+                run(previous, "pitr-restore", history, root / "legacy", "--point", 1)
+                verify(current_target, root / "legacy", {**expected, "point": b"ready"})
+
+            # PITR V2. Старые версии читают восстановленную БД после сдвига базы.
+            rotated = root / "rotated"
+            run(current_target, "pitr-init", db, rotated, "--segment-points", 1)
+            run(current_target, "put", db, "rotation", "keep", "--pitr", rotated)
+            run(current_target, "delete", db, "rotation", "--pitr", rotated)
+            run(current_target, "pitr-prune", rotated, "--keep-segments", 1, "--apply")
+            run(current_target, "pitr-restore", rotated, root / "rebased", "--point", 1)
+            verify(previous, root / "rebased", {**expected, "increment": b"new", "rotation": b"keep"})
+            head = (rotated / "HEAD").read_bytes()
+            segment = (rotated / "STREAM-00000000000000000001").read_bytes()
+            if (len(head) != 204 or head[:12] != b"FGDBPIT1\x02\0\0\0"
+                    or hashlib.sha256(head[:172]).digest() != head[172:]
+                    or int.from_bytes(head[108:116], "little") != 1
+                    or int.from_bytes(head[116:124], "little") != 1
+                    or int.from_bytes(head[68:76], "little") != len(segment) - 48
+                    or segment[:8] != b"FGDBSEG2" or segment[8:48] != head[116:156]
+                    or hashlib.sha256(segment[16:-32]).digest() != head[76:108]
+                    or segment[-32:] != head[76:108]):
+                raise RuntimeError("Нарушена цепочка PITR V2 после ротации")
+            if base == "v1.9.0":
+                legacy = subprocess.run([previous, "pitr-info", rotated], capture_output=True)
+                if legacy.returncode == 0:
+                    raise RuntimeError("Читатель V1 принял PITR V2")
             if base == "v1.7.0":
                 compressed = root / "compressed"
                 run("cargo", "run", "--locked", "--release", "-p", "forgedb",
@@ -151,7 +184,7 @@ def main():
                 run(previous, "restore", compressed_archive, downgraded)
                 if output(previous, "get", downgraded, "compressed") != b"x" * 4096:
                     raise RuntimeError("Логическая миграция V2 → V1 не удалась")
-            print(f"Совместимость {base} ↔ текущая версия подтверждена: WAL, SST V1, CF, LOGICAL_ARCHIVE, physical checkpoint, incremental restore и PITR.")
+            print(f"Совместимость {base} ↔ текущая версия подтверждена: WAL, SST V1, CF, LOGICAL_ARCHIVE, physical checkpoint, incremental restore и PITR V1/V2.")
         finally:
             # Worktree создан только этим тестом во временном каталоге.
             run("git", "worktree", "remove", "--force", old)

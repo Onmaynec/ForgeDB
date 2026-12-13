@@ -66,7 +66,8 @@ pub(super) fn open(
     let snapshot = group.snapshot_all_bounded(limits.base.max_families)?;
     let actual = horizons(&snapshot)?;
     let mut head = timeline.head;
-    let path = root.join("STREAM");
+    let path = head.stream_path(&root, head.point);
+    let mut offset = timeline.streams.offset;
     if report.unsealed_bytes != 0 {
         // Only one batch can be in flight under the shared archive mutex.
         limit(
@@ -76,24 +77,29 @@ pub(super) fn open(
         )?;
         if actual == report.families {
             // Crash before the local WAL made a complete batch durable.
-            io.truncate_file(&path, head.bytes)?;
+            io.truncate_file(&path, offset + head.header_len())?;
         } else {
             // A local WAL append can survive even if HEAD was never advanced.
             // Never infer its contents or timestamp from sequence numbers alone.
             let mut reader = io.open_sequential(&path)?;
             reader
-                .seek(SeekFrom::Start(head.bytes))
+                .seek(SeekFrom::Start(offset + head.header_len()))
                 .map_err(|e| Error::io("seek_pitr_tail", Some(path.clone()), e))?;
-            let (next, point, frame) = head.read_record(&mut reader, timeline.size, &wal_limits)?;
-            limit("pitr_points", limits.max_points, next.point)?;
+            let size = head.bytes + report.unsealed_bytes;
+            let (next, point, frame) = head.read_record(&mut reader, size, &wal_limits)?;
+            head.check_points(next.point, limits)?;
             advance(&mut report.families, point)?;
-            if next.bytes != timeline.size || actual != report.families {
+            if next.bytes != size || actual != report.families {
                 return Err(corrupt("неподтверждённая запись расходится с источником"));
             }
             snapshot
                 .entry(point.family)?
                 .1
                 .confirm_pending_pitr(&frame)?;
+            offset += report.unsealed_bytes;
+            if next.stream_path(&root, next.point) != path {
+                offset = 0;
+            }
             next.publish(&io, &root)?;
             head = next;
         }
@@ -103,11 +109,11 @@ pub(super) fn open(
             "источник не совпадает с архивом по UUID или sequence, создайте новый архив",
         ));
     }
-    let stream = io.open_appendable(&path)?;
     let writer = Arc::new(Mutex::new(Writer {
         io,
         root,
-        stream,
+        stream: None,
+        offset,
         head,
         limits,
         failed: false,
@@ -129,7 +135,8 @@ pub(super) fn open(
 struct Writer {
     io: ManagedFs,
     root: PathBuf,
-    stream: ManagedFile,
+    stream: Option<ManagedFile>,
+    offset: u64,
     head: Head,
     limits: PitrLimits,
     failed: bool,
@@ -171,24 +178,64 @@ impl Binding {
         // Fail closed on any subsequent error until reopen reconciles STREAM
         // with the recovered local WAL. The live memtable is still unchanged.
         writer.failed = true;
-        if regular_size(&writer.root.join("STREAM"))? != writer.head.bytes {
-            return Err(corrupt("изменён размер открытого потока PITR"));
-        }
-        writer
-            .stream
-            .write_all(&prefix)
-            .and_then(|_| writer.stream.write_all(&frame))
-            .and_then(|_| writer.stream.write_all(&next.digest))
-            .map_err(|e| Error::io("append_pitr", Some(writer.root.join("STREAM")), e))?;
+        let path = writer.head.stream_path(&writer.root, writer.head.point);
+        writer.append_frame(&path, &prefix, &frame, &next.digest)?;
         drop(frame);
-        writer
-            .stream
-            .sync_all()
-            .map_err(|e| Error::io("sync_pitr", Some(writer.root.join("STREAM")), e))?;
         local()?;
         next.publish(&writer.io, &writer.root)?;
+        if next
+            .layout
+            .is_some_and(|layout| next.point.is_multiple_of(layout.points))
+        {
+            writer.stream = None;
+            writer.offset = 0;
+        } else {
+            writer.offset += next.bytes - writer.head.bytes;
+        }
         writer.head = next;
         writer.failed = false;
+        Ok(())
+    }
+}
+
+impl Writer {
+    fn append_frame(
+        &mut self,
+        path: &Path,
+        prefix: &[u8],
+        frame: &[u8],
+        digest: &[u8],
+    ) -> Result<()> {
+        let size = super::segments::optional_size(path)?;
+        if size.is_none() && self.offset == 0 && self.head.layout.is_some() && self.stream.is_none()
+        {
+            self.head.create_segment(&self.io, path)?;
+        } else if size != Some(self.offset + self.head.header_len()) {
+            return Err(corrupt("изменён размер открытого потока PITR"));
+        }
+        if self.offset == 0 && self.head.layout.is_some() {
+            self.head
+                .check_header(&mut self.io.open_sequential(path)?)?;
+        }
+        if self.stream.is_none() {
+            self.stream = Some(self.io.open_appendable(path)?);
+        }
+        let stream = self
+            .stream
+            .as_mut()
+            .ok_or_else(|| corrupt("нет потока PITR"))?;
+        stream
+            .write_all(prefix)
+            .and_then(|_| stream.write_all(frame))
+            .and_then(|_| stream.write_all(digest))
+            .map_err(|e| Error::io("append_pitr", Some(path.to_owned()), e))?;
+        stream
+            .sync_all()
+            .map_err(|e| Error::io("sync_pitr", Some(path.to_owned()), e))?;
+        // A newly created directory entry must survive before the local WAL can commit.
+        if self.head.layout.is_some() && self.offset == 0 {
+            self.io.sync_directory(&self.root)?;
+        }
         Ok(())
     }
 }

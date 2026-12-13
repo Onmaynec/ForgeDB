@@ -20,6 +20,10 @@ impl Drop for Fixture {
 
 impl Fixture {
     fn init() -> Test<Self> {
+        Self::with_rotation(None)
+    }
+
+    fn with_rotation(points: Option<u64>) -> Test<Self> {
         let case = Self(std::env::temp_dir().join(format!("fpt-{}", DatabaseId::random())));
         let source = case.0.join("db");
         {
@@ -27,11 +31,12 @@ impl Fixture {
             group.create("docs")?;
             group.close()?;
         }
-        create_pitr_archive(
+        init(
             &source,
-            case.0.join("history"),
+            &case.0.join("history"),
             Options::default(),
             PitrLimits::default(),
+            points,
         )?;
         Ok(case)
     }
@@ -220,5 +225,140 @@ fn valid_hashes_do_not_excuse_wrong_uuid_or_sequence_and_clock_is_clamped() -> T
         limits,
     )?;
     assert_eq!(report.point, 1);
+    Ok(())
+}
+
+#[test]
+fn segmented_pending_frames_survive_header_faults_and_local_wal_reconciliation() -> Test {
+    for (op, name, action, after) in [
+        (
+            Op::Write,
+            ".forgedb-segment-",
+            Action::PartialThenFail(3, ErrorKind::StorageFull),
+            0,
+        ),
+        (Op::Rename, "STREAM-", Action::Fail(ErrorKind::Other), 0),
+        (
+            Op::Write,
+            "STREAM-",
+            Action::PartialThenFail(7, ErrorKind::StorageFull),
+            0,
+        ),
+        (Op::Sync, "STREAM-", Action::Fail(ErrorKind::Other), 0),
+        (Op::Sync, "WAL-", Action::Fail(ErrorKind::Other), 1),
+        (Op::Rename, "HEAD", Action::Fail(ErrorKind::Other), 1),
+    ] {
+        let case = Fixture::with_rotation(Some(1))?;
+        inject(&case.0, op, name, action)?;
+        case.check(0, after)?;
+        let db = ColumnFamilies::open_with_pitr(
+            case.0.join("db"),
+            case.0.join("history"),
+            Options::default(),
+            PitrLimits::default(),
+        )?;
+        db.put(ROOT, b"after", b"success", SYNC)?;
+        db.close()?;
+        assert_eq!(case.info()?.point, after + 1);
+    }
+    Ok(())
+}
+
+fn ready_for_prune() -> Test<Fixture> {
+    let case = Fixture::with_rotation(Some(1))?;
+    let db = ColumnFamilies::open_with_pitr(
+        case.0.join("db"),
+        case.0.join("history"),
+        Options::default(),
+        PitrLimits::default(),
+    )?;
+    for n in 1..=3 {
+        db.put(ROOT, b"k", [n], SYNC)?;
+    }
+    db.close()?;
+    Ok(case)
+}
+
+fn prune_with_fault(root: &Path, op: Op, name: &str, action: Action) -> Test {
+    let history = root.join("history");
+    let policy = crate::PitrRetention {
+        keep_segments: 1,
+        before_unix_ms: None,
+    };
+    let plan = crate::plan_pitr_prune(&history, policy, Options::default(), PitrLimits::default())?;
+    let faults = Arc::new(Faults::default());
+    let io = ManagedFs(None, Some(faults.clone()));
+    faults.arm(op, name, 0, action);
+    assert!(
+        retention::prune(
+            &io,
+            &history,
+            &plan,
+            Options::default(),
+            PitrLimits::default()
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+fn verify_prune(case: &Fixture, base: u64) -> Test {
+    let history = case.0.join("history");
+    let info = crate::list_pitr_segments(&history, Options::default(), PitrLimits::default())?;
+    assert_eq!((info.base_point, info.report.point), (base, 3));
+    for n in base..=3 {
+        let copy = case.0.join(format!("copy-{n}"));
+        restore_pitr(
+            &history,
+            &copy,
+            PitrTarget::Point(n),
+            Options::default(),
+            PitrLimits::default(),
+        )?;
+        let db = ColumnFamilies::open(copy, Options::default())?;
+        assert_eq!(db.get(ROOT, b"k")?, (n != 0).then(|| vec![n as u8]));
+        db.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rebase_failures_before_and_after_publication_leave_a_valid_archive() -> Test {
+    for (op, name, base) in [
+        (Op::Sync, "INDEX", 0),
+        (Op::Rename, "BASE-", 0),
+        (Op::Sync, "HEAD-", 0),
+        (Op::Rename, "HEAD", 0),
+        (Op::Remove, "STREAM-", 2),
+    ] {
+        let case = ready_for_prune()?;
+        prune_with_fault(&case.0, op, name, Action::Fail(ErrorKind::Other))?;
+        verify_prune(&case, base)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn process_exit_between_rebase_steps_preserves_the_published_prefix() -> Test {
+    let steps = [
+        (Op::Rename, "BASE-", 0),
+        (Op::Rename, "HEAD", 2),
+        (Op::Remove, "STREAM-", 2),
+    ];
+    if let Some(root) = std::env::var_os("FORGEDB_REBASE_CHILD") {
+        let step = std::env::var("FORGEDB_REBASE_STEP")?.parse::<usize>()?;
+        let (op, name, _) = steps[step];
+        return prune_with_fault(Path::new(&root), op, name, Action::ExitAfter);
+    }
+    for (n, (_, _, base)) in steps.into_iter().enumerate() {
+        let case = ready_for_prune()?;
+        let status=Command::new(std::env::current_exe()?)
+            .args(["--exact","incremental::pitr::tests::process_exit_between_rebase_steps_preserves_the_published_prefix"])
+            .env("FORGEDB_REBASE_CHILD",&case.0)
+            .env("FORGEDB_REBASE_STEP",n.to_string())
+            .status()?;
+        assert_eq!(status.code(), Some(91));
+        verify_prune(&case, base)?;
+    }
     Ok(())
 }
