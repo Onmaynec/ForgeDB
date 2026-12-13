@@ -1,31 +1,31 @@
-# ForgeDB v1.7.0 — Advanced Storage Engine
+# ForgeDB v1.8.0 — Инкрементальные резервные копии
 
-Стабильный выпуск: координация ресурсов Column Families, более точная
-изоляция, ограниченное сжатие SST и проверяемые физические checkpoints.
+Закрытую базу можно сохранить один раз целиком, а при следующих копированиях
+записывать только новые и изменившиеся таблицы вместе с актуальными журналами
+и метаданными. Для восстановления выбирайте номер поколения.
 
 ## Новое
-- #78: `open_coordinated`, `residency`, `release_idle`, `maintain` — cap
-  named handles, общий governor и последовательное обслуживание с continuation.
-  Активные leases защищены, eviction сохраняет даже DisableWal через flush.
-- #85: Serializable проверяет запрошенный binary range, включая phantom и
-  tombstone ABA, без family-wide false conflicts на disjoint writes.
-- #84: opt-in `TableCompression::Rle` создаёт SST V2 (bounded 64 KiB decoded
-  payload, raw fallback, CRC и единый parser); `delete_range_bounded` удаляет
-  keys атомарным WriteBatch через point tombstones.
-- #86: физическая копия базы/каталога в новый путь, сохранение UUID/sequence/CF
-  IDs, copy-only live files, readback и deep verify до no-replace publication.
-- CLI: `physical-checkpoint`, `delete-range`. Регрессии новой версии и
-  compatibility baseline v1.6.0; без новых зависимостей.
 
-## Совместимость
-По умолчанию SST V1, WAL V1, MANIFEST V1/V2, CURRENT/IDENTITY,
-registry и LOGICAL_ARCHIVE V1 остаются совместимы. SST V2 только по
-явному opt-in и требует reader >=1.7.0; downgrade через логический архив
-в новый каталог. Физическая копия V2 тоже требует reader >=1.7.
+- `backup-create` создаёт полную копию или добавляет поколение. Перед повторным
+  использованием SST сверяются семейство, номер, размер и SHA-256 обеих копий.
+- `backup-list` показывает поколения и объём повторно использованных данных.
+  `backup-verify` сверяет цепочку описей и все файлы выбранной точки.
+- `backup-restore` собирает независимую базу в новом каталоге. До публикации
+  движок проверяет WAL, таблицы, UUID, ID и sequence каждого семейства.
+- В Rust доступны `create_incremental_backup`, `list_incremental_backups`,
+  `verify_incremental_backup`, `restore_incremental_backup` и отчёт
+  `IncrementalBackupReport`. Лимиты задаёт `CheckpointLimits`.
 
-Native range tombstones, межсемейная write atomicity, incremental/PITR
-спроектированы, но не реализованы. #85 и #86 остаются частично выполненными,
-#80/#81 — открыты до полной целевой приёмки. Не заявляем длительные production
-soak, SBOM, подпись, воспроизводимость или универсальное ускорение.
+## Совместимость и ограничения
 
-[Руководство](docs/ADVANCED_STORAGE_ENGINE.md) · [Совместимость](docs/COMPATIBILITY.md).
+INCREMENTAL_BACKUP V1 читается с v1.8.0. Файлы самой базы и LOGICAL_ARCHIVE
+сохраняют прежние форматы. Для восстановленных SST V2 нужен движок от v1.7.0.
+Минимальный Rust 1.89. Сторонних зависимостей в основном workspace нет.
+
+Одна цепочка содержит до 128 поколений. Сохраняйте её целиком. Нужны
+свободные блокировки всех семейств и место под полную восстановленную базу.
+Повторное использование SST сокращает объём записи, но требует чтения
+и проверки таблиц. Архивирование истории WAL и восстановление на произвольный
+момент времени остаются открытой частью задачи #86.
+
+[Руководство](docs/INCREMENTAL_BACKUP.md) · [Совместимость](docs/COMPATIBILITY.md)

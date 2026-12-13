@@ -21,7 +21,7 @@ use crate::{
 };
 
 const REGISTRY_DIRECTORY: &str = ".forgedb-column-families";
-const REGISTRY_NAME: &str = "REGISTRY";
+pub(crate) const REGISTRY_NAME: &str = "REGISTRY";
 const REGISTRY_TEMP: &str = "REGISTRY.tmp";
 const REGISTRY_MAGIC: &[u8; 8] = b"FGCFREG1";
 const REGISTRY_VERSION: u32 = 1;
@@ -73,7 +73,10 @@ impl ColumnFamiliesSnapshot {
             .and_then(|(_, database, _)| database.resource_governor())
     }
 
-    fn entry(&self, id: ColumnFamilyId) -> Result<&(ColumnFamilyInfo, Arc<Database>, Snapshot)> {
+    pub(crate) fn entry(
+        &self,
+        id: ColumnFamilyId,
+    ) -> Result<&(ColumnFamilyInfo, Arc<Database>, Snapshot)> {
         self.entries
             .binary_search_by_key(&id.get(), |(info, _, _)| info.id.get())
             .map(|index| &self.entries[index])
@@ -976,11 +979,11 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn registry_dir(root: &Path) -> PathBuf {
+pub(crate) fn registry_dir(root: &Path) -> PathBuf {
     root.join(REGISTRY_DIRECTORY)
 }
 
-fn family_path(root: &Path, id: u32) -> PathBuf {
+pub(crate) fn family_path(root: &Path, id: u32) -> PathBuf {
     registry_dir(root).join(format!("CF-{id:010}"))
 }
 

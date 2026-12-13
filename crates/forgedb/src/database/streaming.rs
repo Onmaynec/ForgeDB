@@ -1,6 +1,7 @@
 use super::background::BackgroundOwner;
 use super::group_commit::GroupCommit;
 use super::*;
+use crate::physical_checkpoint::LiveFile;
 
 /// Публичный Database wrapper с block-at-a-time SSTable scan и единым public write gate.
 #[derive(Debug)]
@@ -801,19 +802,8 @@ impl StreamingDatabase {
                 }
             }
             copy.filesystem.create_dir_all(destination)?;
-            let mut names = vec![
-                IDENTITY_FILE_NAME.to_owned(),
-                CURRENT_FILE_NAME.to_owned(),
-                forgedb_manifest::manifest_file_name(state.manifest.manifest_number),
-                wal_file_name(state.manifest.log_number),
-            ];
-            if let Some(number) = state.manifest.previous_log_number {
-                names.push(wal_file_name(number));
-            }
-            for table in state.version.files_in_read_order()? {
-                names.push(sst_file_name(table.metadata().file_number));
-            }
-            for name in names {
+            for file in Self::checkpoint_files(state)? {
+                let name = file.name();
                 copy.copy_file(&db.path().join(&name), &destination.join(&name))?;
             }
             copy.filesystem.sync_directory(destination)?;
@@ -824,6 +814,34 @@ impl StreamingDatabase {
             });
         }
         Ok(())
+    }
+
+    // Both checkpoint formats must select exactly the same authoritative files.
+    fn checkpoint_files(state: &DatabaseState) -> Result<Vec<LiveFile>> {
+        let mut files = vec![
+            LiveFile::Identity,
+            LiveFile::Current,
+            LiveFile::Manifest(state.manifest.manifest_number),
+            LiveFile::Wal(state.manifest.log_number),
+        ];
+        if let Some(number) = state.manifest.previous_log_number {
+            files.push(LiveFile::Wal(number));
+        }
+        for table in state.version.files_in_read_order()? {
+            files.push(LiveFile::Sst(table.metadata().file_number));
+        }
+        Ok(files)
+    }
+
+    pub(crate) fn offline_checkpoint_files(&self) -> Result<Vec<LiveFile>> {
+        if !self.inner.options.read_only {
+            return Err(Error::invalid_argument(
+                "source",
+                "требуется read-only открытие",
+            ));
+        }
+        let state = self.inner.lock_state()?;
+        Self::checkpoint_files(&state)
     }
 
     /// Explicit synchronous MANIFEST V2 checkpoint, preserving old WAL/SST files.

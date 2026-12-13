@@ -1,4 +1,5 @@
 """Проверка файловой совместимости с первым стабильным релизом."""
+import hashlib
 import os
 import argparse
 import subprocess
@@ -32,7 +33,7 @@ def verify(exe, db, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0", "v1.6.0"])
+    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0", "v1.6.0", "v1.7.0"])
     base = parser.parse_args().baseline
     current_target = ROOT / "target" / "release" / EXE
     run("cargo", "build", "--locked", "--release", "-p", "forgedb-cli")
@@ -79,6 +80,32 @@ def main():
             physical = root / "physical"
             run(current_target, "physical-checkpoint", db, physical)
             verify(previous, physical, expected)
+            # Старому движку передаётся уже собранная БД, без файлов INDEX.
+            repository = root / "backups"
+            run(current_target, "backup-create", db, repository, 1)
+            run(previous, "put", db, "increment", "new", "--sync")
+            run(current_target, "backup-create", db, repository, 2)
+            run(current_target, "backup-verify", repository, 2)
+            for number in (1, 2):
+                folder = repository / f"GEN-{number:06d}"
+                index = (folder / "INDEX").read_bytes()
+                if hashlib.sha256(index[:-32]).digest() != index[-32:]:
+                    raise RuntimeError("SHA-256 INDEX расходится с hashlib")
+                for blob in folder.iterdir():
+                    if blob.name != "INDEX" and hashlib.sha256(blob.read_bytes()).digest() not in index[:-32]:
+                        raise RuntimeError(f"Неверный SHA-256 файла {blob.name}")
+                target = root / f"incremental-{number}"
+                run(current_target, "backup-restore", repository, number, target)
+                verify(previous, target, {**expected, "increment": b"new" if number == 2 else b""})
+            if base == "v1.7.0":
+                compressed = root / "compressed"
+                run("cargo", "run", "--locked", "--release", "-p", "forgedb",
+                    "--example", "compressed_compat", "--", compressed)
+                run(current_target, "backup-create", compressed, root / "v2-repo", 1)
+                run(current_target, "backup-create", compressed, root / "v2-repo", 2)
+                run(current_target, "backup-restore", root / "v2-repo", 2, root / "v2-copy")
+                if output(previous, "get", root / "v2-copy", "compressed") != b"x" * 4096:
+                    raise RuntimeError("v1.7.0 не прочитала восстановленную SST V2")
             if base == "v1.6.0":
                 # V2 explicitly rejects older readers, with migration via logical export.
                 compressed = root / "compressed"
@@ -96,7 +123,7 @@ def main():
                 run(previous, "restore", compressed_archive, downgraded)
                 if output(previous, "get", downgraded, "compressed") != b"x" * 4096:
                     raise RuntimeError("Логическая миграция V2 → V1 не удалась")
-            print(f"Совместимость {base} ↔ текущая версия подтверждена: WAL, SST V1, CF, LOGICAL_ARCHIVE и physical checkpoint.")
+            print(f"Совместимость {base} ↔ текущая версия подтверждена: WAL, SST V1, CF, LOGICAL_ARCHIVE, physical checkpoint и incremental restore.")
         finally:
             # Worktree создан только этим тестом во временном каталоге.
             run("git", "worktree", "remove", "--force", old)

@@ -13,6 +13,30 @@ use crate::archive::{
 use crate::managed_fs::ManagedFs;
 use crate::{ColumnFamilyId, DatabaseId, Error, Result, SequenceNumber};
 
+/// Typed file coordinates. No path components come from a backup index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LiveFile {
+    Identity,
+    Current,
+    Manifest(u64),
+    Wal(u64),
+    Sst(u64),
+    Registry,
+}
+
+impl LiveFile {
+    pub(crate) fn name(self) -> String {
+        match self {
+            Self::Identity => forgedb_fs::IDENTITY_FILE_NAME.into(),
+            Self::Current => forgedb_manifest::CURRENT_FILE_NAME.into(),
+            Self::Manifest(n) => forgedb_manifest::manifest_file_name(n),
+            Self::Wal(n) => forgedb_wal::wal_file_name(n),
+            Self::Sst(n) => forgedb_sstable::sst_file_name(n),
+            Self::Registry => crate::column_families::REGISTRY_NAME.into(),
+        }
+    }
+}
+
 /// Bounds for a single physical checkpoint. Limits include copied file bytes,
 /// not filesystem allocation granularity, LOCK files or verification memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -211,6 +235,27 @@ pub(crate) fn stage_checkpoint(
     capture: impl FnOnce(&Path, &mut CheckpointCopy<'_>) -> Result<()>,
     readback: impl FnOnce(&Path, &PhysicalCheckpointReport) -> Result<()>,
 ) -> Result<PhysicalCheckpointReport> {
+    stage_directory(source, target, filesystem, "physical-checkpoint", |stage| {
+        let mut copy = CheckpointCopy {
+            filesystem,
+            limits,
+            report: PhysicalCheckpointReport::default(),
+        };
+        capture(stage, &mut copy)?;
+        readback(stage, &copy.report)?;
+        Ok(copy.report)
+    })
+}
+
+/// Prepare a private sibling, then publish exactly once. Never clean up a
+/// published target when the final parent sync has an uncertain outcome.
+pub(crate) fn stage_directory<T>(
+    source: &Path,
+    target: &Path,
+    filesystem: &ManagedFs,
+    suffix: &str,
+    prepare: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let target = absolute_destination(target)?;
     if target.starts_with(source) {
         return Err(Error::invalid_argument(
@@ -219,20 +264,14 @@ pub(crate) fn stage_checkpoint(
         ));
     }
     require_new_path(&target)?;
-    let stage: PathBuf = temporary_path(&target, "physical-checkpoint")?;
+    let stage: PathBuf = temporary_path(&target, suffix)?;
     fs::create_dir(&stage)
         .map_err(|e| Error::io("create_checkpoint_stage", Some(stage.clone()), e))?;
     let result = (|| {
-        let mut copy = CheckpointCopy {
-            filesystem,
-            limits,
-            report: PhysicalCheckpointReport::default(),
-        };
-        capture(&stage, &mut copy)?;
-        readback(&stage, &copy.report)?;
+        let report = prepare(&stage)?;
         filesystem.sync_directory(&stage)?;
         publish(filesystem, &stage, &target)?;
-        Ok(copy.report)
+        Ok(report)
     })();
     match result {
         Ok(report) => Ok(report),
