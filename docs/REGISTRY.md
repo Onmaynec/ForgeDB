@@ -1,12 +1,12 @@
-# Публикация Rust-пакетов ForgeDB
+# Publishing ForgeDB Rust packages
 
-[Документация](README.md) · [ForgeDB](../README.md)
+[Documentation](README.md) · [ForgeDB](../README.md)
 
-## Результат проверки имён
+## Historical name check
 
-29.11.2026 проверены точные пути официального sparse index `https://index.crates.io/` (префиксы fo/rg и on/ma). HTTP 200 означает существующую запись, HTTP 404 — отсутствие записи на момент проверки (не резервирование имени).
+On 2026-11-29, exact paths in the official sparse index https://index.crates.io/ (fo/rg and on/ma prefixes) were checked. HTTP 200 means an existing entry; HTTP 404 means no entry at the time, not a reservation. Recheck before publishing.
 
-| Исходный пакет | Индекс | Предложенное registry-имя | Индекс |
+| Source package | Index | Proposed registry name | Index |
 |---|---|---|---|
 | forgedb-core | 404 | onmaynec-forgedb-core | 404 |
 | forgedb-fs | 404 | onmaynec-forgedb-fs | 404 |
@@ -16,11 +16,11 @@
 | forgedb | 200 | onmaynec-forgedb | 404 |
 | forgedb-cli | 404 | onmaynec-forgedb-cli | 404 |
 
-Прямое переименование исходного `[package].name` сломало бы Git-зависимости, поэтому оно не применяется. Источник и имя GitHub-репозитория сохраняются. Все исходные manifests имеют `publish = false`, чтобы не отправить пакет под чужим именем.
+Renaming the original package names would break Git dependencies, so source names and the repository name remain unchanged. Source manifests use publish = false to prevent accidental publication under unrelated names.
 
-## Подготовка отдельной сборки
+## Prepare a separate workspace
 
-Используйте актуальный проверенный Git tag и новый каталог вне checkout:
+Use a verified Git tag and a new directory outside the checkout:
 
 ```bash
 python scripts/prepare_registry.py --check-names
@@ -30,9 +30,9 @@ cargo metadata --locked --offline --no-deps --format-version 1
 cargo test --locked --workspace --all-features
 ```
 
-Скрипт формирует отдельные manifests с package names `onmaynec-*`, точными версиями внутренних зависимостей, aliases старых crate names и явными именами библиотек; сохраняет имя CLI `forgedb`. Данные, API и исходный checkout не меняются.
+The script generates separate manifests using onmaynec-* package names, exact internal dependency versions, aliases for old crate names and explicit library names. The CLI remains forgedb. Data, APIs and the original checkout are unchanged.
 
-## Порядок публикации (после подтверждения прав и доступности имён)
+## Publication order (after verifying ownership and name availability)
 
 1. onmaynec-forgedb-core
 2. onmaynec-forgedb-fs
@@ -42,20 +42,22 @@ cargo test --locked --workspace --all-features
 6. onmaynec-forgedb
 7. onmaynec-forgedb-cli
 
-Для каждого пакета: `cargo package -p <имя> --list`, `cargo publish -p <имя> --dry-run`, проверка содержимого и лицензии, затем намеренная публикация уполномоченным владельцем. Cargo registry должен проиндексировать зависимости перед следующим пакетом. При конфликте имени, ошибке dry-run или отсутствующем разрешении остановиться. Не использовать чужие имена, не помещать API-токены в файлы проекта.
+For each package, run cargo package -p NAME --list, cargo publish -p NAME --dry-run, inspect contents and licenses, then publish deliberately as an authorized owner. Wait for registry indexing before publishing dependents. Stop on name conflicts, dry-run failures or missing permissions. Never use another project's name or place API tokens in project files.
 
-Пакеты ещё не опубликованы. Пример будущей зависимости (только после фактической публикации):
+Authenticate locally using cargo login according to the [Cargo publishing guide](https://doc.rust-lang.org/cargo/reference/publishing.html). Do not share the token. Publishing is permanent for a package/version.
 
-```toml
-[dependencies]
-forgedb = { package = "onmaynec-forgedb", version = "1.0.1" }
-```
-
-Существующая зависимость сохраняется:
+The packages have not been published by this migration. Future dependency example, only after actual publication and verification:
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.0.1" }
+forgedb = { package = "onmaynec-forgedb", version = "1.10.0" }
 ```
 
-[Задача #27](https://github.com/Onmaynec/ForgeDB/issues/27) закрыта как отложенная. Публикация и проверка установленного registry crate не выполнены; ограничение остаётся.
+Existing dependency:
+
+```toml
+[dependencies]
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.10.0" }
+```
+
+[Issue #27](https://github.com/Onmaynec/ForgeDB/issues/27) was closed as deferred. Registry publication and installed-crate verification remain pending in [issue #83](https://github.com/Onmaynec/ForgeDB/issues/83).
