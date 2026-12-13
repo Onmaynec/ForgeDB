@@ -199,6 +199,7 @@ impl StorageEngine {
                 pending_flush,
                 flush_in_progress: false,
                 wal,
+                pitr: None,
                 manifest_writer,
                 manifest,
                 version,

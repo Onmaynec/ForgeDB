@@ -1,6 +1,8 @@
 # ADR 0032 — Физические checkpoints, incremental backup и PITR
 
-**Статус:** full physical checkpoint принят; incremental/PITR — проект.
+Физический checkpoint принят. Последующие решения для инкрементальных
+копий и PITR зафиксированы в [ADR 0033](0033-incremental-backup.md) и
+[ADR 0034](0034-point-in-time-recovery.md). Ниже сохранён исходный проект.
 
 ## Full checkpoint
 Каталог назначения отсутствует, находится вне source root и имеет существующий

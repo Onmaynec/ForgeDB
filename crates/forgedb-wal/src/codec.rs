@@ -216,6 +216,15 @@ impl WalCodec {
         Ok(frame)
     }
 
+    /// Проверяет и декодирует ровно один полный кадр WAL V1 без заголовка файла.
+    pub fn decode_frame(frame: &[u8], limits: &Limits) -> Result<WalBatch> {
+        limits.validate()?;
+        let (header, payload) = frame
+            .split_first_chunk::<WAL_FRAME_HEADER_SIZE>()
+            .ok_or_else(|| Error::corruption("WAL frame", "усечён заголовок кадра"))?;
+        Self::decode_complete_frame(header, payload, limits)
+    }
+
     /// Проверяет фиксированную часть кадра до выделения памяти под payload.
     pub(crate) fn decode_frame_header(
         input: &[u8; WAL_FRAME_HEADER_SIZE],
