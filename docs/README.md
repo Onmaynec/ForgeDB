@@ -14,6 +14,7 @@
 ## Начало работы
 
 - [Первый запуск на Windows и Linux](QUICKSTART.md)
+- [CLI troubleshooting (English)](CLI_TROUBLESHOOTING.md)
 - [Сайт ForgeDB на GitHub Pages](../site/README.md)
 - [FQL V1: команды, скрипты и консоль](FQL.md)
 - [Настройка движка и лимитов](OPTIONS.md)
