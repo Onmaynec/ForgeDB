@@ -176,7 +176,7 @@ def main() -> int:
         encoding="utf-8",
         errors="replace",
     )
-    peak_rss = 0
+    peak_rss = peak_rss_bytes(process.pid) or 0
     deadline = started + args.seconds + 600
     while process.poll() is None:
         observed = peak_rss_bytes(process.pid)
@@ -193,7 +193,7 @@ def main() -> int:
             raise TimeoutError(
                 f"churn benchmark exceeded {args.seconds + 600}s; output: {output[-4000:]}"
             )
-        time.sleep(0.1)
+        time.sleep(0.05)
     output = process.communicate()[0] if process.stdout else ""
     elapsed = time.monotonic() - started
     if process.returncode != 0:
