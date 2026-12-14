@@ -200,10 +200,6 @@ def main() -> int:
         raise subprocess.CalledProcessError(process.returncode, command, output=output)
 
     metrics = parse_metrics(output)
-    if os.name != "nt":
-        try:
-        except (ImportError, OSError, ValueError):
-            pass
 
     gates = {
         "max_rss_mb": args.max_rss_mb,
