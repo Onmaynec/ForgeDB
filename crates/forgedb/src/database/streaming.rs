@@ -12,16 +12,6 @@ pub struct StreamingDatabase {
     group_commit: Option<Arc<GroupCommit>>,
 }
 
-fn ordered_entries(
-    mut entries: Vec<forgedb_sstable::TableEntry>,
-    reverse: bool,
-) -> Vec<forgedb_sstable::TableEntry> {
-    if reverse {
-        entries.reverse();
-    }
-    entries
-}
-
 impl StreamingDatabase {
     #[cfg(test)]
     pub(super) fn from_test_inner(inner: StorageEngine) -> Self {
@@ -648,49 +638,61 @@ impl StreamingDatabase {
         self.inner.ensure_open()?;
         let owned_range = OwnedRange::from_range(&range)?;
         let limits = self.inner.options.limits()?;
-        let (lock_lease, snapshot, version, mut sources, memory_lease) =
-            {
-                let state = self.inner.lock_state()?;
-                let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
-                let memory_lease =
-                    if let Some(governor) = &self.inner.filesystem.0 {
-                        reserve(
-                            Some(&governor.iterators),
-                            state
-                                .mutable
-                                .range_charge(&owned_range, snapshot)
-                                .saturating_add(state.pending_flush.as_ref().map_or(0, |p| {
-                                    p.memtable.range_charge(&owned_range, snapshot)
-                                })),
-                        )?
-                    } else {
-                        None
-                    };
-                let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = vec![(
-                    0,
-                    Box::new(crate::entry_cursor::VecEntryCursor::new(ordered_entries(
-                        state.mutable.range_entries(&owned_range, snapshot),
-                        reverse,
-                    ))),
-                )];
-                if let Some(pending) = &state.pending_flush {
-                    sources.push((
-                        1,
-                        Box::new(crate::entry_cursor::VecEntryCursor::new(ordered_entries(
-                            pending.memtable.range_entries(&owned_range, snapshot),
-                            reverse,
-                        ))),
-                    ));
+        let (lock_lease, snapshot, version, mut sources, memory_lease) = {
+            let state = self.inner.lock_state()?;
+            let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
+            let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> =
+                Vec::new();
+            let memory_lease = if snapshot.is_some() && read_options.limit != Some(0) {
+                let iterator_budget = self
+                    .inner
+                    .filesystem
+                    .0
+                    .as_ref()
+                    .map(|governor| Arc::clone(&governor.iterators));
+                let cursor_count = state.mutable.cursor_count().saturating_add(
+                    state
+                        .pending_flush
+                        .as_ref()
+                        .map_or(0, |pending| pending.memtable.cursor_count()),
+                );
+                let metadata_charge = owned_range
+                    .bound_bytes()
+                    .saturating_mul(2)
+                    .saturating_add(cursor_count.saturating_mul(256));
+                let lease = reserve(iterator_budget.as_ref(), metadata_charge)?;
+
+                for cursor in state.mutable.entry_cursors(
+                    &owned_range,
+                    reverse,
+                    iterator_budget.clone(),
+                )? {
+                    let priority = sources.len();
+                    sources.push((priority, cursor));
                 }
-                (
-                    state.read_lock_lease()?,
-                    snapshot,
-                    Arc::clone(&state.version),
-                    sources,
-                    memory_lease,
-                )
+                if let Some(pending) = &state.pending_flush {
+                    for cursor in pending.memtable.entry_cursors(
+                        &owned_range,
+                        reverse,
+                        iterator_budget.clone(),
+                    )? {
+                        let priority = sources.len();
+                        sources.push((priority, cursor));
+                    }
+                }
+                lease
+            } else {
+                None
             };
-        if snapshot.is_none() {
+            (
+                state.read_lock_lease()?,
+                snapshot,
+                Arc::clone(&state.version),
+                sources,
+                memory_lease,
+            )
+        };
+        if snapshot.is_none() || read_options.limit == Some(0) {
             return Ok(DbIterator::empty(snapshot, read_options.limit));
         }
 
