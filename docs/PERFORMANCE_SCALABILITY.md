@@ -125,6 +125,29 @@ Duration относится к churn фазе, не к initial load/verify. P95/
 по последним 4096 batch iterations. Это команды для дальнейшей приёмки,
 не результаты состоявшихся длительных прогонов.
 
+## Extended churn soak (manual)
+
+The regular pull-request workload remains a short smoke test. For longer
+resource and amplification observations, dispatch the
+[Extended churn soak](../.github/workflows/extended-soak.yml) workflow.
+
+The workflow runs the same deterministic churn workload on Windows and Linux.
+It records the requested and actual duration, host/toolchain metadata, P95/P99
+batch latency, committed payload, flush and compaction byte counters,
+SST write amplification, merge/retirement read estimate, live-SST space
+amplification and peak RSS. Each OS uploads its raw JSON report.
+
+Default workload: 65,536 keys, 512-byte values and 60 minutes. The duration may
+be set from 1 second to 4 hours. Optional RSS, write-amplification,
+merge-read-amplification and live-space limits are caller-supplied; a value of
+zero disables that gate. This avoids inventing universal thresholds for
+heterogeneous hosted runners.
+
+The report is a workload-specific measurement, not an SLA. Compare runs only
+when OS image, hardware class, toolchain, key count, value size, duration and
+gate settings are equivalent. Longer multi-hour runs still need repeated
+independent hosts before they can support a release-level performance claim.
+
 ## Зафиксированный локальный результат
 
 Медиана трёх независимых запусков focused gate в Linux sandbox, Rust 1.89.0.
