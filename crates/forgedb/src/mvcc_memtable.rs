@@ -28,7 +28,7 @@ pub(crate) enum MemLookup {
 pub(crate) struct PreparedBatch {
     changes: Vec<TableEntry>,
     memory_usage: usize,
-    charge: Arc<Mutex<Option<Lease>>>,
+    charge: Option<Lease>,
 }
 
 /// MVCC memtable: user key по возрастанию, sequence и value type по убыванию.
@@ -44,7 +44,7 @@ pub(crate) struct MvccMemTable {
     max_frozen: usize,
     memory_usage: usize,
     budget: Option<Arc<Budget>>,
-    charge: Option<Lease>,
+    charge: Arc<Mutex<Option<Lease>>>,
 }
 
 impl MvccMemTable {
