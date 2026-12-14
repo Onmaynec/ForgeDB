@@ -144,9 +144,9 @@ fn main() -> Result<()> {
                     }
                     count += 1;
                     expected = if reverse {
-                        expected.checked_sub(1).unwrap_or(u32::MAX)
+                        expected.saturating_sub(1)
                     } else {
-                        expected.checked_add(1).unwrap_or(u32::MAX)
+                        expected.saturating_add(1)
                     };
                 }
                 if count != rows {
