@@ -395,13 +395,13 @@ impl StreamingDatabase {
                     state
                         .mutable
                         .with_get_at(key, snapshot, |value| match value {
-                        Some(value) => fill_multi_get(
-                            &mut results,
-                            group,
-                            std::borrow::Cow::Borrowed(value),
-                            &mut used,
-                            budget,
-                        ),
+                            Some(value) => fill_multi_get(
+                                &mut results,
+                                group,
+                                std::borrow::Cow::Borrowed(value),
+                                &mut used,
+                                budget,
+                            ),
                             None => Ok(()),
                         })?;
                 if let Some(result) = mutable_lookup {
@@ -414,12 +414,12 @@ impl StreamingDatabase {
                         pending
                             .memtable
                             .with_get_at(key, snapshot, |value| match value {
-                            Some(value) => fill_multi_get(
-                                &mut results,
-                                group,
-                                std::borrow::Cow::Borrowed(value),
-                                &mut used,
-                                budget,
+                                Some(value) => fill_multi_get(
+                                    &mut results,
+                                    group,
+                                    std::borrow::Cow::Borrowed(value),
+                                    &mut used,
+                                    budget,
                                 ),
                                 None => Ok(()),
                             })?;
