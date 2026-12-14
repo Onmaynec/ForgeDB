@@ -365,9 +365,12 @@ impl MemTableEntryCursor {
         };
 
         // Reserve before allocating the current entry and its ordering bookmark.
-        let key_bytes = key.user_key().len().saturating_mul(2);
-        let charge = entry_charge(key_bytes, value.len())
-            .saturating_add(std::mem::size_of::<InternalKey>());
+        // Account the cursor-owned entry, current ordering key, bookmark,
+        // merge-heap key and DbIterator's per-source ordering bookmark.
+        let key_bytes = key.user_key().len().saturating_mul(5);
+        let charge = entry_charge(key_bytes, value.len()).saturating_add(
+            std::mem::size_of::<InternalKey>().saturating_mul(3),
+        );
         let lease = reserve(self.budget.as_ref(), charge)?;
         let current_key = key.clone();
         let bookmark_key = key.clone();
