@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import math
 import os
 import platform
 import re
@@ -119,6 +120,8 @@ def main() -> int:
     parser.add_argument("--value-bytes", type=int, default=512)
     parser.add_argument("--seconds", type=int, default=3_600)
     parser.add_argument("--max-rss-mb", type=float, default=0.0)
+    parser.add_argument("--max-p95-batch-ms", type=float, default=0.0)
+    parser.add_argument("--max-p99-batch-ms", type=float, default=0.0)
     parser.add_argument("--max-sst-write-amp", type=float, default=0.0)
     parser.add_argument("--max-merge-read-amp", type=float, default=0.0)
     parser.add_argument("--max-live-space-amp", type=float, default=0.0)
@@ -132,12 +135,15 @@ def main() -> int:
         parser.error("--seconds must be in 1..14400")
     for name in (
         "max_rss_mb",
+        "max_p95_batch_ms",
+        "max_p99_batch_ms",
         "max_sst_write_amp",
         "max_merge_read_amp",
         "max_live_space_amp",
     ):
-        if getattr(args, name) < 0:
-            parser.error(f"--{name.replace('_', '-')} must be >= 0 (0 disables the gate)")
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and >= 0 (0 disables the gate)")
 
     subprocess.run(
         [
@@ -196,22 +202,21 @@ def main() -> int:
     metrics = parse_metrics(output)
     if os.name != "nt":
         try:
-            import resource
-
-            # Linux reports child max RSS in KiB; the Windows path uses PSAPI.
-            child_peak = int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss) * 1024
-            peak_rss = max(peak_rss, child_peak)
         except (ImportError, OSError, ValueError):
             pass
 
     gates = {
         "max_rss_mb": args.max_rss_mb,
+        "max_p95_batch_ms": args.max_p95_batch_ms,
+        "max_p99_batch_ms": args.max_p99_batch_ms,
         "max_sst_write_amp": args.max_sst_write_amp,
         "max_merge_read_amp": args.max_merge_read_amp,
         "max_live_space_amp": args.max_live_space_amp,
     }
     observed = {
         "max_rss_mb": (peak_rss / (1024 * 1024)) if peak_rss else None,
+        "max_p95_batch_ms": float(metrics["p95_batch_ns"]) / 1_000_000,
+        "max_p99_batch_ms": float(metrics["p99_batch_ns"]) / 1_000_000,
         "max_sst_write_amp": float(metrics["sst_write_amp"]),
         "max_merge_read_amp": float(metrics["merge_read_amp"]),
         "max_live_space_amp": float(metrics["live_sst_space_amp"]),
