@@ -138,10 +138,10 @@ SST write amplification, merge/retirement read estimate, live-SST space
 amplification and peak RSS. Each OS uploads its raw JSON report.
 
 Default workload: 65,536 keys, 512-byte values and 60 minutes. The duration may
-be set from 1 second to 4 hours. Optional RSS, write-amplification,
-merge-read-amplification and live-space limits are caller-supplied; a value of
-zero disables that gate. This avoids inventing universal thresholds for
-heterogeneous hosted runners.
+be set from 1 second to 4 hours. Optional P95/P99 batch-latency, RSS,
+write-amplification, merge-read-amplification and live-space limits are
+caller-supplied; a value of zero disables that gate. This avoids inventing
+universal thresholds for heterogeneous hosted runners.
 
 The report is a workload-specific measurement, not an SLA. Compare runs only
 when OS image, hardware class, toolchain, key count, value size, duration and
