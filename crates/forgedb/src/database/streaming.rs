@@ -312,11 +312,16 @@ impl StreamingDatabase {
         let (_lease, snapshot, version) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
-            let mut value = state.mutable.get_at_ref(key, snapshot)?;
+            let mut value =
+                state
+                    .mutable
+                    .with_get_at(key, snapshot, |value| value.map(<[u8]>::to_vec))?;
             if value.is_none()
                 && let Some(pending) = &state.pending_flush
             {
-                value = pending.memtable.get_at_ref(key, snapshot)?;
+                value = pending
+                    .memtable
+                    .with_get_at(key, snapshot, |value| value.map(<[u8]>::to_vec))?;
             }
             if let Some(value) = value {
                 drop(state);
@@ -387,23 +392,41 @@ impl StreamingDatabase {
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
             for group in order.chunk_by(|a, b| keys[*a].as_ref() == keys[*b].as_ref()) {
                 let key = keys[group[0]].as_ref();
-                let mut lookup = state.mutable.get_at_ref(key, snapshot)?;
-                if lookup.is_none()
-                    && let Some(pending) = &state.pending_flush
-                {
-                    lookup = pending.memtable.get_at_ref(key, snapshot)?;
+                let mutable_lookup = state.mutable.with_get_at(key, snapshot, |value| {
+                    match value {
+                        Some(value) => fill_multi_get(
+                            &mut results,
+                            group,
+                            std::borrow::Cow::Borrowed(value),
+                            &mut used,
+                            budget,
+                        ),
+                        None => Ok(()),
+                    }
+                })?;
+                if let Some(result) = mutable_lookup {
+                    result?;
+                    continue;
                 }
-                match lookup {
-                    Some(Some(value)) => fill_multi_get(
-                        &mut results,
-                        group,
-                        std::borrow::Cow::Owned(value),
-                        &mut used,
-                        budget,
-                    )?,
-                    Some(None) => {}
-                    None => misses.push(group),
+
+                if let Some(pending) = &state.pending_flush {
+                    let pending_lookup =
+                        pending.memtable.with_get_at(key, snapshot, |value| match value {
+                            Some(value) => fill_multi_get(
+                                &mut results,
+                                group,
+                                std::borrow::Cow::Borrowed(value),
+                                &mut used,
+                                budget,
+                            ),
+                            None => Ok(()),
+                        })?;
+                    if let Some(result) = pending_lookup {
+                        result?;
+                        continue;
+                    }
                 }
+                misses.push(group);
             }
             (
                 state.read_lock_lease()?,
