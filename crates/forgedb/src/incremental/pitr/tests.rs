@@ -363,7 +363,6 @@ fn process_exit_between_rebase_steps_preserves_the_published_prefix() -> Test {
     Ok(())
 }
 
-
 #[test]
 fn prune_rejects_stale_plan_after_new_committed_point() -> Test {
     let case = ready_for_prune()?;
