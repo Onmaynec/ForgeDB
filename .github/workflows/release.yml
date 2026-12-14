@@ -188,13 +188,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          archive="dist/forgedb-$TAG-linux-x86_64.tar.gz"
+          archive="forgedb-$TAG-linux-x86_64.tar.gz"
           python3 scripts/create_release_archive.py \
             --binary target/release/forgedb \
-            --output "$archive" \
+            --output "dist/$archive" \
             --format tar.gz \
             --source-date-epoch "$SOURCE_DATE_EPOCH"
-          sha256sum "$archive" > "$archive.sha256"
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
       - name: Windows deterministic archive and SHA-256
         if: runner.os == 'Windows'
         shell: pwsh
