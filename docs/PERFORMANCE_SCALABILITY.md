@@ -125,6 +125,35 @@ Duration относится к churn фазе, не к initial load/verify. P95/
 по последним 4096 batch iterations. Это команды для дальнейшей приёмки,
 не результаты состоявшихся длительных прогонов.
 
+## Independent read-path benchmark (v1.12.0)
+
+The independent runner records raw trial output and host/toolchain metadata for
+mutable and SST-backed point-range scans, point GET, MultiGet, full forward and
+reverse scans, plus transaction GET. P50/P95/P99 latency and iterator peak
+bytes are emitted per workload.
+
+Run it locally from the repository root:
+
+```sh
+python scripts/benchmark_independent.py --rows 20000 --queries 500 --trials 5 --output target/independent-benchmarks.json
+```
+
+The same command works in PowerShell. The runner builds the release benchmark
+example with `cargo build --locked` and writes a JSON report containing raw
+trials and environment metadata.
+
+The companion
+[`independent-benchmarks.yml`](../.github/workflows/independent-benchmarks.yml)
+defines equivalent Windows and Linux jobs. GitHub only exposes
+`workflow_dispatch` after the workflow file is present on the repository's
+default branch. Until this workflow is intentionally promoted from
+`develop` to `main`, use the local command above; this work does not update
+`main`.
+
+A report is a measurement artifact, not a release gate. Compare trials only
+under equivalent workload and host conditions; do not infer cross-platform
+performance from shared hosted-runner timings alone.
+
 ## Зафиксированный локальный результат
 
 Медиана трёх независимых запусков focused gate в Linux sandbox, Rust 1.89.0.
