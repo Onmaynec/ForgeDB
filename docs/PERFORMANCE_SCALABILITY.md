@@ -143,6 +143,23 @@ write-amplification, merge-read-amplification and live-space limits are
 caller-supplied; a value of zero disables that gate. This avoids inventing
 universal thresholds for heterogeneous hosted runners.
 
+Run the same workload locally from the repository root (PowerShell and
+POSIX shells):
+
+```sh
+python scripts/benchmark_soak.py --rows 65536 --value-bytes 512 --seconds 3600 --output target/soak-report.json
+```
+
+Add caller-selected limits as needed, for example
+`--max-p95-batch-ms 5 --max-p99-batch-ms 20 --max-rss-mb 2048`.
+The script builds the locked release churn example, samples the child process
+RSS and emits a raw JSON report. A zero limit disables that gate.
+
+GitHub only exposes `workflow_dispatch` after the workflow file is present
+on the repository's default branch. Until this workflow is intentionally
+promoted from `develop` to `main`, use the local command above; this work
+does not update `main`.
+
 The report is a workload-specific measurement, not an SLA. Compare runs only
 when OS image, hardware class, toolchain, key count, value size, duration and
 gate settings are equivalent. Longer multi-hour runs still need repeated
