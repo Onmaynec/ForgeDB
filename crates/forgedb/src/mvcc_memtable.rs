@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::ops::Bound;
-use std::sync::{Arc, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 use crate::entry_cursor::EntryCursor;
 use crate::iterator::OwnedRange;
@@ -28,7 +28,7 @@ pub(crate) enum MemLookup {
 pub(crate) struct PreparedBatch {
     changes: Vec<TableEntry>,
     memory_usage: usize,
-    charge: Option<Lease>,
+    charge: Arc<Mutex<Option<Lease>>>,
 }
 
 /// MVCC memtable: user key по возрастанию, sequence и value type по убыванию.
@@ -218,10 +218,14 @@ impl MvccMemTable {
             self.frozen.push(previous);
         }
         if let Some(charge) = prepared.charge {
-            if let Some(existing) = &mut self.charge {
+            let mut retained = self
+                .charge
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(existing) = &mut *retained {
                 existing.absorb(charge);
             } else {
-                self.charge = Some(charge);
+                *retained = Some(charge);
             }
         }
         Ok(())
@@ -309,6 +313,8 @@ struct MemTableEntryCursor {
     current: Option<TableEntry>,
     budget: Option<Arc<Budget>>,
     lease: Option<Lease>,
+    // Keep the entire memtable reservation alive while this cursor pins a layer.
+    _memtable_charge: Arc<Mutex<Option<Lease>>>,
 }
 
 impl MemTableEntryCursor {
@@ -317,6 +323,7 @@ impl MemTableEntryCursor {
         start_user_key: Option<&[u8]>,
         reverse: bool,
         budget: Option<Arc<Budget>>,
+        memtable_charge: Arc<Mutex<Option<Lease>>>,
     ) -> Result<Self> {
         let start = if reverse {
             start_user_key.and_then(last_bound)
@@ -332,6 +339,7 @@ impl MemTableEntryCursor {
             current: None,
             budget,
             lease: None,
+            _memtable_charge: memtable_charge,
         };
         cursor.load_next()?;
         Ok(cursor)
