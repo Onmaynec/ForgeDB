@@ -371,12 +371,8 @@ fn prune_rejects_stale_plan_after_new_committed_point() -> Test {
         keep_segments: 1,
         before_unix_ms: None,
     };
-    let stale = crate::plan_pitr_prune(
-        &history,
-        policy,
-        Options::default(),
-        PitrLimits::default(),
-    )?;
+    let stale =
+        crate::plan_pitr_prune(&history, policy, Options::default(), PitrLimits::default())?;
     assert_eq!(stale.latest_point, 3);
 
     // Advance the committed PITR head after planning. Applying the old plan
@@ -390,13 +386,10 @@ fn prune_rejects_stale_plan_after_new_committed_point() -> Test {
     db.put(ROOT, b"k", [4], SYNC)?;
     db.close()?;
     assert_eq!(case.info()?.point, 4);
-    assert!(crate::apply_pitr_prune(
-        &history,
-        &stale,
-        Options::default(),
-        PitrLimits::default(),
-    )
-    .is_err());
+    assert!(
+        crate::apply_pitr_prune(&history, &stale, Options::default(), PitrLimits::default(),)
+            .is_err()
+    );
 
     // The failed stale-plan attempt must leave every published restore point
     // available and preserve the latest committed value.
@@ -415,12 +408,8 @@ fn prune_rejects_stale_plan_after_new_committed_point() -> Test {
         restored.close()?;
     }
 
-    let fresh = crate::plan_pitr_prune(
-        &history,
-        policy,
-        Options::default(),
-        PitrLimits::default(),
-    )?;
+    let fresh =
+        crate::plan_pitr_prune(&history, policy, Options::default(), PitrLimits::default())?;
     assert_eq!(fresh.latest_point, 4);
     Ok(())
 }
