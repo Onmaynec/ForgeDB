@@ -118,6 +118,10 @@ def main() -> int:
     parser.add_argument("--rows", type=int, default=65_536)
     parser.add_argument("--value-bytes", type=int, default=512)
     parser.add_argument("--seconds", type=int, default=3_600)
+    parser.add_argument("--max-rss-mb", type=float, default=0.0)
+    parser.add_argument("--max-sst-write-amp", type=float, default=0.0)
+    parser.add_argument("--max-merge-read-amp", type=float, default=0.0)
+    parser.add_argument("--max-live-space-amp", type=float, default=0.0)
     parser.add_argument("--output", type=Path, default=Path("target/soak-report.json"))
     args = parser.parse_args()
     if not 1_024 <= args.rows <= 1_000_000:
@@ -126,6 +130,14 @@ def main() -> int:
         parser.error("--value-bytes must be in 1..1048576")
     if not 1 <= args.seconds <= 14_400:
         parser.error("--seconds must be in 1..14400")
+    for name in (
+        "max_rss_mb",
+        "max_sst_write_amp",
+        "max_merge_read_amp",
+        "max_live_space_amp",
+    ):
+        if getattr(args, name) < 0:
+            parser.error(f"--{name.replace('_', '-')} must be >= 0 (0 disables the gate)")
 
     subprocess.run(
         [
@@ -192,6 +204,26 @@ def main() -> int:
         except (ImportError, OSError, ValueError):
             pass
 
+    gates = {
+        "max_rss_mb": args.max_rss_mb,
+        "max_sst_write_amp": args.max_sst_write_amp,
+        "max_merge_read_amp": args.max_merge_read_amp,
+        "max_live_space_amp": args.max_live_space_amp,
+    }
+    observed = {
+        "max_rss_mb": (peak_rss / (1024 * 1024)) if peak_rss else None,
+        "max_sst_write_amp": float(metrics["sst_write_amp"]),
+        "max_merge_read_amp": float(metrics["merge_read_amp"]),
+        "max_live_space_amp": float(metrics["live_sst_space_amp"]),
+    }
+    violations = []
+    for gate, limit in gates.items():
+        value = observed[gate]
+        if limit > 0 and value is None:
+            violations.append(f"{gate}: metric unavailable (limit {limit})")
+        elif limit > 0 and value is not None and value > limit:
+            violations.append(f"{gate}: {value:.4f} exceeds {limit:.4f}")
+
     report: dict[str, Any] = {
         "schema_version": 1,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -216,6 +248,15 @@ def main() -> int:
         },
         "peak_rss_bytes": peak_rss or None,
         "metrics": metrics,
+        "gates": {
+            name: {
+                "limit": gates[name],
+                "observed": observed[name],
+                "enabled": gates[name] > 0,
+            }
+            for name in gates
+        },
+        "gate_violations": violations,
         "raw_output": output,
         "notes": [
             "Amplification values are workload-specific measurements, not universal SLAs.",
@@ -236,7 +277,9 @@ def main() -> int:
         f"live_sst_space_amp={metrics['live_sst_space_amp']} "
         f"peak_rss_bytes={peak_rss or 'unavailable'}"
     )
-    return 0
+    for violation in violations:
+        print(f"SOAK_GATE_FAILED: {violation}", file=sys.stderr)
+    return 1 if violations else 0
 
 
 if __name__ == "__main__":
