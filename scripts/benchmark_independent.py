@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-METRIC_PATTERN = re.compile(r"(p50_ns|p95_ns|p99_ns|iterator_peak_bytes)=(\\d+)")
+METRIC_PATTERN = re.compile(r"(p50_ns|p95_ns|p99_ns|iterator_peak_bytes)=(\d+)")
 
 
 def command_output(command: list[str]) -> str:
@@ -184,7 +184,7 @@ def main() -> int:
 
     output = args.output if args.output.is_absolute() else ROOT / args.output
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2) + "\\n", encoding="utf-8")
+    output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"benchmark_report={output}")
     for mode, metrics in aggregates.items():
         print(
