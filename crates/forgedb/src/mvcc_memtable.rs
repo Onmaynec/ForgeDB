@@ -1,6 +1,9 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::ops::Bound;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
 
+use crate::entry_cursor::EntryCursor;
+use crate::iterator::OwnedRange;
 use crate::resources::{Budget, Lease, reserve};
 
 use forgedb_core::{
@@ -10,6 +13,8 @@ use forgedb_core::{
 use forgedb_sstable::TableEntry;
 
 const ENTRY_OVERHEAD_BYTES: usize = 72;
+
+type MemTableLayer = Arc<RwLock<BTreeMap<InternalKey, Vec<u8>>>>;
 
 /// Результат snapshot-aware lookup в памяти.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,11 +32,14 @@ pub(crate) struct PreparedBatch {
 }
 
 /// MVCC memtable: user key по возрастанию, sequence и value type по убыванию.
+///
+/// Layers are independently addressable. A scan cursor keeps an Arc to one layer
+/// and seeks its next item under a short read lock; it never materializes a range.
 #[derive(Debug, Default)]
 pub(crate) struct MvccMemTable {
-    entries: BTreeMap<InternalKey, Vec<u8>>,
+    entries: MemTableLayer,
     // Whole batches only. Layers share one WAL and a single governor lease.
-    frozen: Vec<BTreeMap<InternalKey, Vec<u8>>>,
+    frozen: Vec<MemTableLayer>,
     layer_bytes: usize,
     max_frozen: usize,
     memory_usage: usize,
@@ -72,51 +80,83 @@ impl MvccMemTable {
         self.frozen.len()
     }
 
-    fn tables(&self) -> impl Iterator<Item = &BTreeMap<InternalKey, Vec<u8>>> {
-        std::iter::once(&self.entries).chain(self.frozen.iter().rev())
+    fn table_layers(&self) -> Vec<MemTableLayer> {
+        std::iter::once(Arc::clone(&self.entries))
+            .chain(self.frozen.iter().rev().cloned())
+            .collect()
+    }
+
+    fn read_layer(
+        layer: &MemTableLayer,
+    ) -> Result<RwLockReadGuard<'_, BTreeMap<InternalKey, Vec<u8>>>> {
+        layer.read().map_err(|_| Error::InternalInvariant {
+            invariant: "I-MEMTABLE-LAYER-LOCK",
+            reason: "memtable layer read lock poisoned".to_owned(),
+        })
     }
 
     fn lookup(
         &self,
         user_key: &[u8],
         snapshot: SequenceNumber,
-    ) -> Option<(&InternalKey, &Vec<u8>)> {
-        if self.is_empty() {
-            return None;
-        }
-        let bound = lookup_bound(user_key, snapshot)?;
-        self.tables().find_map(|table| {
-            table
-                .range(&bound..)
+    ) -> Result<Option<(InternalKey, Vec<u8>)>> {
+        let Some(bound) = lookup_bound(user_key, snapshot) else {
+            return Ok(None);
+        };
+        for table in self.table_layers() {
+            let entries = Self::read_layer(&table)?;
+            if let Some((key, value)) = entries
+                .range(bound.clone()..)
                 .next()
-                .filter(|(k, _)| k.user_key() == user_key)
+                .filter(|(key, _)| key.user_key() == user_key)
+            {
+                return Ok(Some((key.clone(), value.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn get_at(
+        &self,
+        user_key: &[u8],
+        snapshot: Option<SequenceNumber>,
+    ) -> Result<MemLookup> {
+        let Some(snapshot) = snapshot else {
+            return Ok(MemLookup::Missing);
+        };
+        Ok(match self.lookup(user_key, snapshot)? {
+            None => MemLookup::Missing,
+            Some((key, _)) if key.value_type() == ValueType::Deletion => MemLookup::Tombstone,
+            Some((_, value)) => MemLookup::Value(value),
         })
     }
 
-    pub(crate) fn get_at(&self, user_key: &[u8], snapshot: Option<SequenceNumber>) -> MemLookup {
-        match self.get_at_ref(user_key, snapshot) {
-            None => MemLookup::Missing,
-            Some(None) => MemLookup::Tombstone,
-            Some(Some(value)) => MemLookup::Value(value.to_vec()),
-        }
-    }
-
+    /// Owned snapshot-aware lookup. The value is copied while the layer read
+    /// lock is held, so callers never retain a reference into a mutable layer.
     pub(crate) fn get_at_ref(
         &self,
         user_key: &[u8],
         snapshot: Option<SequenceNumber>,
-    ) -> Option<Option<&[u8]>> {
-        let (key, value) = self.lookup(user_key, snapshot?)?;
-        Some(match key.value_type() {
-            ValueType::Deletion => None,
-            ValueType::Value => Some(value.as_slice()),
-        })
+    ) -> Result<Option<Option<Vec<u8>>>> {
+        let Some(snapshot) = snapshot else {
+            return Ok(None);
+        };
+        let Some((key, value)) = self.lookup(user_key, snapshot)? else {
+            return Ok(None);
+        };
+        Ok(Some(if key.value_type() == ValueType::Deletion {
+            None
+        } else {
+            Some(value)
+        }))
     }
 
     /// B-tree seek instead of visiting every preceding user key.
-    pub(crate) fn latest_sequence(&self, user_key: &[u8]) -> Option<SequenceNumber> {
-        self.lookup(user_key, SequenceNumber::new(u64::MAX).ok()?)
-            .map(|(key, _)| key.sequence())
+    pub(crate) fn latest_sequence(&self, user_key: &[u8]) -> Result<Option<SequenceNumber>> {
+        let Some(maximum) = SequenceNumber::new(u64::MAX).ok() else {
+            return Ok(None);
+        };
+        Ok(self.lookup(user_key, maximum)?.map(|(key, _)| key.sequence()))
     }
 
     pub(crate) fn prepare(
@@ -158,15 +198,22 @@ impl MvccMemTable {
         })
     }
 
-    pub(crate) fn apply(&mut self, prepared: PreparedBatch) {
-        for entry in prepared.changes {
-            self.entries.insert(entry.internal_key, entry.value);
+    pub(crate) fn apply(&mut self, prepared: PreparedBatch) -> Result<()> {
+        {
+            let mut entries = self.entries.write().map_err(|_| Error::InternalInvariant {
+                invariant: "I-MEMTABLE-LAYER-LOCK",
+                reason: "memtable layer write lock poisoned".to_owned(),
+            })?;
+            for entry in prepared.changes {
+                entries.insert(entry.internal_key, entry.value);
+            }
         }
         self.memory_usage = prepared.memory_usage;
         if self.frozen.len() < self.max_frozen
             && self.memory_usage >= self.layer_bytes.saturating_mul(self.frozen.len() + 1)
         {
-            self.frozen.push(std::mem::take(&mut self.entries));
+            let previous = std::mem::replace(&mut self.entries, Arc::default());
+            self.frozen.push(previous);
         }
         if let Some(charge) = prepared.charge {
             if let Some(existing) = &mut self.charge {
@@ -175,11 +222,7 @@ impl MvccMemTable {
                 self.charge = Some(charge);
             }
         }
-    }
-
-    #[must_use]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.frozen.is_empty()
+        Ok(())
     }
 
     #[must_use]
@@ -187,99 +230,175 @@ impl MvccMemTable {
         self.memory_usage
     }
 
-    fn entries_in_range<'a>(
-        &'a self,
-        range: &'a crate::iterator::OwnedRange,
-        snapshot: Option<SequenceNumber>,
-    ) -> impl Iterator<Item = (&'a InternalKey, &'a Vec<u8>)> {
-        use std::ops::Bound;
+    pub(crate) fn cursor_count(&self) -> usize {
+        1usize.saturating_add(self.frozen.len())
+    }
+
+    /// Creates one lazy, seek-based cursor for each mutable/immutable layer.
+    /// Each cursor retains at most one entry and one ordering bookmark.
+    pub(crate) fn entry_cursors(
+        &self,
+        range: &OwnedRange,
+        reverse: bool,
+        budget: Option<Arc<Budget>>,
+    ) -> Result<Vec<Box<dyn EntryCursor>>> {
         let (lower, upper) = range.pruning_bounds();
-        let lower = lower.and_then(|key| lookup_bound(key, SequenceNumber::new(u64::MAX).ok()?));
-        let upper = upper.and_then(|key| {
-            InternalKey::new(
-                ColumnFamilyId::DEFAULT,
-                key,
-                SequenceNumber::FIRST,
-                ValueType::Deletion,
-                &Limits {
-                    max_key_size: key.len(),
-                    ..Limits::default()
-                },
-            )
-            .ok()
-        });
-        self.tables()
-            .flat_map(move |table| {
-                table.range((
-                    lower.as_ref().map_or(Bound::Unbounded, Bound::Included),
-                    upper.as_ref().map_or(Bound::Unbounded, Bound::Included),
-                ))
+        let start = if reverse { upper } else { lower };
+        self.table_layers()
+            .into_iter()
+            .map(|layer| {
+                Ok(
+                    Box::new(MemTableEntryCursor::new(
+                        layer,
+                        start,
+                        reverse,
+                        budget.clone(),
+                    )?) as Box<dyn EntryCursor>,
+                )
             })
-            .filter(move |(key, _)| {
-                range.contains(key.user_key()) && snapshot.is_some_and(|seq| key.sequence() <= seq)
-            })
+            .collect()
     }
 
     pub(crate) fn changed_in_range(
         &self,
-        range: &crate::iterator::OwnedRange,
+        range: &OwnedRange,
         after: Option<SequenceNumber>,
-    ) -> bool {
+    ) -> Result<bool> {
         let threshold = after.map_or(0, SequenceNumber::get);
-        self.entries_in_range(range, SequenceNumber::new(u64::MAX).ok())
-            .any(|(key, _)| key.sequence().get() > threshold)
-    }
-
-    pub(crate) fn range_charge(
-        &self,
-        range: &crate::iterator::OwnedRange,
-        snapshot: Option<SequenceNumber>,
-    ) -> usize {
-        self.entries_in_range(range, snapshot)
-            .fold(0, |sum, (key, value)| {
-                sum.saturating_add(entry_charge(key.user_key().len(), value.len()))
-            })
-    }
-
-    pub(crate) fn range_entries(
-        &self,
-        range: &crate::iterator::OwnedRange,
-        snapshot: Option<SequenceNumber>,
-    ) -> Vec<TableEntry> {
-        if self.is_empty() {
-            return Vec::new();
+        let (lower, upper) = range_key_bounds(range)?;
+        for table in self.table_layers() {
+            let entries = Self::read_layer(&table)?;
+            for (key, _) in entries.range((lower.clone(), upper.clone())) {
+                if range.contains(key.user_key()) && key.sequence().get() > threshold {
+                    return Ok(true);
+                }
+            }
         }
-        // Only the newest visible mutation of a key is needed for this
-        // snapshot. Preserve tombstones, which hide older SST entries.
-        let mut previous: Option<&[u8]> = None;
-        let mut entries: Vec<_> = self
-            .entries_in_range(range, snapshot)
-            .filter(|(key, _)| previous.replace(key.user_key()) != Some(key.user_key()))
-            .map(|(key, value)| TableEntry {
-                internal_key: key.clone(),
-                value: value.clone(),
-            })
-            .collect();
-        if !self.frozen.is_empty() {
-            entries.sort_unstable_by(|a, b| a.internal_key.cmp(&b.internal_key));
-            entries.dedup_by(|a, b| a.internal_key.user_key() == b.internal_key.user_key());
-        }
-        entries
+        Ok(false)
     }
 
-    pub(crate) fn table_entries(&self) -> Vec<TableEntry> {
-        let mut entries: Vec<_> = self
-            .tables()
-            .flatten()
-            .map(|(internal_key, value)| TableEntry {
+    pub(crate) fn table_entries(&self) -> Result<Vec<TableEntry>> {
+        let layers = self.table_layers();
+        let mut entries = Vec::new();
+        for table in layers {
+            let table = Self::read_layer(&table)?;
+            entries.extend(table.iter().map(|(internal_key, value)| TableEntry {
                 internal_key: internal_key.clone(),
                 value: value.clone(),
-            })
-            .collect();
-        if !self.frozen.is_empty() {
-            entries.sort_unstable_by(|a, b| a.internal_key.cmp(&b.internal_key));
+            }));
         }
-        entries
+        if self.frozen.is_empty() {
+            return Ok(entries);
+        }
+        entries.sort_unstable_by(|a, b| a.internal_key.cmp(&b.internal_key));
+        Ok(entries)
+    }
+}
+
+#[derive(Debug)]
+struct MemTableEntryCursor {
+    layer: MemTableLayer,
+    start: Option<InternalKey>,
+    reverse: bool,
+    bookmark: Option<InternalKey>,
+    current_key: Option<InternalKey>,
+    current: Option<TableEntry>,
+    budget: Option<Arc<Budget>>,
+    lease: Option<Lease>,
+}
+
+impl MemTableEntryCursor {
+    fn new(
+        layer: MemTableLayer,
+        start_user_key: Option<&[u8]>,
+        reverse: bool,
+        budget: Option<Arc<Budget>>,
+    ) -> Result<Self> {
+        let start = if reverse {
+            start_user_key.and_then(last_bound)
+        } else {
+            start_user_key.and_then(|key| {
+                lookup_bound(key, SequenceNumber::new(u64::MAX).ok()?)
+            })
+        };
+        let mut cursor = Self {
+            layer,
+            start,
+            reverse,
+            bookmark: None,
+            current_key: None,
+            current: None,
+            budget,
+            lease: None,
+        };
+        cursor.load_next()?;
+        Ok(cursor)
+    }
+
+    fn load_next(&mut self) -> Result<()> {
+        let table = self.layer.read().map_err(|_| Error::InternalInvariant {
+            invariant: "I-MEMTABLE-LAYER-LOCK",
+            reason: "memtable layer read lock poisoned".to_owned(),
+        })?;
+        let candidate = match (&self.bookmark, &self.start, self.reverse) {
+            (Some(last), _, false) => table
+                .range((Bound::Excluded(last.clone()), Bound::Unbounded))
+                .next(),
+            (Some(last), _, true) => table
+                .range((Bound::Unbounded, Bound::Excluded(last.clone())))
+                .next_back(),
+            (None, Some(start), false) => table.range(start.clone()..).next(),
+            (None, Some(start), true) => table.range(..=start.clone()).next_back(),
+            (None, None, false) => table.iter().next(),
+            (None, None, true) => table.iter().next_back(),
+        };
+        let Some((key, value)) = candidate else {
+            self.current = None;
+            self.current_key = None;
+            self.lease = None;
+            return Ok(());
+        };
+
+        // Reserve before allocating the current entry and its ordering bookmark.
+        let key_bytes = key.user_key().len().saturating_mul(2);
+        let charge = entry_charge(key_bytes, value.len())
+            .saturating_add(std::mem::size_of::<InternalKey>());
+        let lease = reserve(self.budget.as_ref(), charge)?;
+        let current_key = key.clone();
+        let bookmark_key = key.clone();
+        let entry = TableEntry {
+            internal_key: key.clone(),
+            value: value.clone(),
+        };
+        drop(table);
+        self.current = Some(entry);
+        self.current_key = Some(current_key);
+        self.bookmark = Some(bookmark_key);
+        self.lease = lease;
+        Ok(())
+    }
+}
+
+impl EntryCursor for MemTableEntryCursor {
+    fn current(&self) -> Option<&TableEntry> {
+        self.current.as_ref()
+    }
+
+    fn current_mut(&mut self) -> Option<&mut TableEntry> {
+        self.current.as_mut()
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        if self.current.is_none() {
+            return Err(Error::InternalInvariant {
+                invariant: "I-MEMTABLE-CURSOR-ADVANCE",
+                reason: "attempt to advance an exhausted memtable cursor".to_owned(),
+            });
+        }
+        self.bookmark = self.current_key.take();
+        self.current = None;
+        self.lease = None;
+        self.load_next()
     }
 }
 
@@ -297,6 +416,33 @@ fn lookup_bound(user_key: &[u8], sequence: SequenceNumber) -> Option<InternalKey
         },
     )
     .ok()
+}
+
+// The last possible internal key for a user key, used to seek the reverse scan.
+fn last_bound(user_key: &[u8]) -> Option<InternalKey> {
+    InternalKey::new(
+        ColumnFamilyId::DEFAULT,
+        user_key,
+        SequenceNumber::FIRST,
+        ValueType::Deletion,
+        &Limits {
+            max_key_size: user_key.len(),
+            ..Limits::default()
+        },
+    )
+    .ok()
+}
+
+fn range_key_bounds(range: &OwnedRange) -> Result<(Bound<InternalKey>, Bound<InternalKey>)> {
+    let (lower, upper) = range.pruning_bounds();
+    let maximum = SequenceNumber::new(u64::MAX)?;
+    let lower = lower
+        .and_then(|key| lookup_bound(key, maximum))
+        .map_or(Bound::Unbounded, Bound::Included);
+    let upper = upper
+        .and_then(last_bound)
+        .map_or(Bound::Unbounded, Bound::Included);
+    Ok((lower, upper))
 }
 
 pub(crate) fn batch_charge(
@@ -333,6 +479,23 @@ pub(crate) const fn entry_charge(key: usize, value: usize) -> usize {
 mod tests {
     use super::*;
 
+    fn insert(
+        table: &mut MvccMemTable,
+        key: &[u8],
+        value: &[u8],
+        sequence: u64,
+    ) -> Result<()> {
+        let mut batch = WriteBatch::new();
+        batch.put(key, value)?;
+        let prepared = table.prepare(
+            SequenceNumber::new(sequence)?,
+            &batch,
+            &Limits::default(),
+            4096,
+        )?;
+        table.apply(prepared)
+    }
+
     #[test]
     fn snapshot_reads_older_version() -> Result<()> {
         let limits = Limits::default();
@@ -341,22 +504,22 @@ mod tests {
         let mut first = WriteBatch::new();
         first.put(b"key", b"old")?;
         let prepared = table.prepare(SequenceNumber::FIRST, &first, &limits, 4096)?;
-        table.apply(prepared);
+        table.apply(prepared)?;
 
         let mut second = WriteBatch::new();
         second.put(b"key", b"new")?;
         let prepared = table.prepare(SequenceNumber::new(2)?, &second, &limits, 4096)?;
-        table.apply(prepared);
+        table.apply(prepared)?;
 
         assert_eq!(
-            table.get_at(b"key", Some(SequenceNumber::FIRST)),
+            table.get_at(b"key", Some(SequenceNumber::FIRST))?,
             MemLookup::Value(b"old".to_vec())
         );
         assert_eq!(
-            table.get_at(b"key", Some(SequenceNumber::new(2)?)),
+            table.get_at(b"key", Some(SequenceNumber::new(2)?))?,
             MemLookup::Value(b"new".to_vec())
         );
-        assert_eq!(table.latest_sequence(b"key"), Some(SequenceNumber::new(2)?));
+        assert_eq!(table.latest_sequence(b"key")?, Some(SequenceNumber::new(2)?));
         Ok(())
     }
 
@@ -368,16 +531,16 @@ mod tests {
         batch.put(b"key", b"value")?;
         batch.delete(b"key")?;
         let prepared = table.prepare(SequenceNumber::FIRST, &batch, &limits, 4096)?;
-        table.apply(prepared);
+        table.apply(prepared)?;
         assert_eq!(
-            table.get_at(b"key", Some(SequenceNumber::FIRST)),
+            table.get_at(b"key", Some(SequenceNumber::FIRST))?,
             MemLookup::Value(b"value".to_vec())
         );
         assert_eq!(
-            table.get_at(b"key", Some(SequenceNumber::new(2)?)),
+            table.get_at(b"key", Some(SequenceNumber::new(2)?))?,
             MemLookup::Tombstone
         );
-        assert_eq!(table.latest_sequence(b"key"), Some(SequenceNumber::new(2)?));
+        assert_eq!(table.latest_sequence(b"key")?, Some(SequenceNumber::new(2)?));
         Ok(())
     }
 
@@ -393,6 +556,55 @@ mod tests {
                 .is_err()
         );
         assert_eq!(table.memory_usage(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn scan_cursor_keeps_one_entry_and_advances_by_btree_seek() -> Result<()> {
+        let mut table = MvccMemTable::default();
+        for index in 0..128u64 {
+            insert(&mut table, &index.to_be_bytes(), b"value", index + 1)?;
+        }
+        let cursors = table.entry_cursors(&OwnedRange::all(), false, None)?;
+        assert_eq!(cursors.len(), 1);
+        assert_eq!(cursors[0].resident_entries(), 1);
+        assert_eq!(
+            cursors[0].current().map(|entry| entry.internal_key.user_key()),
+            Some(0u64.to_be_bytes().as_slice())
+        );
+        let mut cursor = cursors.into_iter().next().ok_or(Error::InternalInvariant {
+            invariant: "I-MEMTABLE-CURSOR-TEST",
+            reason: "missing cursor".to_owned(),
+        })?;
+        cursor.advance()?;
+        assert_eq!(cursor.resident_entries(), 1);
+        assert_eq!(
+            cursor.current().map(|entry| entry.internal_key.user_key()),
+            Some(1u64.to_be_bytes().as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reverse_scan_cursor_seeks_from_upper_user_bound() -> Result<()> {
+        let mut table = MvccMemTable::default();
+        for index in 0..8u64 {
+            insert(&mut table, &index.to_be_bytes(), b"value", index + 1)?;
+        }
+        let range = OwnedRange::from_range(&(Bound::Included(2u64.to_be_bytes().to_vec()), Bound::Included(5u64.to_be_bytes().to_vec())))?;
+        let mut cursor = table.entry_cursors(&range, true, None)?.into_iter().next().ok_or(Error::InternalInvariant {
+            invariant: "I-MEMTABLE-CURSOR-TEST",
+            reason: "missing reverse cursor".to_owned(),
+        })?;
+        assert_eq!(
+            cursor.current().map(|entry| entry.internal_key.user_key()),
+            Some(5u64.to_be_bytes().as_slice())
+        );
+        cursor.advance()?;
+        assert_eq!(
+            cursor.current().map(|entry| entry.internal_key.user_key()),
+            Some(4u64.to_be_bytes().as_slice())
+        );
         Ok(())
     }
 }
