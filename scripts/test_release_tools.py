@@ -28,6 +28,27 @@ class ReleaseTools(unittest.TestCase):
                 path.with_name(path.name + ".sha256").write_text(
                     f"{sha256(path)}  {path.name}\n", encoding="ascii"
                 )
+            sbom = {
+                "spdxVersion": "SPDX-2.3",
+                "SPDXID": "SPDXRef-DOCUMENT",
+                "name": "ForgeDB Cargo workspace",
+                "packages": [
+                    {"name": name, "versionInfo": version}
+                    for name in (
+                        "forgedb",
+                        "forgedb-cli",
+                        "forgedb-core",
+                        "forgedb-fs",
+                        "forgedb-manifest",
+                        "forgedb-sstable",
+                        "forgedb-wal",
+                    )
+                ],
+                "relationships": [],
+            }
+            (directory / f"forgedb-v{version}.spdx.json").write_text(
+                json.dumps(sbom), encoding="utf-8"
+            )
             verify_assets(version, directory)
             with self.assertRaises(ValueError):
                 verify_assets("3.7.12", directory)
