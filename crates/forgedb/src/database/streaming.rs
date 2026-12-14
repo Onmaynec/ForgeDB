@@ -641,8 +641,7 @@ impl StreamingDatabase {
         let (lock_lease, snapshot, version, mut sources, memory_lease) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
-            let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> =
-                Vec::new();
+            let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = Vec::new();
             let memory_lease = if snapshot.is_some() && read_options.limit != Some(0) {
                 let iterator_budget = self
                     .inner
@@ -662,11 +661,11 @@ impl StreamingDatabase {
                     .saturating_add(cursor_count.saturating_mul(256));
                 let lease = reserve(iterator_budget.as_ref(), metadata_charge)?;
 
-                for cursor in state.mutable.entry_cursors(
-                    &owned_range,
-                    reverse,
-                    iterator_budget.clone(),
-                )? {
+                for cursor in
+                    state
+                        .mutable
+                        .entry_cursors(&owned_range, reverse, iterator_budget.clone())?
+                {
                     let priority = sources.len();
                     sources.push((priority, cursor));
                 }
@@ -1163,9 +1162,7 @@ impl StreamingDatabase {
             // Active snapshot retention keeps mutations newer than its horizon.
             for range in predicates {
                 let mut changed = state.mutable.changed_in_range(range, snapshot_sequence)?;
-                if !changed
-                    && let Some(pending) = &state.pending_flush
-                {
+                if !changed && let Some(pending) = &state.pending_flush {
                     changed = pending
                         .memtable
                         .changed_in_range(range, snapshot_sequence)?;
