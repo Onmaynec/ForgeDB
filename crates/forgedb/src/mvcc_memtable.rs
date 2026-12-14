@@ -214,7 +214,7 @@ impl MvccMemTable {
         if self.frozen.len() < self.max_frozen
             && self.memory_usage >= self.layer_bytes.saturating_mul(self.frozen.len() + 1)
         {
-            let previous = std::mem::replace(&mut self.entries, Arc::default());
+            let previous = std::mem::take(&mut self.entries);
             self.frozen.push(previous);
         }
         if let Some(charge) = prepared.charge {
