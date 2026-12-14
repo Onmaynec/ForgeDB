@@ -156,7 +156,9 @@ impl MvccMemTable {
         let Some(maximum) = SequenceNumber::new(u64::MAX).ok() else {
             return Ok(None);
         };
-        Ok(self.lookup(user_key, maximum)?.map(|(key, _)| key.sequence()))
+        Ok(self
+            .lookup(user_key, maximum)?
+            .map(|(key, _)| key.sequence()))
     }
 
     pub(crate) fn prepare(
@@ -226,7 +228,6 @@ impl MvccMemTable {
     }
 
     #[must_use]
-    #[must_use]
     pub(crate) fn is_empty(&self) -> bool {
         self.memory_usage == 0
     }
@@ -252,14 +253,12 @@ impl MvccMemTable {
         self.table_layers()
             .into_iter()
             .map(|layer| {
-                Ok(
-                    Box::new(MemTableEntryCursor::new(
-                        layer,
-                        start,
-                        reverse,
-                        budget.clone(),
-                    )?) as Box<dyn EntryCursor>,
-                )
+                Ok(Box::new(MemTableEntryCursor::new(
+                    layer,
+                    start,
+                    reverse,
+                    budget.clone(),
+                )?) as Box<dyn EntryCursor>)
             })
             .collect()
     }
@@ -322,9 +321,7 @@ impl MemTableEntryCursor {
         let start = if reverse {
             start_user_key.and_then(last_bound)
         } else {
-            start_user_key.and_then(|key| {
-                lookup_bound(key, SequenceNumber::new(u64::MAX).ok()?)
-            })
+            start_user_key.and_then(|key| lookup_bound(key, SequenceNumber::new(u64::MAX).ok()?))
         };
         let mut cursor = Self {
             layer,
@@ -368,9 +365,8 @@ impl MemTableEntryCursor {
         // Account the cursor-owned entry, current ordering key, bookmark,
         // merge-heap key and DbIterator's per-source ordering bookmark.
         let key_bytes = key.user_key().len().saturating_mul(5);
-        let charge = entry_charge(key_bytes, value.len()).saturating_add(
-            std::mem::size_of::<InternalKey>().saturating_mul(3),
-        );
+        let charge = entry_charge(key_bytes, value.len())
+            .saturating_add(std::mem::size_of::<InternalKey>().saturating_mul(3));
         let lease = reserve(self.budget.as_ref(), charge)?;
         let current_key = key.clone();
         let bookmark_key = key.clone();
@@ -487,12 +483,7 @@ pub(crate) const fn entry_charge(key: usize, value: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn insert(
-        table: &mut MvccMemTable,
-        key: &[u8],
-        value: &[u8],
-        sequence: u64,
-    ) -> Result<()> {
+    fn insert(table: &mut MvccMemTable, key: &[u8], value: &[u8], sequence: u64) -> Result<()> {
         let mut batch = WriteBatch::new();
         batch.put(key, value)?;
         let prepared = table.prepare(
@@ -527,7 +518,10 @@ mod tests {
             table.get_at(b"key", Some(SequenceNumber::new(2)?))?,
             MemLookup::Value(b"new".to_vec())
         );
-        assert_eq!(table.latest_sequence(b"key")?, Some(SequenceNumber::new(2)?));
+        assert_eq!(
+            table.latest_sequence(b"key")?,
+            Some(SequenceNumber::new(2)?)
+        );
         Ok(())
     }
 
@@ -577,7 +571,9 @@ mod tests {
         assert_eq!(cursors.len(), 1);
         assert_eq!(cursors[0].resident_entries(), 1);
         assert_eq!(
-            cursors[0].current().map(|entry| entry.internal_key.user_key()),
+            cursors[0]
+                .current()
+                .map(|entry| entry.internal_key.user_key()),
             Some(0u64.to_be_bytes().as_slice())
         );
         let mut cursor = cursors.into_iter().next().ok_or(Error::InternalInvariant {
@@ -667,11 +663,18 @@ mod tests {
         for index in 0..8u64 {
             insert(&mut table, &index.to_be_bytes(), b"value", index + 1)?;
         }
-        let range = OwnedRange::from_range(&(Bound::Included(2u64.to_be_bytes().to_vec()), Bound::Included(5u64.to_be_bytes().to_vec())))?;
-        let mut cursor = table.entry_cursors(&range, true, None)?.into_iter().next().ok_or(Error::InternalInvariant {
-            invariant: "I-MEMTABLE-CURSOR-TEST",
-            reason: "missing reverse cursor".to_owned(),
-        })?;
+        let range = OwnedRange::from_range(&(
+            Bound::Included(2u64.to_be_bytes().to_vec()),
+            Bound::Included(5u64.to_be_bytes().to_vec()),
+        ))?;
+        let mut cursor = table
+            .entry_cursors(&range, true, None)?
+            .into_iter()
+            .next()
+            .ok_or(Error::InternalInvariant {
+                invariant: "I-MEMTABLE-CURSOR-TEST",
+                reason: "missing reverse cursor".to_owned(),
+            })?;
         assert_eq!(
             cursor.current().map(|entry| entry.internal_key.user_key()),
             Some(5u64.to_be_bytes().as_slice())
