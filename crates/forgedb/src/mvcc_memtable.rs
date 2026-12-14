@@ -226,6 +226,11 @@ impl MvccMemTable {
     }
 
     #[must_use]
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.memory_usage == 0
+    }
+
     pub(crate) fn memory_usage(&self) -> usize {
         self.memory_usage
     }
