@@ -1,0 +1,106 @@
+name: Extended churn soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: Number of live keys
+        required: true
+        default: "65536"
+        type: string
+      value_bytes:
+        description: Value size in bytes
+        required: true
+        default: "512"
+        type: string
+      duration_seconds:
+        description: Workload duration (1..14400 seconds)
+        required: true
+        default: "3600"
+        type: string
+      max_rss_mb:
+        description: Peak RSS limit in MiB; 0 disables the gate
+        required: true
+        default: "0"
+        type: string
+      max_p95_batch_ms:
+        description: P95 batch latency limit in ms; 0 disables the gate
+        required: true
+        default: "0"
+        type: string
+      max_p99_batch_ms:
+        description: P99 batch latency limit in ms; 0 disables the gate
+        required: true
+        default: "0"
+        type: string
+      max_sst_write_amp:
+        description: SST write amplification limit; 0 disables the gate
+        required: true
+        default: "0"
+        type: string
+      max_merge_read_amp:
+        description: Merge read amplification limit; 0 disables the gate
+        required: true
+        default: "0"
+        type: string
+      max_live_space_amp:
+        description: Live SST space amplification limit; 0 disables the gate
+        required: true
+        default: "0"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forgedb-extended-soak-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: ${{ matrix.os }} / extended churn
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Run extended churn workload and resource gates
+        shell: bash
+        env:
+          BENCH_ROWS: ${{ inputs.rows }}
+          BENCH_VALUE_BYTES: ${{ inputs.value_bytes }}
+          BENCH_SECONDS: ${{ inputs.duration_seconds }}
+          MAX_RSS_MB: ${{ inputs.max_rss_mb }}
+          MAX_P95_BATCH_MS: ${{ inputs.max_p95_batch_ms }}
+          MAX_P99_BATCH_MS: ${{ inputs.max_p99_batch_ms }}
+          MAX_SST_WRITE_AMP: ${{ inputs.max_sst_write_amp }}
+          MAX_MERGE_READ_AMP: ${{ inputs.max_merge_read_amp }}
+          MAX_LIVE_SPACE_AMP: ${{ inputs.max_live_space_amp }}
+        run: |
+          set -euo pipefail
+          python scripts/benchmark_soak.py \
+            --rows "$BENCH_ROWS" \
+            --value-bytes "$BENCH_VALUE_BYTES" \
+            --seconds "$BENCH_SECONDS" \
+            --max-rss-mb "$MAX_RSS_MB" \
+            --max-p95-batch-ms "$MAX_P95_BATCH_MS" \
+            --max-p99-batch-ms "$MAX_P99_BATCH_MS" \
+            --max-sst-write-amp "$MAX_SST_WRITE_AMP" \
+            --max-merge-read-amp "$MAX_MERGE_READ_AMP" \
+            --max-live-space-amp "$MAX_LIVE_SPACE_AMP" \
+            --output "target/soak-report.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: forgedb-extended-soak-${{ runner.os }}
+          path: target/soak-report.json
+          if-no-files-found: warn
+          retention-days: 30
