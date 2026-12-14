@@ -12,16 +12,6 @@ pub struct StreamingDatabase {
     group_commit: Option<Arc<GroupCommit>>,
 }
 
-fn ordered_entries(
-    mut entries: Vec<forgedb_sstable::TableEntry>,
-    reverse: bool,
-) -> Vec<forgedb_sstable::TableEntry> {
-    if reverse {
-        entries.reverse();
-    }
-    entries
-}
-
 impl StreamingDatabase {
     #[cfg(test)]
     pub(super) fn from_test_inner(inner: StorageEngine) -> Self {
@@ -322,16 +312,19 @@ impl StreamingDatabase {
         let (_lease, snapshot, version) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
-            if let Some(value) = state.mutable.get_at_ref(key, snapshot).or_else(|| {
-                state
-                    .pending_flush
-                    .as_ref()?
+            let mut value = state
+                .mutable
+                .with_get_at(key, snapshot, |value| value.map(<[u8]>::to_vec))?;
+            if value.is_none()
+                && let Some(pending) = &state.pending_flush
+            {
+                value = pending
                     .memtable
-                    .get_at_ref(key, snapshot)
-            }) {
-                let owned = value.map(<[u8]>::to_vec);
+                    .with_get_at(key, snapshot, |value| value.map(<[u8]>::to_vec))?;
+            }
+            if let Some(value) = value {
                 drop(state);
-                return Ok(owned.as_deref().map(visit));
+                return Ok(value.as_deref().map(visit));
             }
             (
                 state.read_lock_lease()?,
@@ -398,24 +391,44 @@ impl StreamingDatabase {
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
             for group in order.chunk_by(|a, b| keys[*a].as_ref() == keys[*b].as_ref()) {
                 let key = keys[group[0]].as_ref();
-                let lookup = state.mutable.get_at_ref(key, snapshot).or_else(|| {
+                let mutable_lookup =
                     state
-                        .pending_flush
-                        .as_ref()?
-                        .memtable
-                        .get_at_ref(key, snapshot)
-                });
-                match lookup {
-                    Some(Some(value)) => fill_multi_get(
-                        &mut results,
-                        group,
-                        std::borrow::Cow::Borrowed(value),
-                        &mut used,
-                        budget,
-                    )?,
-                    Some(None) => {}
-                    None => misses.push(group),
+                        .mutable
+                        .with_get_at(key, snapshot, |value| match value {
+                            Some(value) => fill_multi_get(
+                                &mut results,
+                                group,
+                                std::borrow::Cow::Borrowed(value),
+                                &mut used,
+                                budget,
+                            ),
+                            None => Ok(()),
+                        })?;
+                if let Some(result) = mutable_lookup {
+                    result?;
+                    continue;
                 }
+
+                if let Some(pending) = &state.pending_flush {
+                    let pending_lookup =
+                        pending
+                            .memtable
+                            .with_get_at(key, snapshot, |value| match value {
+                                Some(value) => fill_multi_get(
+                                    &mut results,
+                                    group,
+                                    std::borrow::Cow::Borrowed(value),
+                                    &mut used,
+                                    budget,
+                                ),
+                                None => Ok(()),
+                            })?;
+                    if let Some(result) = pending_lookup {
+                        result?;
+                        continue;
+                    }
+                }
+                misses.push(group);
             }
             (
                 state.read_lock_lease()?,
@@ -649,49 +662,60 @@ impl StreamingDatabase {
         self.inner.ensure_open()?;
         let owned_range = OwnedRange::from_range(&range)?;
         let limits = self.inner.options.limits()?;
-        let (lock_lease, snapshot, version, mut sources, memory_lease) =
-            {
-                let state = self.inner.lock_state()?;
-                let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
-                let memory_lease =
-                    if let Some(governor) = &self.inner.filesystem.0 {
-                        reserve(
-                            Some(&governor.iterators),
-                            state
-                                .mutable
-                                .range_charge(&owned_range, snapshot)
-                                .saturating_add(state.pending_flush.as_ref().map_or(0, |p| {
-                                    p.memtable.range_charge(&owned_range, snapshot)
-                                })),
-                        )?
-                    } else {
-                        None
-                    };
-                let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = vec![(
-                    0,
-                    Box::new(crate::entry_cursor::VecEntryCursor::new(ordered_entries(
-                        state.mutable.range_entries(&owned_range, snapshot),
-                        reverse,
-                    ))),
-                )];
-                if let Some(pending) = &state.pending_flush {
-                    sources.push((
-                        1,
-                        Box::new(crate::entry_cursor::VecEntryCursor::new(ordered_entries(
-                            pending.memtable.range_entries(&owned_range, snapshot),
-                            reverse,
-                        ))),
-                    ));
+        let (lock_lease, snapshot, version, mut sources, memory_lease) = {
+            let state = self.inner.lock_state()?;
+            let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
+            let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = Vec::new();
+            let memory_lease = if snapshot.is_some() && read_options.limit != Some(0) {
+                let iterator_budget = self
+                    .inner
+                    .filesystem
+                    .0
+                    .as_ref()
+                    .map(|governor| Arc::clone(&governor.iterators));
+                let cursor_count = state.mutable.cursor_count().saturating_add(
+                    state
+                        .pending_flush
+                        .as_ref()
+                        .map_or(0, |pending| pending.memtable.cursor_count()),
+                );
+                let metadata_charge = owned_range
+                    .bound_bytes()
+                    .saturating_mul(2)
+                    .saturating_add(cursor_count.saturating_mul(256));
+                let lease = reserve(iterator_budget.as_ref(), metadata_charge)?;
+
+                for cursor in
+                    state
+                        .mutable
+                        .entry_cursors(&owned_range, reverse, iterator_budget.clone())?
+                {
+                    let priority = sources.len();
+                    sources.push((priority, cursor));
                 }
-                (
-                    state.read_lock_lease()?,
-                    snapshot,
-                    Arc::clone(&state.version),
-                    sources,
-                    memory_lease,
-                )
+                if let Some(pending) = &state.pending_flush {
+                    for cursor in pending.memtable.entry_cursors(
+                        &owned_range,
+                        reverse,
+                        iterator_budget.clone(),
+                    )? {
+                        let priority = sources.len();
+                        sources.push((priority, cursor));
+                    }
+                }
+                lease
+            } else {
+                None
             };
-        if snapshot.is_none() {
+            (
+                state.read_lock_lease()?,
+                snapshot,
+                Arc::clone(&state.version),
+                sources,
+                memory_lease,
+            )
+        };
+        if snapshot.is_none() || read_options.limit == Some(0) {
             return Ok(DbIterator::empty(snapshot, read_options.limit));
         }
 
@@ -1161,11 +1185,13 @@ impl StreamingDatabase {
             // Check raw mutations, including tombstones and absent-key ABA.
             // Active snapshot retention keeps mutations newer than its horizon.
             for range in predicates {
-                if state.mutable.changed_in_range(range, snapshot_sequence)
-                    || state.pending_flush.as_ref().is_some_and(|pending| {
-                        pending.memtable.changed_in_range(range, snapshot_sequence)
-                    })
-                {
+                let mut changed = state.mutable.changed_in_range(range, snapshot_sequence)?;
+                if !changed && let Some(pending) = &state.pending_flush {
+                    changed = pending
+                        .memtable
+                        .changed_in_range(range, snapshot_sequence)?;
+                }
+                if changed {
                     return Err(Error::Conflict { keys: Vec::new() });
                 }
             }
@@ -1173,13 +1199,16 @@ impl StreamingDatabase {
             for &key in &keys {
                 let mutable_conflict = state
                     .mutable
-                    .latest_sequence(key)
+                    .latest_sequence(key)?
                     .is_some_and(|sequence| sequence.get() > threshold);
-                let immutable_conflict = state
-                    .pending_flush
-                    .as_ref()
-                    .and_then(|pending| pending.memtable.latest_sequence(key))
-                    .is_some_and(|sequence| sequence.get() > threshold);
+                let immutable_conflict = if let Some(pending) = &state.pending_flush {
+                    pending
+                        .memtable
+                        .latest_sequence(key)?
+                        .is_some_and(|sequence| sequence.get() > threshold)
+                } else {
+                    false
+                };
                 if mutable_conflict || immutable_conflict {
                     conflicts.insert(key);
                 }

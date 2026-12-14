@@ -43,7 +43,7 @@ impl StorageEngine {
                 }
                 // Immutable generation is pinned by Arc. Materialize the
                 // builder entries without the database state mutex.
-                let entries = memtable.table_entries();
+                let entries = memtable.table_entries()?;
                 drop(memtable);
                 self.build_and_install_table(
                     &filesystem,
