@@ -279,7 +279,7 @@ fn apply_replayed_batch(
         limits,
         memory_limit,
     )?;
-    memtable.apply(prepared);
+    memtable.apply(prepared)?;
     Ok(())
 }
 
