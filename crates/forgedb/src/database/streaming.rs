@@ -387,18 +387,17 @@ impl StreamingDatabase {
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
             for group in order.chunk_by(|a, b| keys[*a].as_ref() == keys[*b].as_ref()) {
                 let key = keys[group[0]].as_ref();
-                let lookup = state.mutable.get_at_ref(key, snapshot).or_else(|| {
-                    state
-                        .pending_flush
-                        .as_ref()?
-                        .memtable
-                        .get_at_ref(key, snapshot)
-                });
+                let mut lookup = state.mutable.get_at_ref(key, snapshot)?;
+                if lookup.is_none()
+                    && let Some(pending) = &state.pending_flush
+                {
+                    lookup = pending.memtable.get_at_ref(key, snapshot)?;
+                }
                 match lookup {
                     Some(Some(value)) => fill_multi_get(
                         &mut results,
                         group,
-                        std::borrow::Cow::Borrowed(value),
+                        std::borrow::Cow::Owned(value),
                         &mut used,
                         budget,
                     )?,
