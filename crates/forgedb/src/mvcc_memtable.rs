@@ -594,6 +594,74 @@ mod tests {
     }
 
     #[test]
+    fn streaming_cursors_merge_frozen_layers_with_snapshot_visibility() -> Result<()> {
+        let limits = Limits::default();
+        let mut table = MvccMemTable::default();
+        table.configure_layers(1, 1)?;
+
+        let mut old = WriteBatch::new();
+        old.put(b"key", b"old")?;
+        table.apply(table.prepare(SequenceNumber::FIRST, &old, &limits, 4096)?)?;
+        assert_eq!(table.frozen_count(), 1);
+
+        let mut new = WriteBatch::new();
+        new.put(b"key", b"new")?;
+        table.apply(table.prepare(SequenceNumber::new(2)?, &new, &limits, 4096)?)?;
+
+        let cursors = table.entry_cursors(&OwnedRange::all(), false, None)?;
+        assert_eq!(cursors.len(), 2);
+        let sources = cursors.into_iter().enumerate().collect();
+        let latest = crate::iterator::DbIterator::new_direction(
+            sources,
+            Some(SequenceNumber::new(2)?),
+            OwnedRange::all(),
+            None,
+            false,
+        )?
+        .collect::<Result<Vec<_>>>()?;
+        assert_eq!(latest, vec![(b"key".to_vec(), b"new".to_vec())]);
+
+        let cursors = table.entry_cursors(&OwnedRange::all(), false, None)?;
+        let sources = cursors.into_iter().enumerate().collect();
+        let historical = crate::iterator::DbIterator::new_direction(
+            sources,
+            Some(SequenceNumber::FIRST),
+            OwnedRange::all(),
+            None,
+            false,
+        )?
+        .collect::<Result<Vec<_>>>()?;
+        assert_eq!(historical, vec![(b"key".to_vec(), b"old".to_vec())]);
+        Ok(())
+    }
+
+    #[test]
+    fn cursor_does_not_hold_layer_lock_between_advances() -> Result<()> {
+        let mut table = MvccMemTable::default();
+        insert(&mut table, b"a", b"one", 1)?;
+        let mut cursor = table
+            .entry_cursors(&OwnedRange::all(), false, None)?
+            .into_iter()
+            .next()
+            .ok_or(Error::InternalInvariant {
+                invariant: "I-MEMTABLE-CURSOR-TEST",
+                reason: "missing cursor".to_owned(),
+            })?;
+        assert_eq!(
+            cursor.current().map(|entry| entry.internal_key.user_key()),
+            Some(b"a".as_slice())
+        );
+
+        insert(&mut table, b"b", b"two", 2)?;
+        cursor.advance()?;
+        assert_eq!(
+            cursor.current().map(|entry| entry.internal_key.user_key()),
+            Some(b"b".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
     fn reverse_scan_cursor_seeks_from_upper_user_bound() -> Result<()> {
         let mut table = MvccMemTable::default();
         for index in 0..8u64 {
