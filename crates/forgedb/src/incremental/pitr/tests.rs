@@ -362,3 +362,66 @@ fn process_exit_between_rebase_steps_preserves_the_published_prefix() -> Test {
     }
     Ok(())
 }
+
+
+#[test]
+fn prune_rejects_stale_plan_after_new_committed_point() -> Test {
+    let case = ready_for_prune()?;
+    let history = case.0.join("history");
+    let policy = crate::PitrRetention {
+        keep_segments: 1,
+        before_unix_ms: None,
+    };
+    let stale = crate::plan_pitr_prune(
+        &history,
+        policy,
+        Options::default(),
+        PitrLimits::default(),
+    )?;
+    assert_eq!(stale.latest_point, 3);
+
+    // Advance the committed PITR head after planning. Applying the old plan
+    // must fail closed instead of pruning a segment from a newer history.
+    let db = ColumnFamilies::open_with_pitr(
+        case.0.join("db"),
+        &history,
+        Options::default(),
+        PitrLimits::default(),
+    )?;
+    db.put(ROOT, b"k", [4], SYNC)?;
+    db.close()?;
+    assert_eq!(case.info()?.point, 4);
+    assert!(crate::apply_pitr_prune(
+        &history,
+        &stale,
+        Options::default(),
+        PitrLimits::default(),
+    )
+    .is_err());
+
+    // The failed stale-plan attempt must leave every published restore point
+    // available and preserve the latest committed value.
+    assert_eq!(case.info()?.point, 4);
+    for point in 1..=4 {
+        let copy = case.0.join(format!("stale-plan-point-{point}"));
+        restore_pitr(
+            &history,
+            &copy,
+            PitrTarget::Point(point),
+            Options::default(),
+            PitrLimits::default(),
+        )?;
+        let restored = ColumnFamilies::open(copy, Options::default())?;
+        assert_eq!(restored.get(ROOT, b"k")?, Some(vec![point as u8]));
+        restored.close()?;
+    }
+
+    let fresh = crate::plan_pitr_prune(
+        &history,
+        policy,
+        Options::default(),
+        PitrLimits::default(),
+    )?;
+    assert_eq!(fresh.latest_point, 4);
+    Ok(())
+}
