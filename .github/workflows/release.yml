@@ -262,6 +262,15 @@ jobs:
             dist/forgedb-${{ env.TAG }}-linux-x86_64.tar.gz
             dist/forgedb-${{ env.TAG }}-windows-x86_64.zip
           sbom-path: dist/forgedb-${{ env.TAG }}.spdx.json
+      - name: Require patched GitHub CLI attestation verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh_version="$(gh version | awk 'NR==1 {print $3}')"
+          python3 -c 'import sys; version = tuple(int(part) for part in sys.argv[1].split(".")[:3]); sys.exit(0 if version >= (2, 102, 0) else 1)' "$gh_version" || {
+            echo "GitHub CLI >= 2.102.0 is required for secure signer-workflow verification (found $gh_version)" >&2
+            exit 1
+          }
       - name: Verify Sigstore provenance before publishing
         shell: bash
         run: |
