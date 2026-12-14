@@ -322,16 +322,15 @@ impl StreamingDatabase {
         let (_lease, snapshot, version) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
-            if let Some(value) = state.mutable.get_at_ref(key, snapshot).or_else(|| {
-                state
-                    .pending_flush
-                    .as_ref()?
-                    .memtable
-                    .get_at_ref(key, snapshot)
-            }) {
-                let owned = value.map(<[u8]>::to_vec);
+            let mut value = state.mutable.get_at_ref(key, snapshot)?;
+            if value.is_none()
+                && let Some(pending) = &state.pending_flush
+            {
+                value = pending.memtable.get_at_ref(key, snapshot)?;
+            }
+            if let Some(value) = value {
                 drop(state);
-                return Ok(owned.as_deref().map(visit));
+                return Ok(value.as_deref().map(visit));
             }
             (
                 state.read_lock_lease()?,
@@ -1161,11 +1160,15 @@ impl StreamingDatabase {
             // Check raw mutations, including tombstones and absent-key ABA.
             // Active snapshot retention keeps mutations newer than its horizon.
             for range in predicates {
-                if state.mutable.changed_in_range(range, snapshot_sequence)
-                    || state.pending_flush.as_ref().is_some_and(|pending| {
-                        pending.memtable.changed_in_range(range, snapshot_sequence)
-                    })
+                let mut changed = state.mutable.changed_in_range(range, snapshot_sequence)?;
+                if !changed
+                    && let Some(pending) = &state.pending_flush
                 {
+                    changed = pending
+                        .memtable
+                        .changed_in_range(range, snapshot_sequence)?;
+                }
+                if changed {
                     return Err(Error::Conflict { keys: Vec::new() });
                 }
             }
@@ -1173,13 +1176,16 @@ impl StreamingDatabase {
             for &key in &keys {
                 let mutable_conflict = state
                     .mutable
-                    .latest_sequence(key)
+                    .latest_sequence(key)?
                     .is_some_and(|sequence| sequence.get() > threshold);
-                let immutable_conflict = state
-                    .pending_flush
-                    .as_ref()
-                    .and_then(|pending| pending.memtable.latest_sequence(key))
-                    .is_some_and(|sequence| sequence.get() > threshold);
+                let immutable_conflict = if let Some(pending) = &state.pending_flush {
+                    pending
+                        .memtable
+                        .latest_sequence(key)?
+                        .is_some_and(|sequence| sequence.get() > threshold)
+                } else {
+                    false
+                };
                 if mutable_conflict || immutable_conflict {
                     conflicts.insert(key);
                 }
