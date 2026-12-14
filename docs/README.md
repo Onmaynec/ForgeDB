@@ -121,6 +121,7 @@ ADR описывают контекст, решение и последстви�
 - [ADR 0033 — Неизменяемые поколения физических копий](adr/0033-incremental-backup.md)
 - [ADR 0034 — Архивирование пакетов WAL и восстановление по времени](adr/0034-point-in-time-recovery.md)
 - [ADR 0035 — Ротация и сокращение истории PITR](adr/0035-pitr-retention.md)
+- [ADR 0036 — Atomic transactions across Column Families (proposed)](adr/0036-atomic-cross-family-transactions.md)
 
 ## История выпусков
 
