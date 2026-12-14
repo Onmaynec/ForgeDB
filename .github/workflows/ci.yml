@@ -30,6 +30,7 @@ jobs:
           components: rustfmt, clippy
       - run: python scripts/release_check.py
       - run: python scripts/test_release_tools.py
+      - run: python scripts/test_benchmark_soak.py
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features
