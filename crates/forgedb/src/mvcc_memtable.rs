@@ -131,24 +131,42 @@ impl MvccMemTable {
         })
     }
 
-    /// Owned snapshot-aware lookup. The value is copied while the layer read
-    /// lock is held, so callers never retain a reference into a mutable layer.
-    pub(crate) fn get_at_ref(
+    /// Visits the snapshot-visible value while holding only this layer's
+    /// short read lock. The callback result cannot borrow from the memtable.
+    /// An inner None is a tombstone; an outer None means no visible version.
+    pub(crate) fn with_get_at<T>(
         &self,
         user_key: &[u8],
         snapshot: Option<SequenceNumber>,
-    ) -> Result<Option<Option<Vec<u8>>>> {
+        visit: impl FnOnce(Option<&[u8]>) -> T,
+    ) -> Result<Option<T>> {
         let Some(snapshot) = snapshot else {
             return Ok(None);
         };
-        let Some((key, value)) = self.lookup(user_key, snapshot)? else {
+        let Some(bound) = lookup_bound(user_key, snapshot) else {
             return Ok(None);
         };
-        Ok(Some(if key.value_type() == ValueType::Deletion {
-            None
-        } else {
-            Some(value)
-        }))
+        let mut visit = Some(visit);
+        for layer in self.table_layers() {
+            let entries = Self::read_layer(&layer)?;
+            if let Some((key, value)) = entries
+                .range(bound.clone()..)
+                .next()
+                .filter(|(key, _)| key.user_key() == user_key)
+            {
+                let value = if key.value_type() == ValueType::Deletion {
+                    None
+                } else {
+                    Some(value.as_slice())
+                };
+                let callback = visit.take().ok_or(Error::InternalInvariant {
+                    invariant: "I-MEMTABLE-LOOKUP-CALLBACK",
+                    reason: "snapshot lookup callback was already consumed".to_owned(),
+                })?;
+                return Ok(Some(callback(value)));
+            }
+        }
+        Ok(None)
     }
 
     /// B-tree seek instead of visiting every preceding user key.
