@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Run the bounded churn workload and record latency, amplification and peak RSS."""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import json
+import math
+import os
+import platform
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+METRIC_PATTERN = re.compile(r"([a-zA-Z][a-zA-Z0-9_]*)=([0-9]+(?:\.[0-9]+)?)")
+
+
+def command_output(command: list[str]) -> str:
+    try:
+        return subprocess.check_output(
+            command, cwd=ROOT, text=True, stderr=subprocess.STDOUT
+        ).strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        return f"unavailable: {error}"
+
+
+def linux_rss_bytes(pid: int) -> int | None:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="ascii").splitlines():
+            if line.startswith(("VmHWM:", "VmRSS:")):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def windows_rss_bytes(pid: int) -> int | None:
+    class ProcessMemoryCountersEx(ctypes.Structure):
+        _fields_ = [
+            ("cb", ctypes.c_ulong),
+            ("PageFaultCount", ctypes.c_ulong),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+            ("PrivateUsage", ctypes.c_size_t),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    psapi.GetProcessMemoryInfo.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ProcessMemoryCountersEx),
+        ctypes.c_ulong,
+    ]
+    psapi.GetProcessMemoryInfo.restype = ctypes.c_int
+
+    handle = kernel32.OpenProcess(0x0400 | 0x0010, False, pid)
+    if not handle:
+        return None
+    try:
+        counters = ProcessMemoryCountersEx()
+        counters.cb = ctypes.sizeof(counters)
+        if psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+            return int(counters.PeakWorkingSetSize)
+    finally:
+        kernel32.CloseHandle(handle)
+    return None
+
+
+def peak_rss_bytes(pid: int) -> int | None:
+    if os.name == "nt":
+        return windows_rss_bytes(pid)
+    return linux_rss_bytes(pid)
+
+
+def parse_metrics(output: str) -> dict[str, int | float]:
+    metrics: dict[str, int | float] = {}
+    for key, raw in METRIC_PATTERN.findall(output):
+        value = float(raw) if "." in raw else int(raw)
+        metrics[key] = value
+    required = {
+        "operations",
+        "p95_batch_ns",
+        "p99_batch_ns",
+        "committed_payload_bytes",
+        "flush_output_bytes",
+        "compaction_input_bytes",
+        "compaction_output_bytes",
+        "live_sst_bytes",
+        "sst_write_amp",
+        "merge_read_amp",
+        "live_sst_space_amp",
+    }
+    missing = required.difference(metrics)
+    if missing:
+        raise RuntimeError(
+            "churn benchmark output is missing metrics "
+            + ", ".join(sorted(missing))
+            + f": {output!r}"
+        )
+    return metrics
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rows", type=int, default=65_536)
+    parser.add_argument("--value-bytes", type=int, default=512)
+    parser.add_argument("--seconds", type=int, default=3_600)
+    parser.add_argument("--max-rss-mb", type=float, default=0.0)
+    parser.add_argument("--max-p95-batch-ms", type=float, default=0.0)
+    parser.add_argument("--max-p99-batch-ms", type=float, default=0.0)
+    parser.add_argument("--max-sst-write-amp", type=float, default=0.0)
+    parser.add_argument("--max-merge-read-amp", type=float, default=0.0)
+    parser.add_argument("--max-live-space-amp", type=float, default=0.0)
+    parser.add_argument("--output", type=Path, default=Path("target/soak-report.json"))
+    args = parser.parse_args()
+    if not 1_024 <= args.rows <= 1_000_000:
+        parser.error("--rows must be in 1024..1000000")
+    if not 1 <= args.value_bytes <= 1_048_576:
+        parser.error("--value-bytes must be in 1..1048576")
+    if not 1 <= args.seconds <= 14_400:
+        parser.error("--seconds must be in 1..14400")
+    for name in (
+        "max_rss_mb",
+        "max_p95_batch_ms",
+        "max_p99_batch_ms",
+        "max_sst_write_amp",
+        "max_merge_read_amp",
+        "max_live_space_amp",
+    ):
+        value = getattr(args, name)
+        if not math.isfinite(value) or value < 0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and >= 0 (0 disables the gate)")
+
+    subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "forgedb",
+            "--example",
+            "churn_bench",
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    executable = ROOT / "target" / "release" / "examples" / (
+        "churn_bench.exe" if os.name == "nt" else "churn_bench"
+    )
+    if not executable.is_file():
+        raise FileNotFoundError(f"churn benchmark executable was not produced: {executable}")
+
+    command = [str(executable), str(args.rows), str(args.value_bytes), str(args.seconds)]
+    started = time.monotonic()
+    process = subprocess.Popen(
+        command,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    peak_rss = peak_rss_bytes(process.pid) or 0
+    deadline = started + args.seconds + 600
+    while process.poll() is None:
+        observed = peak_rss_bytes(process.pid)
+        if observed is not None:
+            peak_rss = max(peak_rss, observed)
+        if time.monotonic() > deadline:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            output = process.communicate()[0] if process.stdout else ""
+            raise TimeoutError(
+                f"churn benchmark exceeded {args.seconds + 600}s; output: {output[-4000:]}"
+            )
+        time.sleep(0.05)
+    output = process.communicate()[0] if process.stdout else ""
+    elapsed = time.monotonic() - started
+    if process.returncode != 0:
+        raise subprocess.CalledProcessError(process.returncode, command, output=output)
+
+    metrics = parse_metrics(output)
+
+    gates = {
+        "max_rss_mb": args.max_rss_mb,
+        "max_p95_batch_ms": args.max_p95_batch_ms,
+        "max_p99_batch_ms": args.max_p99_batch_ms,
+        "max_sst_write_amp": args.max_sst_write_amp,
+        "max_merge_read_amp": args.max_merge_read_amp,
+        "max_live_space_amp": args.max_live_space_amp,
+    }
+    observed = {
+        "max_rss_mb": (peak_rss / (1024 * 1024)) if peak_rss else None,
+        "max_p95_batch_ms": float(metrics["p95_batch_ns"]) / 1_000_000,
+        "max_p99_batch_ms": float(metrics["p99_batch_ns"]) / 1_000_000,
+        "max_sst_write_amp": float(metrics["sst_write_amp"]),
+        "max_merge_read_amp": float(metrics["merge_read_amp"]),
+        "max_live_space_amp": float(metrics["live_sst_space_amp"]),
+    }
+    violations = []
+    for gate, limit in gates.items():
+        value = observed[gate]
+        if limit > 0 and value is None:
+            violations.append(f"{gate}: metric unavailable (limit {limit})")
+        elif limit > 0 and value is not None and value > limit:
+            violations.append(f"{gate}: {value:.4f} exceeds {limit:.4f}")
+
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "commit": command_output(["git", "rev-parse", "HEAD"]),
+        "workload": {
+            "rows": args.rows,
+            "value_bytes": args.value_bytes,
+            "requested_seconds": args.seconds,
+            "elapsed_seconds": round(elapsed, 3),
+            "command": command,
+        },
+        "environment": {
+            "os": platform.platform(),
+            "system": platform.system(),
+            "release": platform.release(),
+            "machine": platform.machine(),
+            "processor": platform.processor() or "unavailable",
+            "logical_cpu_count": os.cpu_count(),
+            "python": sys.version.split()[0],
+            "rustc": command_output(["rustc", "--version"]),
+            "cargo": command_output(["cargo", "--version"]),
+        },
+        "peak_rss_bytes": peak_rss or None,
+        "metrics": metrics,
+        "gates": {
+            name: {
+                "limit": gates[name],
+                "observed": observed[name],
+                "enabled": gates[name] > 0,
+            }
+            for name in gates
+        },
+        "gate_violations": violations,
+        "raw_output": output,
+        "notes": [
+            "Amplification values are workload-specific measurements, not universal SLAs.",
+            "Peak RSS is measured by /proc high-water RSS on Linux and sampled PSAPI peak working set on Windows.",
+            "Compare reports only when workload and host conditions are recorded and sufficiently similar.",
+        ],
+    }
+
+    output_path = args.output if args.output.is_absolute() else ROOT / args.output
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"soak_report={output_path}")
+    print(
+        f"p95_batch_ns={metrics['p95_batch_ns']} "
+        f"p99_batch_ns={metrics['p99_batch_ns']} "
+        f"sst_write_amp={metrics['sst_write_amp']} "
+        f"merge_read_amp={metrics['merge_read_amp']} "
+        f"live_sst_space_amp={metrics['live_sst_space_amp']} "
+        f"peak_rss_bytes={peak_rss or 'unavailable'}"
+    )
+    for violation in violations:
+        print(f"SOAK_GATE_FAILED: {violation}", file=sys.stderr)
+    return 1 if violations else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
