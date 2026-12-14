@@ -49,15 +49,23 @@ External Actions are pinned to full commit SHAs; CI checks pinning. The common S
 
 ## Release supply-chain controls (prepared for v1.12.0)
 
-The release workflow now:
+The prepared release workflow is designed to:
 
-- Uses a fixed Rust 1.89.0 toolchain, locked dependencies, disabled incremental compilation, a commit-derived `SOURCE_DATE_EPOCH` and path remapping.
-- Performs two clean release builds on each OS and requires byte-for-byte identical CLI binaries within that runner.
-- Creates normalized TAR.GZ and ZIP archives with fixed ownership, permissions and timestamps.
-- Generates an SPDX 2.3 SBOM from the locked Cargo graph and validates that all seven workspace crates match the release version.
-- Publishes Sigstore-backed SLSA provenance for release files and an SPDX SBOM attestation for both binary archives.
-- Verifies provenance against this repository, the release workflow identity and the triggering commit before uploading release assets.
+- It uses a fixed Rust 1.89.0 toolchain, locked dependencies, disabled incremental compilation, a commit-derived `SOURCE_DATE_EPOCH` and path remapping.
+- It performs two clean release builds on each OS and requires byte-for-byte identical CLI binaries within that runner.
+- It creates normalized TAR.GZ and ZIP archives with fixed ownership, permissions and timestamps.
+- It generates an SPDX 2.3 SBOM from the locked Cargo graph and validates that all seven workspace crates match the release version.
+- It publishes Sigstore-backed SLSA provenance for release files and an SPDX SBOM attestation for both binary archives.
+- It verifies provenance against this repository, the release workflow identity and the triggering commit before uploading release assets.
 
 The reproducibility check compares two builds on the same hosted runner. It is not a claim that different operating systems, runner images or independent third-party builders produce byte-identical binaries. Compare those environments separately before making that stronger claim.
+
+After a signed release is available, verify a downloaded archive with:
+
+```sh
+gh attestation verify forgedb-vX.Y.Z-linux-x86_64.tar.gz \
+  --repo Onmaynec/ForgeDB \
+  --signer-workflow Onmaynec/ForgeDB/.github/workflows/release.yml
+```
 
 The release workflow is not executed by this change. Additional filesystem symlink/hard-link race acceptance and broader allocation-pressure testing remain open under issue #81.
