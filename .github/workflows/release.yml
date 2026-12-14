@@ -297,7 +297,7 @@ jobs:
           test "$(gh release view "$TAG" --json assets --jq '[.assets[] | select(.state == "uploaded")] | length')" -eq 5
           downloaded=$(mktemp -d)
           trap 'rm -rf "$downloaded"' EXIT
-          gh release download "$TAG" --dir "$downloaded" --pattern "forgedb-$TAG-*"
+          gh release download "$TAG" --dir "$downloaded" --pattern "forgedb-$TAG*"
           python3 scripts/release_check.py --expected "$VERSION" --assets "$downloaded"
           if [[ "$draft" == true ]]; then
             for file in dist/*; do cmp "$file" "$downloaded/$(basename "$file")"; done
