@@ -96,8 +96,7 @@ fn main() -> Result<()> {
                 for i in 0..queries {
                     let key = rows - 1 - (i.wrapping_mul(2654435761) % rows);
                     let start = Instant::now();
-                    let value =
-                        db.get_with_options(key.to_be_bytes(), read_options.clone())?;
+                    let value = db.get_with_options(key.to_be_bytes(), read_options.clone())?;
                     samples.push(start.elapsed().as_nanos());
                     if !expected_value(value) {
                         return Err(Error::corruption("benchmark", "point GET mismatch"));
@@ -151,7 +150,10 @@ fn main() -> Result<()> {
                     };
                 }
                 if count != rows {
-                    return Err(Error::corruption("benchmark", "full scan row count mismatch"));
+                    return Err(Error::corruption(
+                        "benchmark",
+                        "full scan row count mismatch",
+                    ));
                 }
                 samples.push(start.elapsed().as_nanos());
             }
@@ -180,7 +182,10 @@ fn main() -> Result<()> {
     }
 
     if samples.is_empty() {
-        return Err(Error::corruption("benchmark", "no timing samples were recorded"));
+        return Err(Error::corruption(
+            "benchmark",
+            "no timing samples were recorded",
+        ));
     }
     samples.sort_unstable();
     let percentile = |p: usize| samples[(samples.len() - 1) * p / 100];
