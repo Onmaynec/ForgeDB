@@ -69,6 +69,8 @@
 
 Спецификации задают поля, версионирование, контрольные суммы и правила чтения.
 
+- [Persisted Format Specifications — registry, compatibility rules and review checklist](formats/README.md)
+
 - [CF_REGISTRY V1 — реестр именованных семей](formats/CF_REGISTRY_V1.md)
 - [CURRENT V1 — ссылка на MANIFEST](formats/CURRENT_V1.md)
 - [Internal Key V1 — внутренний ключ](formats/INTERNAL_KEY_V1.md)
