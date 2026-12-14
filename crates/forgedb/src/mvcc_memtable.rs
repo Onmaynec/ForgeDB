@@ -542,7 +542,10 @@ mod tests {
             table.get_at(b"key", Some(SequenceNumber::new(2)?))?,
             MemLookup::Tombstone
         );
-        assert_eq!(table.latest_sequence(b"key")?, Some(SequenceNumber::new(2)?));
+        assert_eq!(
+            table.latest_sequence(b"key")?,
+            Some(SequenceNumber::new(2)?)
+        );
         Ok(())
     }
 
