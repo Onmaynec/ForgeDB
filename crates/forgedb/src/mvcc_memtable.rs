@@ -262,6 +262,7 @@ impl MvccMemTable {
                     start,
                     reverse,
                     budget.clone(),
+                    Arc::clone(&self.charge),
                 )?) as Box<dyn EntryCursor>)
             })
             .collect()
