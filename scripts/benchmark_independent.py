@@ -120,7 +120,20 @@ def main() -> int:
 
     raw_trials: list[dict[str, Any]] = []
     aggregates: dict[str, dict[str, float]] = {}
-    for mode in ("mutable", "sst", "txn"):
+    modes = (
+        "mutable",
+        "sst",
+        "txn",
+        "get",
+        "sst_get",
+        "multi",
+        "sst_multi",
+        "scan",
+        "reverse",
+        "sst_scan",
+        "sst_reverse",
+    )
+    for mode in modes:
         samples: list[dict[str, int]] = []
         for trial in range(1, args.trials + 1):
             completed = subprocess.run(
@@ -159,7 +172,7 @@ def main() -> int:
             "rows": args.rows,
             "queries_per_trial": args.queries,
             "trials_per_mode": args.trials,
-            "modes": ["mutable", "sst", "txn"],
+            "modes": list(modes),
         },
         "environment": {
             "os": platform.platform(),
