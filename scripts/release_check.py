@@ -88,6 +88,7 @@ def verify_assets(version, directory):
                         f"Некорректный TAR: {name}")
 
     sbom = json.loads((directory / sbom_name).read_text(encoding="utf-8"))
+    require(isinstance(sbom, dict), "SBOM должен быть JSON-объектом")
     require(sbom.get("spdxVersion") == "SPDX-2.3", "SBOM должен быть SPDX 2.3")
     require(sbom.get("name") == "ForgeDB Cargo workspace", "Неожиданное имя SBOM")
     packages = sbom.get("packages")
