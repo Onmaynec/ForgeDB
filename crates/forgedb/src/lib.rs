@@ -8,6 +8,8 @@
 
 mod archive;
 mod column_families;
+#[cfg(test)]
+mod catalog_barrier;
 mod database;
 mod entry_cursor;
 #[cfg(test)]
