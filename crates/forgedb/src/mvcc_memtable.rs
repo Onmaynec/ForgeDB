@@ -731,10 +731,7 @@ mod tests {
 
         assert!(table.changed_in_range(&open_range, None)?);
         assert!(table.changed_in_range(&open_range, Some(SequenceNumber::FIRST))?);
-        assert!(!table.changed_in_range(
-            &open_range,
-            Some(SequenceNumber::new(2)?)
-        )?);
+        assert!(!table.changed_in_range(&open_range, Some(SequenceNumber::new(2)?))?);
 
         let left_only = OwnedRange::from_range(&(
             Bound::Included(b"a".to_vec()),
@@ -743,13 +740,10 @@ mod tests {
         assert!(!table.changed_in_range(&left_only, Some(SequenceNumber::FIRST))?);
         assert!(table.changed_in_range(&left_only, None)?);
 
-        let right_only = OwnedRange::from_range(&(
-            Bound::Included(b"c".to_vec()),
-            Bound::Unbounded,
-        ))?;
+        let right_only =
+            OwnedRange::from_range(&(Bound::Included(b"c".to_vec()), Bound::Unbounded))?;
         assert!(table.changed_in_range(&right_only, Some(SequenceNumber::new(2)?))?);
         assert!(!table.changed_in_range(&right_only, Some(SequenceNumber::new(3)?))?);
         Ok(())
     }
-
 }
