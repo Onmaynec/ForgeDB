@@ -648,7 +648,6 @@ fn segmented_pitr_cli_defaults_to_preview_and_rejects_bad_flags_before_removal()
     Ok(())
 }
 
-
 #[test]
 fn pitr_prune_cli_rejects_stale_preview_and_accepts_fresh_fingerprint()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -728,7 +727,14 @@ fn pitr_prune_cli_rejects_stale_preview_and_accepts_fresh_fingerprint()
     for (point, expected) in [(3, b"three".as_slice()), (4, b"four".as_slice())] {
         let restored = dir.join(format!("copy-{point}"));
         let restored_path = as_text(&restored);
-        let out = cli(&["pitr-restore", archive, restored_path, "--point", &point.to_string()])?;
+        let point_arg = point.to_string();
+        let out = cli(&[
+            "pitr-restore",
+            archive,
+            restored_path,
+            "--point",
+            &point_arg,
+        ])?;
         assert!(out.status.success(), "{}", message(&out));
         assert_eq!(cli(&["get", restored_path, "key"])?.stdout, expected);
     }
