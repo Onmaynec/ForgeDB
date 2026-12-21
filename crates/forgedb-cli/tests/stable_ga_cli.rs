@@ -654,8 +654,7 @@ fn pitr_prune_cli_rejects_stale_preview_and_accepts_fresh_fingerprint()
     let dir = root("pitr-stale-preview")?;
     let source = dir.join("db");
     let history = dir.join("history");
-    let copy = dir.join("copy");
-    let (db, archive, dest) = (as_text(&source), as_text(&history), as_text(&copy));
+    let (db, archive) = (as_text(&source), as_text(&history));
 
     assert!(cli(&["put", db, "key", "base", "--sync"])?.status.success());
     assert!(
@@ -724,7 +723,7 @@ fn pitr_prune_cli_rejects_stale_preview_and_accepts_fresh_fingerprint()
             .starts_with(b"base_point=3 segment_points=1 segments=1")
     );
 
-    for (point, expected) in [(3, b"three".as_slice()), (4, b"four".as_slice())] {
+    for (point, expected) in [(3, b"three\n".as_slice()), (4, b"four\n".as_slice())] {
         let restored = dir.join(format!("copy-{point}"));
         let restored_path = as_text(&restored);
         let point_arg = point.to_string();
