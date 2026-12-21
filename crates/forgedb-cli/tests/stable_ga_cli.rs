@@ -647,3 +647,92 @@ fn segmented_pitr_cli_defaults_to_preview_and_rejects_bad_flags_before_removal()
     fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+
+#[test]
+fn pitr_prune_cli_rejects_stale_preview_and_accepts_fresh_fingerprint()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = root("pitr-stale-preview")?;
+    let source = dir.join("db");
+    let history = dir.join("history");
+    let copy = dir.join("copy");
+    let (db, archive, dest) = (as_text(&source), as_text(&history), as_text(&copy));
+
+    assert!(cli(&["put", db, "key", "base", "--sync"])?.status.success());
+    assert!(
+        cli(&["pitr-init", db, archive, "--segment-points", "1"])?
+            .status
+            .success()
+    );
+    for value in ["one", "two", "three"] {
+        let out = cli(&["put", db, "key", value, "--pitr", archive])?;
+        assert!(out.status.success(), "{}", message(&out));
+    }
+
+    let preview = cli(&["pitr-prune", archive, "--keep-segments", "1"])?;
+    assert!(preview.status.success(), "{}", message(&preview));
+    let preview_text = std::str::from_utf8(&preview.stdout)?;
+    let stale_fingerprint = preview_text
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("plan="))
+        .ok_or("preview did not print a plan fingerprint")?
+        .to_owned();
+
+    // A committed batch changes HEAD after the preview. The old fingerprint
+    // must be rejected before prune can publish a new base or remove segments.
+    let append = cli(&["put", db, "key", "four", "--pitr", archive])?;
+    assert!(append.status.success(), "{}", message(&append));
+    let head_after_append = fs::read(history.join("HEAD"))?;
+    let stale = cli(&[
+        "pitr-prune",
+        archive,
+        "--keep-segments",
+        "1",
+        "--apply",
+        "--expect-plan",
+        &stale_fingerprint,
+    ])?;
+    assert!(!stale.status.success());
+    assert_eq!(fs::read(history.join("HEAD"))?, head_after_append);
+
+    let fresh_preview = cli(&["pitr-prune", archive, "--keep-segments", "1"])?;
+    assert!(
+        fresh_preview.status.success(),
+        "{}",
+        message(&fresh_preview)
+    );
+    let fresh_text = std::str::from_utf8(&fresh_preview.stdout)?;
+    let fresh_fingerprint = fresh_text
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("plan="))
+        .ok_or("fresh preview did not print a plan fingerprint")?
+        .to_owned();
+    assert_ne!(fresh_fingerprint, stale_fingerprint);
+
+    let applied = cli(&[
+        "pitr-prune",
+        archive,
+        "--keep-segments",
+        "1",
+        "--apply",
+        "--expect-plan",
+        &fresh_fingerprint,
+    ])?;
+    assert!(applied.status.success(), "{}", message(&applied));
+    assert!(
+        cli(&["pitr-segments", archive])?
+            .stdout
+            .starts_with(b"base_point=3 segment_points=1 segments=1")
+    );
+
+    for (point, expected) in [(3, b"three".as_slice()), (4, b"four".as_slice())] {
+        let restored = dir.join(format!("copy-{point}"));
+        let restored_path = as_text(&restored);
+        let out = cli(&["pitr-restore", archive, restored_path, "--point", &point.to_string()])?;
+        assert!(out.status.success(), "{}", message(&out));
+        assert_eq!(cli(&["get", restored_path, "key"])?.stdout, expected);
+    }
+
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
