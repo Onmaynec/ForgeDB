@@ -716,4 +716,40 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn changed_in_range_respects_exclusive_bounds_and_sequence_horizon() -> Result<()> {
+        let mut table = MvccMemTable::default();
+        insert(&mut table, b"a", b"left", 1)?;
+        insert(&mut table, b"b", b"inside", 2)?;
+        insert(&mut table, b"c", b"right", 3)?;
+
+        let open_range = OwnedRange::from_range(&(
+            Bound::Excluded(b"a".to_vec()),
+            Bound::Excluded(b"c".to_vec()),
+        ))?;
+
+        assert!(table.changed_in_range(&open_range, None)?);
+        assert!(table.changed_in_range(&open_range, Some(SequenceNumber::FIRST))?);
+        assert!(!table.changed_in_range(
+            &open_range,
+            Some(SequenceNumber::new(2)?)
+        )?);
+
+        let left_only = OwnedRange::from_range(&(
+            Bound::Included(b"a".to_vec()),
+            Bound::Included(b"a".to_vec()),
+        ))?;
+        assert!(!table.changed_in_range(&left_only, Some(SequenceNumber::FIRST))?);
+        assert!(table.changed_in_range(&left_only, None)?);
+
+        let right_only = OwnedRange::from_range(&(
+            Bound::Included(b"c".to_vec()),
+            Bound::Unbounded,
+        ))?;
+        assert!(table.changed_in_range(&right_only, Some(SequenceNumber::new(2)?))?);
+        assert!(!table.changed_in_range(&right_only, Some(SequenceNumber::new(3)?))?);
+        Ok(())
+    }
+
 }
