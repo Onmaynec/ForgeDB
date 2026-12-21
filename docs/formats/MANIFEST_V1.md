@@ -1,18 +1,18 @@
-# Формат MANIFEST V1
+# MANIFEST V1 Format
 
-## Назначение
+## Purpose
 
-MANIFEST V1 является authoritative append-only журналом структуры LSM ForgeDB. Содержимое каталога само по себе не определяет live-файлы: live WAL и SSTable выбираются только через восстановленное состояние MANIFEST.
+MANIFEST V1 is the authoritative append-only journal of ForgeDB's LSM structure. Directory contents alone do not determine which files are live: live WAL and SSTable files are selected only from the recovered MANIFEST state.
 
-## Имя и заголовок
+## File name and header
 
-Canonical имя: `MANIFEST-{file_number:06}`. Заголовок занимает 64 байта и содержит magic `FORGEMAN`, версию `1`, длину заголовка, database UUID, номер файла, timestamp, reserved bytes и CRC32C.
+The canonical name is `MANIFEST-{file_number:06}`. The header is 64 bytes and contains the `FORGEMAN` magic, version `1`, header length, database UUID, file number, timestamp, reserved bytes, and CRC32C.
 
-Reader проверяет magic, версию, header length, UUID, file number, reserved fields и checksum до replay edits.
+Before replaying edits, the reader validates the magic, version, header length, UUID, file number, reserved fields, and checksum.
 
-## Frame VersionEdit
+## VersionEdit frame
 
-Каждый edit записывается одним frame с фиксированным заголовком 32 байта:
+Each edit is stored in one frame with a fixed 32-byte header:
 
 ```text
 magic: 4 bytes = FMV1
@@ -27,11 +27,11 @@ reserved: u64 = 0
 payload
 ```
 
-Checksum рассчитывается по байтам frame начиная с `record_type`, включая payload. `magic`, `total_length` и сохранённый CRC не входят в checksum.
+The checksum is calculated over frame bytes starting at `record_type`, including the payload. The `magic`, `total_length`, and stored CRC are excluded from the checksum.
 
 ## Payload
 
-Payload начинается с `edit_version: u8 = 1` и трёх нулевых reserved bytes. Далее следуют bounded TLV-поля:
+The payload begins with `edit_version: u8 = 1` and three zero-valued reserved bytes. Bounded TLV fields follow:
 
 ```text
 tag: u8
@@ -40,60 +40,60 @@ length: u32 LE
 value: length bytes
 ```
 
-V1 определяет поля comparator, current log number, previous log number, next file number, last sequence, add SSTable, delete SSTable, minimum reader version и feature flags. Неизвестный обязательный tag, duplicate singleton field, oversized length и trailing bytes являются ошибкой.
+V1 defines fields for the comparator, current log number, previous log number, next file number, last sequence, SSTable addition, SSTable deletion, minimum reader version, and feature flags. An unknown required tag, duplicate singleton field, oversized length, or trailing bytes is an error.
 
-## Инварианты состояния
+## State invariants
 
-- comparator совпадает с identity текущего internal-key comparator;
-- `log_number`, `manifest_number` и `next_file_number` не равны нулю;
-- `next_file_number` больше всех уже использованных номеров;
-- один file number не встречается дважды;
-- L0 metadata отсортирована по file number;
-- `last_sequence` не уменьшается;
-- неизвестные minimum reader version и feature flags отклоняются;
-- добавляемый SSTable полностью проверяется до публикации состояния.
+- The comparator MUST match the identity of the current internal-key comparator.
+- `log_number`, `manifest_number`, and `next_file_number` MUST be non-zero.
+- `next_file_number` MUST be greater than every file number already used.
+- A file number MUST NOT occur more than once.
+- L0 metadata is sorted by file number.
+- `last_sequence` MUST NOT decrease.
+- Unknown minimum reader versions and feature flags are rejected.
+- An SSTable being added is fully validated before the state is published.
 
-## Bootstrap initial MANIFEST
+## Initial MANIFEST bootstrap
 
-Initial MANIFEST не публикуется раньше WAL, на который он ссылается:
+The initial MANIFEST MUST NOT be published before the WAL it references:
 
-1. создать и синхронизировать header-only initial WAL;
-2. создать и синхронизировать `MANIFEST-000001`;
-3. записать и синхронизировать `CURRENT.tmp`;
-4. атомарно установить `CURRENT`;
-5. синхронизировать каталог базы.
+1. Create and synchronize the header-only initial WAL.
+2. Create and synchronize `MANIFEST-000001`.
+3. Write and synchronize `CURRENT.tmp`.
+4. Atomically install `CURRENT`.
+5. Synchronize the database directory.
 
-Если crash произошёл до появления authoritative `CURRENT`, повторная инициализация может удалить только зарезервированные bootstrap artifacts:
+If a crash occurs before the authoritative `CURRENT` appears, a retry of initialization may remove only these reserved bootstrap artifacts:
 
 - `MANIFEST-000001`;
 - `MANIFEST-000001.tmp`;
 - `CURRENT.tmp`.
 
-Header-only initial WAL повторно используется только после проверки UUID, file number и отсутствия complete frame/partial tail. Неизвестные и пользовательские файлы не удаляются.
+The header-only initial WAL may be reused only after validating its UUID and file number and confirming that it contains no complete frame or partial tail. Unknown and user-created files MUST NOT be removed.
 
-Существующий `CURRENT` запрещает повторный вызов initial MANIFEST initialization.
+An existing `CURRENT` prevents initial MANIFEST initialization from running again.
 
-## Атомарность edit
+## Edit atomicity
 
-Writer сначала preflight-применяет edit к clone текущего состояния. Затем кодирует frame, append-записывает его, выполняет `sync_all()` MANIFEST и только после успешного sync заменяет in-memory state. Ошибка append или sync не публикует новый VersionSet.
+The writer first preflights the edit against a clone of the current state. It then encodes and appends the frame, calls `sync_all()` on MANIFEST, and replaces the in-memory state only after synchronization succeeds. An append or sync failure MUST NOT publish a new VersionSet.
 
 ## Recovery
 
-Replay идёт строго от начала после header. Разрешён только физически неполный последний frame. Полный frame с неверным CRC, неизвестной версией, нарушением полей или invariant блокирует открытие. Normal recovery не ищет следующий magic.
+Replay proceeds strictly from the beginning after the header. Only a physically incomplete final frame is allowed. A complete frame with an invalid CRC, unknown version, invalid fields, or a violated invariant prevents the database from opening. Normal recovery MUST NOT search for the next magic value.
 
-При read-write открытии доказанно неполный хвост усекается до `valid_bytes`, после чего новый размер синхронизируется. Read-only открытие файл не изменяет.
+On read-write open, a proven incomplete tail is truncated to `valid_bytes`, and the new file length is synchronized. Read-only open does not modify the file.
 
-После того как `CURRENT` установлен, отсутствие current или previous WAL, указанного восстановленным MANIFEST, является corruption. Recovery не создаёт пустой replacement WAL.
+After `CURRENT` has been installed, a missing current or previous WAL referenced by the recovered MANIFEST is corruption. Recovery MUST NOT create an empty replacement WAL.
 
 ## Flush edits
 
-Flush v0.2.0 использует два edits:
+ForgeDB v0.2.0 flush uses two edits:
 
-1. rotation edit публикует новый current WAL и старый WAL как `previous_log_number`;
-2. installation edit добавляет полностью синхронизированный SSTable и очищает `previous_log_number`.
+1. A rotation edit publishes a new current WAL and records the old WAL as `previous_log_number`.
+2. An installation edit adds the fully synchronized SSTable and clears `previous_log_number`.
 
-Перед rotation edit старый current WAL синхронизируется. Новое WAL-поколение создаётся до append edit. Если после crash остался unreferenced WAL, повторно использовать разрешено только строго проверенный header-only файл; WAL с frame или partial tail сохраняется и блокирует flush.
+Before the rotation edit, the old current WAL is synchronized. The new WAL generation is created before the edit is appended. If an unreferenced WAL remains after a crash, it may be reused only if it is a strictly validated header-only file; a WAL containing a frame or partial tail is preserved and blocks the flush.
 
-Если replay обнаружил `previous_log_number`, previous WAL восстанавливается в отдельную immutable pending memtable, а current WAL — в mutable memtable. Смешивание поколений запрещено.
+If replay finds `previous_log_number`, the previous WAL is recovered into a separate immutable pending memtable, while the current WAL is recovered into the mutable memtable. Mixing generations is forbidden.
 
-Старый WAL удаляется только после успешного sync installation edit. SSTable становится live только через `added_files` этого edit.
+The old WAL is deleted only after the installation edit has synchronized successfully. An SSTable becomes live only through the `added_files` field of that edit.
