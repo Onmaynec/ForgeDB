@@ -98,7 +98,7 @@ impl StorageEngine {
             return Err(error);
         }
 
-        state.mutable.apply(prepared);
+        state.mutable.apply(prepared)?;
         state.next_sequence = next_sequence;
         state.last_sequence = Some(sequence_end);
         state.maintenance_stats.committed_payload_bytes = state

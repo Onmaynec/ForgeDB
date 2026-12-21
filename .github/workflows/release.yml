@@ -32,9 +32,9 @@ jobs:
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.89.0
         with:
-          toolchain: stable
+          toolchain: 1.89.0
       - name: Проверка версии и release notes
         id: version
         shell: bash
@@ -88,20 +88,58 @@ jobs:
     env:
       VERSION: ${{ needs.metadata.outputs.version }}
       TAG: ${{ needs.metadata.outputs.tag }}
+      CARGO_INCREMENTAL: "0"
+      TZ: UTC
+      LC_ALL: C
+      RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/forge-db
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.metadata.outputs.tag }}
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.89.0
         with:
-          toolchain: stable
+          toolchain: 1.89.0
       - name: Проверка commit и версии Cargo
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python scripts/release_check.py --expected "$VERSION"
-      - name: Сборка CLI
-        run: cargo build --locked --release -p forgedb-cli
+      - name: Fix reproducible build timestamp
+        shell: bash
+        run: |
+          echo "SOURCE_DATE_EPOCH=$(git show -s --format=%ct "$GITHUB_SHA")" >> "$GITHUB_ENV"
+      - name: Rebuild Linux CLI and verify identical binary bytes
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clean --release
+          cargo build --locked --release -p forgedb-cli
+          cp target/release/forgedb "$RUNNER_TEMP/forgedb-first-build"
+          cargo clean --release
+          cargo build --locked --release -p forgedb-cli
+          cmp "$RUNNER_TEMP/forgedb-first-build" target/release/forgedb
+          sha256sum target/release/forgedb
+
+      - name: Rebuild Windows CLI and verify identical binary bytes
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo clean --release
+          if ($LASTEXITCODE -ne 0) { throw "Initial cargo clean failed" }
+          cargo build --locked --release -p forgedb-cli
+          if ($LASTEXITCODE -ne 0) { throw "First release build failed" }
+          $first = Join-Path $env:RUNNER_TEMP "forgedb-first-build.exe"
+          Copy-Item "target/release/forgedb.exe" $first
+          cargo clean --release
+          if ($LASTEXITCODE -ne 0) { throw "Second cargo clean failed" }
+          cargo build --locked --release -p forgedb-cli
+          if ($LASTEXITCODE -ne 0) { throw "Second release build failed" }
+          $firstHash = (Get-FileHash -Path $first -Algorithm SHA256).Hash
+          $secondHash = (Get-FileHash -Path "target/release/forgedb.exe" -Algorithm SHA256).Hash
+          if ($firstHash -ne $secondHash) { throw "Release builds are not byte-for-byte reproducible" }
+          Write-Host "reproducible_sha256=$secondHash"
       - name: Linux binary end-to-end smoke
         if: runner.os == 'Linux'
         shell: bash
@@ -144,26 +182,34 @@ jobs:
           } finally {
             Remove-Item -Path $root -Recurse -Force -ErrorAction SilentlyContinue
           }
-      - name: Linux archive and SHA-256
+      - name: Linux deterministic archive and SHA-256
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          mkdir dist
-          cd dist
+          mkdir -p dist
           archive="forgedb-$TAG-linux-x86_64.tar.gz"
-          tar -czf "$archive" -C ../target/release forgedb
-          sha256sum "$archive" > "$archive.sha256"
-      - name: Windows archive and SHA-256
+          python3 scripts/create_release_archive.py \
+            --binary target/release/forgedb \
+            --output "dist/$archive" \
+            --format tar.gz \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+      - name: Windows deterministic archive and SHA-256
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Path dist | Out-Null
-          $archive = "forgedb-$env:TAG-windows-x86_64.zip"
-          Compress-Archive -Path "target/release/forgedb.exe" -DestinationPath "dist/$archive"
-          $hash = (Get-FileHash -Path "dist/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $archive" | Set-Content -Path "dist/$archive.sha256" -Encoding ascii
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $archive = "dist/forgedb-$env:TAG-windows-x86_64.zip"
+          python scripts/create_release_archive.py `
+            --binary "target/release/forgedb.exe" `
+            --output $archive `
+            --format zip `
+            --source-date-epoch $env:SOURCE_DATE_EPOCH
+          if ($LASTEXITCODE -ne 0) { throw "ZIP archive creation failed" }
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path -Leaf $archive)" | Set-Content -Path "$archive.sha256" -Encoding ascii
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: forgedb-${{ env.TAG }}-${{ runner.os }}
@@ -177,6 +223,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
     env:
       VERSION: ${{ needs.metadata.outputs.version }}
       TAG: ${{ needs.metadata.outputs.tag }}
@@ -185,16 +234,56 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ needs.metadata.outputs.tag }}
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.89.0
         with:
-          toolchain: stable
+          toolchain: 1.89.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: forgedb-${{ env.TAG }}-*
           merge-multiple: true
           path: dist
-      - name: Проверка артефактов
+      - name: Generate the release SPDX SBOM
+        run: python3 scripts/generate_sbom.py --output "dist/forgedb-$TAG.spdx.json"
+      - name: Check archives, checksums and SBOM
         run: python3 scripts/release_check.py --expected "$VERSION" --assets dist
+      - name: Attest release assets with Sigstore build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/forgedb-${{ env.TAG }}-linux-x86_64.tar.gz
+            dist/forgedb-${{ env.TAG }}-linux-x86_64.tar.gz.sha256
+            dist/forgedb-${{ env.TAG }}-windows-x86_64.zip
+            dist/forgedb-${{ env.TAG }}-windows-x86_64.zip.sha256
+            dist/forgedb-${{ env.TAG }}.spdx.json
+      - name: Attest SPDX SBOM for release binaries
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/forgedb-${{ env.TAG }}-linux-x86_64.tar.gz
+            dist/forgedb-${{ env.TAG }}-windows-x86_64.zip
+          sbom-path: dist/forgedb-${{ env.TAG }}.spdx.json
+      - name: Require patched GitHub CLI attestation verifier
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh_version="$(gh version | awk 'NR==1 {print $3}')"
+          python3 -c 'import sys; version = tuple(int(part) for part in sys.argv[1].split(".")[:3]); sys.exit(0 if version >= (2, 102, 0) else 1)' "$gh_version" || {
+            echo "GitHub CLI >= 2.102.0 is required for secure signer-workflow verification (found $gh_version)" >&2
+            exit 1
+          }
+      - name: Verify Sigstore provenance before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in \
+            "dist/forgedb-$TAG-linux-x86_64.tar.gz" \
+            "dist/forgedb-$TAG-windows-x86_64.zip" \
+            "dist/forgedb-$TAG.spdx.json"; do
+            gh attestation verify "$file" \
+              --repo Onmaynec/ForgeDB \
+              --signer-workflow Onmaynec/ForgeDB/.github/workflows/release.yml \
+              --source-digest "$GITHUB_SHA"
+          done
       - name: Публикация и проверка скачанных вложений
         shell: bash
         run: |
@@ -213,11 +302,11 @@ jobs:
               fi
             done
           fi
-          test "$(gh release view "$TAG" --json assets --jq '.assets | length')" -eq 4
-          test "$(gh release view "$TAG" --json assets --jq '[.assets[] | select(.state == "uploaded")] | length')" -eq 4
+          test "$(gh release view "$TAG" --json assets --jq '.assets | length')" -eq 5
+          test "$(gh release view "$TAG" --json assets --jq '[.assets[] | select(.state == "uploaded")] | length')" -eq 5
           downloaded=$(mktemp -d)
           trap 'rm -rf "$downloaded"' EXIT
-          gh release download "$TAG" --dir "$downloaded" --pattern "forgedb-$TAG-*"
+          gh release download "$TAG" --dir "$downloaded" --pattern "forgedb-$TAG*"
           python3 scripts/release_check.py --expected "$VERSION" --assets "$downloaded"
           if [[ "$draft" == true ]]; then
             for file in dist/*; do cmp "$file" "$downloaded/$(basename "$file")"; done

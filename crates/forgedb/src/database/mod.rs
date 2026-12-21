@@ -153,13 +153,13 @@ impl StorageEngine {
         let (_lock_lease, snapshot, version) = {
             let state = self.lock_state()?;
             let snapshot = self.resolve_read_sequence(&state, &read_options)?;
-            match state.mutable.get_at(key, snapshot) {
+            match state.mutable.get_at(key, snapshot)? {
                 MemLookup::Value(value) => return Ok(Some(value)),
                 MemLookup::Tombstone => return Ok(None),
                 MemLookup::Missing => {}
             }
             if let Some(pending) = &state.pending_flush {
-                match pending.memtable.get_at(key, snapshot) {
+                match pending.memtable.get_at(key, snapshot)? {
                     MemLookup::Value(value) => return Ok(Some(value)),
                     MemLookup::Tombstone => return Ok(None),
                     MemLookup::Missing => {}
@@ -205,9 +205,9 @@ impl StorageEngine {
         let (lock_lease, snapshot, version, mut sources) = {
             let state = self.lock_state()?;
             let snapshot = self.resolve_read_sequence(&state, &read_options)?;
-            let mut sources = vec![(0_usize, state.mutable.table_entries())];
+            let mut sources = vec![(0_usize, state.mutable.table_entries()?)];
             if let Some(pending) = &state.pending_flush {
-                sources.push((1, pending.memtable.table_entries()));
+                sources.push((1, pending.memtable.table_entries()?));
             }
             (
                 state.read_lock_lease()?,

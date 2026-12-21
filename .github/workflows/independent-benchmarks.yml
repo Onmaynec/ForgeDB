@@ -1,0 +1,62 @@
+name: Independent cross-platform benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      rows:
+        description: Number of keys in each workload
+        required: true
+        default: "20000"
+        type: string
+      queries:
+        description: Queries per trial
+        required: true
+        default: "500"
+        type: string
+      trials:
+        description: Trials per workload
+        required: true
+        default: "5"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: independent-benchmarks-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: ${{ matrix.os }} / stable
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Record environment and run identical workloads
+        shell: bash
+        env:
+          BENCH_ROWS: ${{ inputs.rows }}
+          BENCH_QUERIES: ${{ inputs.queries }}
+          BENCH_TRIALS: ${{ inputs.trials }}
+        run: |
+          set -euo pipefail
+          python scripts/benchmark_independent.py \
+            --rows "$BENCH_ROWS" \
+            --queries "$BENCH_QUERIES" \
+            --trials "$BENCH_TRIALS" \
+            --output "target/independent-benchmarks.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: forgedb-independent-benchmark-${{ runner.os }}
+          path: target/independent-benchmarks.json
+          if-no-files-found: error
+          retention-days: 30

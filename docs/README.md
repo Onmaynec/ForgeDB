@@ -69,6 +69,8 @@
 
 Спецификации задают поля, версионирование, контрольные суммы и правила чтения.
 
+- [Persisted Format Specifications — registry, compatibility rules and review checklist](formats/README.md)
+
 - [CF_REGISTRY V1 — реестр именованных семей](formats/CF_REGISTRY_V1.md)
 - [CURRENT V1 — ссылка на MANIFEST](formats/CURRENT_V1.md)
 - [Internal Key V1 — внутренний ключ](formats/INTERNAL_KEY_V1.md)
@@ -121,6 +123,7 @@ ADR описывают контекст, решение и последстви�
 - [ADR 0033 — Неизменяемые поколения физических копий](adr/0033-incremental-backup.md)
 - [ADR 0034 — Архивирование пакетов WAL и восстановление по времени](adr/0034-point-in-time-recovery.md)
 - [ADR 0035 — Ротация и сокращение истории PITR](adr/0035-pitr-retention.md)
+- [ADR 0036 — Atomic transactions across Column Families (proposed)](adr/0036-atomic-cross-family-transactions.md)
 
 ## История выпусков
 

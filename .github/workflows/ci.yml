@@ -30,6 +30,20 @@ jobs:
           components: rustfmt, clippy
       - run: python scripts/release_check.py
       - run: python scripts/test_release_tools.py
+      - name: SPDX SBOM generator tests
+        run: python scripts/test_sbom.py
+      - name: Extended soak metrics parser tests
+        run: python scripts/test_benchmark_soak.py
+      - name: Generate SPDX 2.3 workspace SBOM
+        if: runner.os == 'Linux'
+        run: python scripts/generate_sbom.py --output target/sbom/forgedb.spdx.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: runner.os == 'Linux'
+        with:
+          name: forgedb-spdx-sbom-${{ github.run_attempt }}
+          path: target/sbom/forgedb.spdx.json
+          if-no-files-found: error
+          retention-days: 30
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features
@@ -131,6 +145,14 @@ jobs:
           cargo run --locked --release -p forgedb --example scalability_bench -- mutable 1024 32
           cargo run --locked --release -p forgedb --example scalability_bench -- sst 1024 32
           cargo run --locked --release -p forgedb --example scalability_bench -- txn 1024 64
+          cargo run --locked --release -p forgedb --example scalability_bench -- get 1024 16
+          cargo run --locked --release -p forgedb --example scalability_bench -- sst_get 1024 16
+          cargo run --locked --release -p forgedb --example scalability_bench -- multi 1024 4
+          cargo run --locked --release -p forgedb --example scalability_bench -- sst_multi 1024 4
+          cargo run --locked --release -p forgedb --example scalability_bench -- scan 1024 1
+          cargo run --locked --release -p forgedb --example scalability_bench -- reverse 1024 1
+          cargo run --locked --release -p forgedb --example scalability_bench -- sst_scan 1024 1
+          cargo run --locked --release -p forgedb --example scalability_bench -- sst_reverse 1024 1
       - name: Focused performance regression gate (Linux)
         if: runner.os == 'Linux'
         run: python scripts/benchmark_scalability.py --trials 2 --gate

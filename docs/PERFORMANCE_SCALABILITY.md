@@ -125,6 +125,7 @@ Duration относится к churn фазе, не к initial load/verify. P95/
 по последним 4096 batch iterations. Это команды для дальнейшей приёмки,
 не результаты состоявшихся длительных прогонов.
 
+
 ## Зафиксированный локальный результат
 
 Медиана трёх независимых запусков focused gate в Linux sandbox, Rust 1.89.0.
@@ -161,3 +162,66 @@ cargo run --locked --release -p forgedb --example compaction_bench -- 32768 80
 заявляем. При 4 KiB baseline возвращал `compaction_input_bytes` 7252 > 4096;
 новый тест подтверждает zero rewritten compaction output для этого
 одноключевого workload без активных snapshots. Fingerprint I/O сохраняется.
+
+## Independent read-path benchmark (v1.12.0)
+
+The independent runner records raw trial output and host/toolchain metadata for
+mutable and SST-backed point-range scans, point GET, MultiGet, full forward and
+reverse scans, plus transaction GET. P50/P95/P99 latency and iterator peak
+bytes are emitted per workload.
+
+Run it locally from the repository root:
+
+```sh
+python scripts/benchmark_independent.py --rows 20000 --queries 500 --trials 5 --output target/independent-benchmarks.json
+```
+
+The same command works in PowerShell. The runner builds the release benchmark
+example with `cargo build --locked` and writes a JSON report containing raw
+trials and environment metadata.
+
+The companion
+[`independent-benchmarks.yml`](../.github/workflows/independent-benchmarks.yml)
+defines equivalent Windows and Linux jobs. GitHub only exposes
+`workflow_dispatch` after the workflow file is present on the repository's
+default branch. Until this workflow is intentionally promoted from
+`develop` to `main`, use the local command above; this work does not update
+`main`.
+
+A report is a measurement artifact, not a release gate. Compare trials only
+under equivalent workload and host conditions; do not infer cross-platform
+performance from shared hosted-runner timings alone.
+
+## Extended churn soak (manual)
+
+The regular pull-request workload remains a short smoke test. For longer
+resource and amplification observations, dispatch the
+[Extended churn soak](../.github/workflows/extended-soak.yml) workflow.
+
+The workflow runs the same deterministic churn workload on Windows and Linux.
+It records the requested and actual duration, host/toolchain metadata, P95/P99
+batch latency, committed payload, flush and compaction byte counters,
+SST write amplification, merge/retirement read estimate, live-SST space
+amplification and peak RSS. Each OS uploads its raw JSON report.
+
+Default workload: 65,536 keys, 512-byte values and 60 minutes. The duration may
+be set from 1 second to 4 hours. Optional P95/P99 batch-latency, RSS,
+write-amplification, merge-read-amplification and live-space limits are
+caller-supplied; a value of zero disables that gate.
+
+Run the same workload locally from the repository root:
+
+```sh
+python scripts/benchmark_soak.py --rows 65536 --value-bytes 512 --seconds 3600 --output target/soak-report.json
+```
+
+Add caller-selected limits as needed, for example
+`--max-p95-batch-ms 5 --max-p99-batch-ms 20 --max-rss-mb 2048`. A report is a
+workload-specific measurement, not an SLA. Compare runs only when OS image,
+hardware class, toolchain, key count, value size, duration and gate settings are
+equivalent.
+
+GitHub only exposes `workflow_dispatch` after the workflow file is present on
+the repository's default branch. Until this workflow is intentionally
+promoted from `develop` to `main`, use the local command above; this work does
+not update `main`.
