@@ -45,4 +45,27 @@ See [GA readiness](docs/GA_READINESS.md), issues #31 and #35 for unsupported bou
 
 ## v1.6.0
 
-External Actions are pinned to full commit SHAs; CI checks pinning. The common SST codec checks restart boundaries and varint overflow; index counts are checked before allocation. Unsigned SHA-256 assets are not cryptographic proof of origin. SBOMs, signatures, reproducible builds and additional symlink/hard-link race checks remain separate work.
+External Actions are pinned to full commit SHAs; CI checks pinning. The common SST codec checks restart boundaries and varint overflow; index counts are checked before allocation. SHA-256 sidecars detect accidental modification, but do not by themselves prove artifact origin.
+
+## Release supply-chain controls (prepared for v1.12.0)
+
+The prepared release workflow is designed to:
+
+- It uses a fixed Rust 1.89.0 toolchain, locked dependencies, disabled incremental compilation, a commit-derived `SOURCE_DATE_EPOCH` and path remapping.
+- It performs two clean release builds on each OS and requires byte-for-byte identical CLI binaries within that runner.
+- It creates normalized TAR.GZ and ZIP archives with fixed ownership, permissions and timestamps.
+- It generates an SPDX 2.3 SBOM from the locked Cargo graph and validates that all seven workspace crates match the release version.
+- It publishes Sigstore-backed SLSA provenance for release files and an SPDX SBOM attestation for both binary archives.
+- It verifies provenance against this repository, the release workflow identity and the triggering commit before uploading release assets.
+
+The reproducibility check compares two builds on the same hosted runner. It is not a claim that different operating systems, runner images or independent third-party builders produce byte-identical binaries. Compare those environments separately before making that stronger claim.
+
+After a signed release is available, verify a downloaded archive with:
+
+```sh
+gh attestation verify forgedb-vX.Y.Z-linux-x86_64.tar.gz \
+  --repo Onmaynec/ForgeDB \
+  --signer-workflow Onmaynec/ForgeDB/.github/workflows/release.yml
+```
+
+The release workflow is not executed by this change. Additional filesystem symlink/hard-link race acceptance and broader allocation-pressure testing remain open under issue #81.

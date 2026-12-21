@@ -67,7 +67,8 @@ def verify_assets(version, directory):
         f"forgedb-v{version}-linux-x86_64.tar.gz": "forgedb",
         f"forgedb-v{version}-windows-x86_64.zip": "forgedb.exe",
     }
-    required = set(expected) | {f"{name}.sha256" for name in expected}
+    sbom_name = f"forgedb-v{version}.spdx.json"
+    required = set(expected) | {f"{name}.sha256" for name in expected} | {sbom_name}
     require({p.name for p in directory.iterdir()} == required, "Неполный или неожиданный набор артефактов")
     for name, binary in expected.items():
         archive = directory / name
@@ -85,6 +86,36 @@ def verify_assets(version, directory):
                 require(len(members) == 1 and members[0].name == binary
                         and members[0].isfile() and members[0].size > 0,
                         f"Некорректный TAR: {name}")
+
+    sbom = json.loads((directory / sbom_name).read_text(encoding="utf-8"))
+    require(isinstance(sbom, dict), "SBOM должен быть JSON-объектом")
+    require(sbom.get("spdxVersion") == "SPDX-2.3", "SBOM должен быть SPDX 2.3")
+    require(sbom.get("name") == "ForgeDB Cargo workspace", "Неожиданное имя SBOM")
+    packages = sbom.get("packages")
+    require(isinstance(packages, list) and packages, "SBOM не содержит пакетов")
+    workspace_packages = {
+        "forgedb",
+        "forgedb-cli",
+        "forgedb-core",
+        "forgedb-fs",
+        "forgedb-manifest",
+        "forgedb-sstable",
+        "forgedb-wal",
+    }
+    versions = {
+        package.get("name"): package.get("versionInfo")
+        for package in packages
+        if isinstance(package, dict)
+    }
+    require(
+        all(versions.get(name) == version for name in workspace_packages),
+        "SBOM не описывает все workspace crates с ожидаемой версией",
+    )
+    require(
+        sbom.get("SPDXID") == "SPDXRef-DOCUMENT"
+        and isinstance(sbom.get("relationships"), list),
+        "Некорректная структура SPDX document",
+    )
 
 
 def main():
