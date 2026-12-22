@@ -263,7 +263,7 @@ impl MvccMemTable {
     }
 
     /// Creates one lazy, seek-based cursor for each mutable/immutable layer.
-    /// Each cursor retains at most one entry and one ordering bookmark.
+    /// Each cursor retains at most one entry; the merge owns its ordering bookmark.
     pub(crate) fn entry_cursors(
         &self,
         range: &OwnedRange,
@@ -360,8 +360,6 @@ struct MemTableEntryCursor {
     layer: MemTableLayer,
     bounds: Arc<MemTableScanBounds>,
     reverse: bool,
-    bookmark: Option<InternalKey>,
-    current_key: Option<InternalKey>,
     current: Option<TableEntry>,
     budget: Option<Arc<Budget>>,
     lease: Option<Lease>,
@@ -381,23 +379,21 @@ impl MemTableEntryCursor {
             layer,
             bounds,
             reverse,
-            bookmark: None,
-            current_key: None,
             current: None,
             budget,
             lease: None,
             _memtable_charge: memtable_charge,
         };
-        cursor.load_next()?;
+        cursor.load_next(None)?;
         Ok(cursor)
     }
 
-    fn load_next(&mut self) -> Result<()> {
+    fn load_next(&mut self, bookmark: Option<&InternalKey>) -> Result<()> {
         let table = self.layer.read().map_err(|_| Error::InternalInvariant {
             invariant: "I-MEMTABLE-LAYER-LOCK",
             reason: "memtable layer read lock poisoned".to_owned(),
         })?;
-        let candidate = match (&self.bookmark, self.reverse) {
+        let candidate = match (bookmark, self.reverse) {
             (Some(last), false) => table
                 .range::<InternalKey, _>((Bound::Excluded(last), Bound::Unbounded))
                 .next(),
@@ -415,28 +411,22 @@ impl MemTableEntryCursor {
             candidate.filter(|(key, _)| self.bounds.range.contains(key.user_key()))
         else {
             self.current = None;
-            self.current_key = None;
             self.lease = None;
             return Ok(());
         };
 
-        // Reserve before allocating the current entry and its ordering bookmark.
-        // Account the cursor-owned entry, current ordering key, bookmark,
-        // merge-heap key and DbIterator's per-source ordering bookmark.
+        // Reserve before allocating the current entry. Retain conservative
+        // accounting for the merge heap, consumed key and transient key copies.
         let key_bytes = key.user_key().len().saturating_mul(5);
         let charge = entry_charge(key_bytes, value.len())
             .saturating_add(std::mem::size_of::<InternalKey>().saturating_mul(3));
         let lease = reserve(self.budget.as_ref(), charge)?;
-        let current_key = key.clone();
-        let bookmark_key = key.clone();
         let entry = TableEntry {
             internal_key: key.clone(),
             value: value.clone(),
         };
         drop(table);
         self.current = Some(entry);
-        self.current_key = Some(current_key);
-        self.bookmark = Some(bookmark_key);
         self.lease = lease;
         Ok(())
     }
@@ -452,16 +442,28 @@ impl EntryCursor for MemTableEntryCursor {
     }
 
     fn advance(&mut self) -> Result<()> {
+        let consumed = self
+            .current
+            .as_ref()
+            .ok_or_else(|| Error::InternalInvariant {
+                invariant: "I-MEMTABLE-CURSOR-ADVANCE",
+                reason: "attempt to advance an exhausted memtable cursor".to_owned(),
+            })?
+            .internal_key
+            .clone();
+        self.advance_with_key(&consumed)
+    }
+
+    fn advance_with_key(&mut self, consumed: &InternalKey) -> Result<()> {
         if self.current.is_none() {
             return Err(Error::InternalInvariant {
                 invariant: "I-MEMTABLE-CURSOR-ADVANCE",
                 reason: "attempt to advance an exhausted memtable cursor".to_owned(),
             });
         }
-        self.bookmark = self.current_key.take();
         self.current = None;
         self.lease = None;
-        self.load_next()
+        self.load_next(Some(consumed))
     }
 }
 

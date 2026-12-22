@@ -408,7 +408,14 @@ impl DbIterator {
             },
             value: std::mem::take(&mut entry.value),
         });
-        source.cursor.advance()?;
+        let consumed = source
+            .previous
+            .as_ref()
+            .ok_or_else(|| Error::InternalInvariant {
+                invariant: "I-MERGE-SOURCE-BOOKMARK",
+                reason: "consumed source key missing".to_owned(),
+            })?;
+        source.cursor.advance_with_key(consumed)?;
         Ok(visible_entry)
     }
 
