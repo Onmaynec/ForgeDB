@@ -57,6 +57,8 @@ fn main() -> Result<()> {
         Arc::clone(&governor),
     )?;
     let mut samples = Vec::new();
+    let mut setup_samples = Vec::new();
+    let mut warm_scan = None;
 
     if mode == "txn" {
         let mut tx = db.begin_transaction()?;
@@ -126,36 +128,45 @@ fn main() -> Result<()> {
             }
             "scan" | "reverse" | "sst_scan" | "sst_reverse" => {
                 let reverse = matches!(mode, "reverse" | "sst_reverse");
-                let start = Instant::now();
-                let iterator = if reverse {
-                    db.scan_reverse(.., read_options)?
-                } else {
-                    db.scan(.., read_options)?
-                };
-                let mut expected = if reverse { rows - 1 } else { 0 };
-                let mut count = 0u32;
-                for item in iterator {
-                    let (key, value) = item?;
-                    if key.as_slice() != expected.to_be_bytes().as_slice() || value != VALUE {
+                for pass in 0..2 {
+                    let start = Instant::now();
+                    let iterator = if reverse {
+                        db.scan_reverse(.., read_options.clone())?
+                    } else {
+                        db.scan(.., read_options.clone())?
+                    };
+                    let setup = start.elapsed().as_nanos();
+                    let mut expected = if reverse { rows - 1 } else { 0 };
+                    let mut count = 0u32;
+                    for item in iterator {
+                        let (key, value) = item?;
+                        if key.as_slice() != expected.to_be_bytes().as_slice() || value != VALUE {
+                            return Err(Error::corruption(
+                                "benchmark",
+                                "full scan ordering or value mismatch",
+                            ));
+                        }
+                        count += 1;
+                        expected = if reverse {
+                            expected.saturating_sub(1)
+                        } else {
+                            expected.saturating_add(1)
+                        };
+                    }
+                    if count != rows {
                         return Err(Error::corruption(
                             "benchmark",
-                            "full scan ordering or value mismatch",
+                            "full scan row count mismatch",
                         ));
                     }
-                    count += 1;
-                    expected = if reverse {
-                        expected.saturating_sub(1)
+                    let elapsed = start.elapsed().as_nanos();
+                    if pass == 0 {
+                        setup_samples.push(setup);
+                        samples.push(elapsed);
                     } else {
-                        expected.saturating_add(1)
-                    };
+                        warm_scan = Some((setup, elapsed));
+                    }
                 }
-                if count != rows {
-                    return Err(Error::corruption(
-                        "benchmark",
-                        "full scan row count mismatch",
-                    ));
-                }
-                samples.push(start.elapsed().as_nanos());
             }
             _ => {
                 // Keep the original point-range scan microbenchmark as a baseline.
@@ -169,6 +180,7 @@ fn main() -> Result<()> {
                     } else {
                         db.scan_reverse(range, opts)?
                     };
+                    setup_samples.push(start.elapsed().as_nanos());
                     let first = iterator.next().transpose()?;
                     if first != Some((key.to_be_bytes().to_vec(), VALUE.to_vec()))
                         || iterator.next().is_some()
@@ -196,6 +208,19 @@ fn main() -> Result<()> {
         percentile(99),
         governor.stats()?.iterators.peak
     );
+    if !setup_samples.is_empty() {
+        setup_samples.sort_unstable();
+        let setup_p = |p: usize| setup_samples[(setup_samples.len() - 1) * p / 100];
+        println!(
+            "setup_p50_ns={} setup_p95_ns={} setup_p99_ns={}",
+            setup_p(50),
+            setup_p(95),
+            setup_p(99)
+        );
+    }
+    if let Some((setup, elapsed)) = warm_scan {
+        println!("warm_setup_ns={setup} warm_scan_ns={elapsed}");
+    }
     db.close()?;
     drop(db);
     std::fs::remove_dir_all(&path).map_err(|e| Error::io("bench_cleanup", Some(path), e))?;

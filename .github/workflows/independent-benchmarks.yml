@@ -59,9 +59,31 @@ jobs:
             --queries "$BENCH_QUERIES" \
             --trials "$BENCH_TRIALS" \
             --output "target/independent-benchmarks.json"
+      - name: Run the identical harness against v1.11.0
+        shell: bash
+        env:
+          BENCH_ROWS: ${{ inputs.rows || matrix.rows }}
+          BENCH_QUERIES: ${{ inputs.queries || '500' }}
+          BENCH_TRIALS: ${{ inputs.trials || '5' }}
+        run: |
+          set -euo pipefail
+          baseline="$RUNNER_TEMP/forgedb-scan-baseline"
+          git worktree add --detach "$baseline" v1.11.0
+          trap 'git worktree remove --force "$baseline"' EXIT
+          cp crates/forgedb/examples/scalability_bench.rs "$baseline/crates/forgedb/examples/"
+          cp scripts/benchmark_independent.py scripts/benchmark_soak.py "$baseline/scripts/"
+          (
+            cd "$baseline"
+            python scripts/benchmark_independent.py \
+              --rows "$BENCH_ROWS" --queries "$BENCH_QUERIES" --trials "$BENCH_TRIALS" \
+              --output target/independent-baseline.json
+          )
+          cp "$baseline/target/independent-baseline.json" target/independent-baseline.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: forgedb-independent-benchmark-${{ runner.os }}-${{ inputs.rows || matrix.rows }}
-          path: target/independent-benchmarks.json
+          path: |
+            target/independent-benchmarks.json
+            target/independent-baseline.json
           if-no-files-found: error
           retention-days: 30

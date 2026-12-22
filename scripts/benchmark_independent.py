@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 import os
 import platform
@@ -20,8 +21,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from benchmark_soak import peak_rss_bytes
+
 ROOT = Path(__file__).resolve().parents[1]
-METRIC_PATTERN = re.compile(r"(p50_ns|p95_ns|p99_ns|iterator_peak_bytes)=(\d+)")
+METRIC_PATTERN = re.compile(r"\b(p50_ns|p95_ns|p99_ns|iterator_peak_bytes|setup_p50_ns|setup_p95_ns|setup_p99_ns|warm_setup_ns|warm_scan_ns)=(\d+)")
 
 
 def command_output(command: list[str]) -> str:
@@ -80,6 +83,24 @@ def parse_metrics(output: str) -> dict[str, int]:
     return metrics
 
 
+def run_trial(command: list[str]) -> tuple[str, str, int | None]:
+    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, encoding="utf-8", errors="replace") as process:
+        peak = 0
+        while True:
+            observed = peak_rss_bytes(process.pid)
+            if observed is not None:
+                peak = max(peak, observed)
+            try:
+                stdout, stderr = process.communicate(timeout=0.02)
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if process.returncode != 0:
+            raise subprocess.CalledProcessError(process.returncode, command, stdout, stderr)
+        return stdout, stderr, peak or None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rows", type=int, default=20_000)
@@ -135,29 +156,31 @@ def main() -> int:
     )
     for mode in modes:
         samples: list[dict[str, int]] = []
+        rss_samples: list[int] = []
         for trial in range(1, args.trials + 1):
-            completed = subprocess.run(
-                [str(executable), mode, str(args.rows), str(args.queries)],
-                cwd=ROOT,
-                check=True,
-                capture_output=True,
-                text=True,
+            stdout, stderr, rss = run_trial(
+                [str(executable), mode, str(args.rows), str(args.queries)]
             )
-            metrics = parse_metrics(completed.stdout)
+            metrics = parse_metrics(stdout)
+            if rss is not None:
+                rss_samples.append(rss)
             samples.append(metrics)
             raw_trials.append(
                 {
                     "mode": mode,
                     "trial": trial,
                     "metrics": metrics,
-                    "stdout": completed.stdout.strip(),
-                    "stderr": completed.stderr.strip(),
+                    "stdout": stdout.strip(),
+                    "stderr": stderr.strip(),
+                    "peak_rss_bytes": rss,
                 }
             )
         aggregates[mode] = {
             key: statistics.median(sample[key] for sample in samples)
             for key in samples[0]
         }
+        if len(rss_samples) == len(samples):
+            aggregates[mode]["peak_rss_bytes"] = statistics.median(rss_samples)
 
     try:
         commit = command_output(["git", "rev-parse", "HEAD"])
@@ -168,6 +191,7 @@ def main() -> int:
         "schema_version": 1,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "commit": commit,
+        "harness_sha256": hashlib.sha256((ROOT / "crates/forgedb/examples/scalability_bench.rs").read_bytes()).hexdigest(),
         "workload": {
             "rows": args.rows,
             "queries_per_trial": args.queries,
@@ -191,6 +215,10 @@ def main() -> int:
         "notes": [
             "This is a measurement artifact, not a shared-runner performance gate.",
             "iterator_peak_bytes is reported by ForgeDB's ResourceGovernor.",
+            "Peak RSS samples include database construction and workload; missing samples are null.",
+            "Setup time measures iterator construction only, before consuming the first row.",
+            "Full scans include a second warm pass; OS page cache before the first pass is uncontrolled.",
+            "These are not OS-cold scans.",
             "Compare results only with matching workload, durability and host conditions.",
         ],
     }
