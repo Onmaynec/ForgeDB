@@ -413,3 +413,66 @@ fn prune_rejects_stale_plan_after_new_committed_point() -> Test {
     assert_eq!(fresh.latest_point, 4);
     Ok(())
 }
+
+#[test]
+fn rebase_head_directory_sync_failure_keeps_both_recovery_generations() -> Test {
+    let case = ready_for_prune()?;
+    let history = case.0.join("history");
+    let old_head = fs::read(history.join("HEAD"))?;
+    let policy = crate::PitrRetention {
+        keep_segments: 1,
+        before_unix_ms: None,
+    };
+    let plan = crate::plan_pitr_prune(&history, policy, Options::default(), PitrLimits::default())?;
+    let faults = Arc::new(Faults::default());
+    let io = ManagedFs(None, Some(faults.clone()));
+    // The new BASE publication syncs the parent before and after rename.
+    // The third sync of history is the HEAD publication boundary.
+    faults.arm(
+        Op::DirectorySync,
+        "history",
+        2,
+        Action::Fail(ErrorKind::Other),
+    );
+    assert!(
+        retention::prune(
+            &io,
+            &history,
+            &plan,
+            Options::default(),
+            PitrLimits::default(),
+        )
+        .is_err()
+    );
+    let published_head = fs::read(history.join("HEAD"))?;
+    assert_ne!(published_head, old_head);
+    // Reclamation must not start until HEAD's directory sync succeeds.
+    // Both the previous and newly published histories must be readable.
+    verify_prune(&case, 2)?;
+    fs::write(history.join("HEAD"), &old_head)?;
+    // Use a fresh destination for every prior restore, since the first check
+    // created copy-2 and copy-3 already.
+    for point in 0..=3 {
+        let copy = case.0.join(format!("old-head-{point}"));
+        restore_pitr(
+            &history,
+            &copy,
+            PitrTarget::Point(point),
+            Options::default(),
+            PitrLimits::default(),
+        )?;
+        let restored = ColumnFamilies::open(copy, Options::default())?;
+        assert_eq!(
+            restored.get(ROOT, b"k")?,
+            (point != 0).then(|| vec![point as u8])
+        );
+        restored.close()?;
+    }
+    fs::write(history.join("HEAD"), published_head)?;
+    assert!(
+        crate::apply_pitr_prune(&history, &plan, Options::default(), PitrLimits::default())
+            .is_err()
+    );
+    assert_eq!(case.info()?.point, 3);
+    Ok(())
+}
