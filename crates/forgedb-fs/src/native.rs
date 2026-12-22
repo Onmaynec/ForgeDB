@@ -343,7 +343,6 @@ mod tests {
         Ok(())
     }
 
-
     #[cfg(windows)]
     #[test]
     fn mutations_reject_windows_hard_links_without_touching_target() -> Result<()> {

@@ -286,7 +286,6 @@ fn crc(bytes: &[u8]) -> u32 {
     !extend_crc32c(extend_crc32c(u32::MAX, &bytes[..12]), &bytes[16..])
 }
 
-
 /// Maximum total encoded journal size until catalog checkpoint/GC is implemented.
 pub const MAX_COORDINATOR_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 
@@ -315,7 +314,9 @@ impl JournalState {
             (CoordinatorPayload::Commit(_) | CoordinatorPayload::Abort(_), Some(prior)) => {
                 record.verify_decision(&prior.encode(maximum)?, maximum)
             }
-            _ => Err(corrupt("illegal coordinator state transition or reused transaction")),
+            _ => Err(corrupt(
+                "illegal coordinator state transition or reused transaction",
+            )),
         }
     }
 
@@ -711,7 +712,7 @@ mod tests {
 
     #[test]
     fn native_journal_reopens_pending_and_truncates_only_torn_tail() -> Result<()> {
-        use forgedb_fs::{FileSystem, NativeFileSystem, WritableFile};
+        use forgedb_fs::{FileSystem, NativeFileSystem};
         use std::io::Write;
 
         let directory =
