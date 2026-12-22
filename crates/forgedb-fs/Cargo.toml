@@ -12,7 +12,7 @@ repository.workspace = true
 [dependencies]
 forgedb-core = { path = "../forgedb-core" }
 
-# Единственное исключение: проверенная обёртка системного rename-no-replace.
+# Narrow audited exceptions: atomic no-replace rename and Windows handle information.
 [lints.rust]
 unsafe_code = "deny"
 unused_must_use = "deny"

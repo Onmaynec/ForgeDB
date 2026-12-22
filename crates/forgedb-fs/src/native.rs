@@ -115,6 +115,9 @@ fn open_mutable(path: &Path, options: &mut OpenOptions, operation: &'static str)
             ));
         }
     }
+    #[cfg(windows)]
+    crate::windows_handle::validate_handle(&file, path)
+        .map_err(|source| Error::io(operation, Some(path.into()), source))?;
     Ok(file)
 }
 
@@ -322,6 +325,37 @@ mod tests {
             .map_err(|error| Error::io("test_hardlink", Some(hard.clone()), error))?;
         let filesystem = NativeFileSystem;
         for path in [&symbolic, &hard, &target] {
+            assert!(filesystem.create_writable(path).is_err());
+            assert!(filesystem.open_appendable(path).is_err());
+            assert!(filesystem.truncate_file(path, 0).is_err());
+            assert!(filesystem.lock_exclusive(path).is_err());
+        }
+        assert_eq!(
+            fs::read(&target).map_err(|error| Error::io(
+                "test_read",
+                Some(target.clone()),
+                error
+            ))?,
+            b"preserve"
+        );
+        fs::remove_dir_all(&directory)
+            .map_err(|error| Error::io("test_cleanup", Some(directory), error))?;
+        Ok(())
+    }
+
+
+    #[cfg(windows)]
+    #[test]
+    fn mutations_reject_windows_hard_links_without_touching_target() -> Result<()> {
+        let directory = temporary_directory("windows-hard-links")?;
+        let target = directory.join("target");
+        let hard = directory.join("alias");
+        fs::write(&target, b"preserve")
+            .map_err(|error| Error::io("test_write", Some(target.clone()), error))?;
+        fs::hard_link(&target, &hard)
+            .map_err(|error| Error::io("test_hardlink", Some(hard.clone()), error))?;
+        let filesystem = NativeFileSystem;
+        for path in [&target, &hard] {
             assert!(filesystem.create_writable(path).is_err());
             assert!(filesystem.open_appendable(path).is_err());
             assert!(filesystem.truncate_file(path, 0).is_err());

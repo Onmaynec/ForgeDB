@@ -1,4 +1,4 @@
-//! Единственная FFI-граница workspace: атомарное переименование без замены.
+//! Narrow FFI boundary: atomic no-replace rename.
 use std::io;
 use std::path::Path;
 

@@ -6,6 +6,9 @@
 mod filesystem;
 mod identity;
 mod native;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_handle;
 
 pub use filesystem::{FileSystem, RandomAccessReader, SequentialReader, WritableFile};
 pub use identity::{IDENTITY_FILE_NAME, load_or_create_identity, read_identity};
