@@ -1,6 +1,8 @@
 name: Engine benchmark
 
 on:
+  pull_request:
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       keys:
@@ -19,6 +21,7 @@ permissions:
 
 jobs:
   compare:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -44,3 +47,32 @@ jobs:
           name: engine-comparison
           path: engine-benchmark.json
           if-no-files-found: error
+
+  portable-comparison:
+    if: github.event_name == 'pull_request' && github.head_ref == 'release/1.12.0'
+    name: Portable engine comparison / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Record host and run portable Sync comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/benchmark_engines.py --engine forge --engine forge-group --engine redb --engine fjall --keys 6000 --trials 3 --data-root "$RUNNER_TEMP" > engine-benchmark.json
+          python -c 'import json,os,platform,sys; from pathlib import Path; sys.path.insert(0,"scripts"); import benchmark_independent as b; Path("engine-environment.json").write_text(json.dumps({"commit":b.command_output(["git","rev-parse","HEAD"]),"os":platform.platform(),"machine":platform.machine(),"processor":platform.processor(),"logical_cpu_count":os.cpu_count(),"total_memory_bytes":b.total_memory_bytes(),"rustc":b.command_output(["rustc","--version"]),"cargo":b.command_output(["cargo","--version"]),"command":"python scripts/benchmark_engines.py --engine forge --engine forge-group --engine redb --engine fjall --keys 6000 --trials 3 --data-root RUNNER_TEMP","durability":"Sync (see docs/BENCHMARK_ENGINES.md)","cache_state":"uncontrolled OS cache; fresh per-trial database; not OS-cold","host":"shared GitHub hosted runner"},indent=2)+"\n",encoding="utf-8")'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: portable-engine-comparison-${{ runner.os }}
+          path: |
+            engine-benchmark.json
+            engine-environment.json
+          if-no-files-found: error
+          retention-days: 30
