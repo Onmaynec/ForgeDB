@@ -4,7 +4,7 @@
 
 MANIFEST V2 was introduced in ForgeDB v0.4.0 to persist authoritative SSTable placement in L1 and higher levels.
 
-WAL and SSTable formats remain V1. MANIFEST V1 continues to be supported for reading.
+At introduction, WAL and SSTable formats remained V1. Current readers also support optional SSTable V2 compression; MANIFEST V1 continues to be supported for reading.
 
 ## Compatibility
 
@@ -121,4 +121,4 @@ The reader MUST NOT observe a partially applied compaction. The frame is read an
 
 ## Unknown future versions
 
-A MANIFEST format version greater than 2, frame version greater than 2, payload version greater than 2, or unknown required field tag is not interpreted as V2 and returns `UnsupportedFormat`.
+A MANIFEST format version greater than 2, a frame version inconsistent with the file header, a mismatched payload version, or an unknown required field tag is rejected. The reader validates frame magic before the frame version field: an unknown frame magic is corruption, while unsupported version fields or required tags return `UnsupportedFormat`. No unknown frame is applied.

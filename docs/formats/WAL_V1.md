@@ -77,11 +77,11 @@ value_length = 0                  varint32
 key                               key_length bytes
 ```
 
-Trailing bytes after the final operation are not allowed. For Delete, `value_length` MUST be zero.
+Trailing bytes after the final operation are not allowed. For Delete, `value_length` MUST be zero. The current WriteBatch decoder accepts only the local default column family (ID 0); a nonzero ID is rejected by the core batch API.
 
 ## Varint32
 
-Unsigned LEB128 is used, with a maximum encoded length of five bytes. The fifth byte MUST NOT contain significant bits above `0x0f`. An overflowing, overlong, or truncated varint is corruption.
+Unsigned LEB128 is used, with a maximum encoded length of five bytes. The fifth byte MUST NOT contain significant bits above `0x0f`. An overflowing, longer-than-five-byte, or truncated varint is corruption. Writers emit the shortest encoding; V1 readers accept non-minimal encodings that terminate within five bytes and fit in u32.
 
 ## Replay rules
 

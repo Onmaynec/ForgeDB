@@ -33,7 +33,10 @@ impl CoordinatorParticipant {
             || (self.length as usize) < PREPARED_WAL_HEADER_SIZE + crate::WAL_FRAME_HEADER_SIZE
             || self.offset.checked_add(u64::from(self.length)).is_none()
             || self.operations == 0
-            || self.sequence_start.inclusive_end(self.operations as usize)? != self.sequence_end
+            || self
+                .sequence_start
+                .inclusive_end(self.operations as usize)?
+                != self.sequence_end
         {
             return Err(corrupt("invalid participant location or interval"));
         }

@@ -32,14 +32,14 @@ The UUID and file number MUST match `IDENTITY` and the MANIFEST metadata.
 Entries are sorted by the logical internal-key comparator. Prefix compression is used:
 
 ```text
-shared_prefix_length: canonical varint32
-unshared_key_length: canonical varint32
-value_length: canonical varint32
+shared_prefix_length: varint32
+unshared_key_length: varint32
+value_length: varint32
 unshared_key_bytes
 value_bytes
 ```
 
-At the end of the payload is an array of restart offsets (`u32 LE`), followed by `restart_count: u32 LE`. The first restart MUST be zero. Offsets MUST be increasing and point inside the entry area. The default restart interval is 16.
+At the end of the payload is an array of restart offsets (`u32 LE`), followed by `restart_count: u32 LE`. The first restart MUST be zero. Offsets MUST be increasing and point inside the entry area. The default restart interval is 16. Writers emit minimal unsigned LEB128 varints; readers accept non-minimal representations within the five-byte u32 limit and reject overflow or truncation.
 
 Each physical block ends with an 8-byte trailer:
 
@@ -54,7 +54,7 @@ V1 supports only `compression_id = 0` and `checksum_type = 1` (CRC32C Castagnoli
 
 ## Index block
 
-The V1 index contains a separator internal key and a `BlockHandle { offset: u64, length: u64 }` for each data block. Handles are validated using checked arithmetic and MUST NOT overlap the footer or extend beyond the physical file size.
+The index payload begins with `FIDX` (4 bytes), index version (u16 LE = 1), reserved flags (u16 LE = 0), and entry count (u32 LE). Each entry is a key length (u32 LE), an encoded separator internal key, then a block handle (offset and length, both u64 LE). The reader bounds the entry count and key length before allocation, requires strictly increasing separator keys and validates physical block handles with checked arithmetic. The payload must end exactly after the last entry.
 
 ## Bloom filter
 
@@ -62,7 +62,7 @@ V1 uses one versioned Bloom filter for the entire SSTable. The hash layout and n
 
 ## Properties block
 
-Properties use a bounded TLV contract. They include the file number; entry, value, and tombstone counts; internal-key and user-key boundaries; sequence range; raw key/value byte counts; data-block count; index/filter sizes; and creation timestamp. The reader cross-checks properties against the header and MANIFEST metadata.
+Properties start with `FPRP`, a u16 LE properties schema version (1) and a u16 LE field count. Each field has a u16 LE tag, u32 LE length, and exactly that number of bytes. Counts and lengths are bounded; duplicate tags and trailing bytes are rejected. They include the file number; entry, value, and tombstone counts; internal-key and user-key boundaries; sequence range; raw key/value byte counts; data-block count; index/filter sizes; and creation timestamp. The reader cross-checks properties against the header and MANIFEST metadata. Required tags must be present with their expected widths and semantics; unknown additional property tags are not interpreted. Key format, comparator, local family ID, compression and checksum type are also validated.
 
 ## Footer
 
@@ -92,10 +92,9 @@ The footer occupies the final 64 bytes:
 
 A file left after rename but before MANIFEST installation is an orphan and MUST NOT be included in the state automatically.
 
-## V1 limitations
+## Historical v0.2.x implementation limitations
 
-- Only the default column family is supported.
+- The physical format encodes the local default column family; named families use separate storage directories.
 - Only `compression = none` is supported.
 - ForgeDB `0.2.x` readers load one SSTable into memory using bounded allocation.
-- Only L0 point lookups are supported.
-- Compaction and range iteration are outside this milestone.
+- The original v0.2.x engine supported only L0 point lookups, without compaction or range iteration. These were engine limitations, not restrictions on use of V1 tables by current readers.

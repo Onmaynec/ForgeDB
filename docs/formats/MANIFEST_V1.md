@@ -8,7 +8,22 @@ MANIFEST V1 is the authoritative append-only journal of ForgeDB's LSM structure.
 
 The canonical name is `MANIFEST-{file_number:06}`. The header is 64 bytes and contains the `FORGEMAN` magic, version `1`, header length, database UUID, file number, timestamp, reserved bytes, and CRC32C.
 
-Before replaying edits, the reader validates the magic, version, header length, UUID, file number, reserved fields, and checksum.
+The exact 64-byte header is:
+
+| Offset | Size | Field |
+|---:|---:|---|
+| 0 | 8 | magic `FORGEMAN` |
+| 8 | 2 | version = 1, LE |
+| 10 | 2 | header length = 64, LE |
+| 12 | 4 | flags = 0 |
+| 16 | 16 | database UUID |
+| 32 | 8 | manifest number, LE |
+| 40 | 8 | creation Unix milliseconds, LE |
+| 48 | 4 | minimum reader version (current writer = 1), LE |
+| 52 | 8 | reserved = 0 |
+| 60 | 4 | CRC32C over bytes [0..60), LE |
+
+Before replaying edits, the reader validates the magic, version, header length, UUID, file number, reserved fields, checksum and rejects a minimum reader version above the supported value.
 
 ## VersionEdit frame
 
@@ -50,7 +65,7 @@ V1 defines fields for the comparator, current log number, previous log number, n
 - A file number MUST NOT occur more than once.
 - L0 metadata is sorted by file number.
 - `last_sequence` MUST NOT decrease.
-- Unknown minimum reader versions and feature flags are rejected.
+- Minimum reader versions above the supported version and unsupported feature flags are rejected.
 - An SSTable being added is fully validated before the state is published.
 
 ## Initial MANIFEST bootstrap
