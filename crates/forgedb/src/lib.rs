@@ -7,9 +7,9 @@
 //! FQL V1 реализован в `forgedb-cli` поверх публичных API; persisted format не меняется.
 
 mod archive;
-mod column_families;
 #[cfg(test)]
 mod catalog_barrier;
+mod column_families;
 mod database;
 mod entry_cursor;
 #[cfg(test)]
