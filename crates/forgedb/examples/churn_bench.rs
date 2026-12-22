@@ -25,6 +25,17 @@ fn main() -> Result<()> {
     let root = args
         .get(4)
         .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let durability = args.get(5).map(String::as_str).unwrap_or("no-sync");
+    let write_options = match durability {
+        "sync" => WriteOptions::sync(),
+        "no-sync" => WriteOptions::no_sync(),
+        _ => {
+            return Err(Error::invalid_argument(
+                "durability",
+                "expected sync or no-sync",
+            ));
+        }
+    };
     let path = root.join(format!("forgedb-churn-{}", DatabaseId::random()));
     let options = Options {
         error_if_exists: true,
@@ -39,7 +50,7 @@ fn main() -> Result<()> {
     let initial = vec![0u8; value_bytes];
     db.bulk_load(
         (0..rows).map(|key| (key.to_be_bytes(), initial.as_slice())),
-        WriteOptions::no_sync(),
+        write_options,
     )?;
     db.flush()?;
     let started = Instant::now();
@@ -78,7 +89,7 @@ fn main() -> Result<()> {
             }
         }
         live_rows = live_rows - previously_present + width - 1;
-        db.write(batch, WriteOptions::no_sync())?;
+        db.write(batch, write_options)?;
         if db.get(removed.to_be_bytes())?.is_some() {
             return Err(Error::corruption("benchmark", "deleted row visible"));
         }

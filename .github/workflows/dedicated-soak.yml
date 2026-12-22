@@ -1,0 +1,110 @@
+name: Dedicated release soak
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_seconds:
+        description: Sustained workload duration
+        type: choice
+        options: ["43200", "86400"]
+        default: "43200"
+        required: true
+      data_root:
+        description: Existing dedicated scratch volume (never a data directory)
+        type: string
+        required: true
+      max_rss_mb:
+        description: Approved peak RSS limit (MiB; positive)
+        type: string
+        required: true
+      max_p95_batch_ms:
+        description: Approved P95 batch latency limit (ms; positive)
+        type: string
+        required: true
+      max_p99_batch_ms:
+        description: Approved P99 batch latency limit (ms; positive)
+        type: string
+        required: true
+      max_sst_write_amp:
+        description: Approved SST write amplification limit (positive)
+        type: string
+        required: true
+      max_merge_read_amp:
+        description: Approved merge read amplification limit (positive)
+        type: string
+        required: true
+      max_live_space_amp:
+        description: Approved live SST space amplification limit (positive)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: forgedb-dedicated-soak
+  cancel-in-progress: false
+
+jobs:
+  soak:
+    name: ${{ matrix.gib }} GiB Sync soak
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - gib: 1
+            rows: 8192
+          - gib: 10
+            rows: 81920
+          - gib: 100
+            rows: 819200
+    runs-on: [self-hosted, linux, forgedb-soak]
+    timeout-minutes: 1800
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Check scratch volume and run sustained workload
+        shell: bash
+        env:
+          DATA_ROOT: ${{ inputs.data_root }}
+          DATA_GIB: ${{ matrix.gib }}
+          ROWS: ${{ matrix.rows }}
+          SECONDS_REQUESTED: ${{ inputs.duration_seconds }}
+          MAX_RSS_MB: ${{ inputs.max_rss_mb }}
+          MAX_P95_BATCH_MS: ${{ inputs.max_p95_batch_ms }}
+          MAX_P99_BATCH_MS: ${{ inputs.max_p99_batch_ms }}
+          MAX_SST_WRITE_AMP: ${{ inputs.max_sst_write_amp }}
+          MAX_MERGE_READ_AMP: ${{ inputs.max_merge_read_amp }}
+          MAX_LIVE_SPACE_AMP: ${{ inputs.max_live_space_amp }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import math
+          import os
+          import pathlib
+          import shutil
+          root = pathlib.Path(os.environ["DATA_ROOT"]).resolve(strict=True)
+          assert root.is_dir(), "scratch volume must be an existing directory"
+          required = 4 * int(os.environ["DATA_GIB"]) * 1024**3
+          assert shutil.disk_usage(root).free >= required, "insufficient scratch space"
+          for name in ("MAX_RSS_MB", "MAX_P95_BATCH_MS", "MAX_P99_BATCH_MS", "MAX_SST_WRITE_AMP", "MAX_MERGE_READ_AMP", "MAX_LIVE_SPACE_AMP"):
+              value = float(os.environ[name])
+              assert math.isfinite(value) and value > 0, f"{name} must be a positive approved limit"
+          PY
+          python scripts/benchmark_soak.py \
+            --rows "$ROWS" --value-bytes 131072 --seconds "$SECONDS_REQUESTED" \
+            --data-root "$DATA_ROOT" --setup-grace-seconds 14400 --durability sync \
+            --max-rss-mb "$MAX_RSS_MB" --max-p95-batch-ms "$MAX_P95_BATCH_MS" \
+            --max-p99-batch-ms "$MAX_P99_BATCH_MS" --max-sst-write-amp "$MAX_SST_WRITE_AMP" \
+            --max-merge-read-amp "$MAX_MERGE_READ_AMP" --max-live-space-amp "$MAX_LIVE_SPACE_AMP" \
+            --output target/dedicated-soak-${{ matrix.gib }}.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: forgedb-dedicated-soak-${{ matrix.gib }}GiB
+          path: target/dedicated-soak-${{ matrix.gib }}.json
+          if-no-files-found: warn
+          retention-days: 90

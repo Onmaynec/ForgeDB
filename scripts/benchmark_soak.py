@@ -11,6 +11,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -119,6 +120,9 @@ def main() -> int:
     parser.add_argument("--rows", type=int, default=65_536)
     parser.add_argument("--value-bytes", type=int, default=512)
     parser.add_argument("--seconds", type=int, default=3_600)
+    parser.add_argument("--data-root", type=Path, default=Path(tempfile.gettempdir()))
+    parser.add_argument("--setup-grace-seconds", type=int, default=600)
+    parser.add_argument("--durability", choices=("sync", "no-sync"), default="no-sync")
     parser.add_argument("--max-rss-mb", type=float, default=0.0)
     parser.add_argument("--max-p95-batch-ms", type=float, default=0.0)
     parser.add_argument("--max-p99-batch-ms", type=float, default=0.0)
@@ -131,8 +135,13 @@ def main() -> int:
         parser.error("--rows must be in 1024..1000000")
     if not 1 <= args.value_bytes <= 1_048_576:
         parser.error("--value-bytes must be in 1..1048576")
-    if not 1 <= args.seconds <= 14_400:
-        parser.error("--seconds must be in 1..14400")
+    if not 1 <= args.seconds <= 86_400:
+        parser.error("--seconds must be in 1..86400")
+    if not 60 <= args.setup_grace_seconds <= 14_400:
+        parser.error("--setup-grace-seconds must be in 60..14400")
+    data_root = args.data_root.resolve()
+    if not data_root.is_dir():
+        parser.error("--data-root must be an existing directory")
     for name in (
         "max_rss_mb",
         "max_p95_batch_ms",
@@ -165,7 +174,10 @@ def main() -> int:
     if not executable.is_file():
         raise FileNotFoundError(f"churn benchmark executable was not produced: {executable}")
 
-    command = [str(executable), str(args.rows), str(args.value_bytes), str(args.seconds)]
+    command = [
+        str(executable), str(args.rows), str(args.value_bytes), str(args.seconds),
+        str(data_root), args.durability,
+    ]
     started = time.monotonic()
     process = subprocess.Popen(
         command,
@@ -177,7 +189,7 @@ def main() -> int:
         errors="replace",
     )
     peak_rss = peak_rss_bytes(process.pid) or 0
-    deadline = started + args.seconds + 600
+    deadline = started + args.seconds + args.setup_grace_seconds
     while process.poll() is None:
         observed = peak_rss_bytes(process.pid)
         if observed is not None:
@@ -191,7 +203,7 @@ def main() -> int:
                 process.wait()
             output = process.communicate()[0] if process.stdout else ""
             raise TimeoutError(
-                f"churn benchmark exceeded {args.seconds + 600}s; output: {output[-4000:]}"
+                f"churn benchmark exceeded {args.seconds + args.setup_grace_seconds}s; output: {output[-4000:]}"
             )
         time.sleep(0.05)
     output = process.communicate()[0] if process.stdout else ""
@@ -233,6 +245,9 @@ def main() -> int:
             "rows": args.rows,
             "value_bytes": args.value_bytes,
             "requested_seconds": args.seconds,
+            "data_root": str(data_root),
+            "durability": args.durability,
+            "setup_grace_seconds": args.setup_grace_seconds,
             "elapsed_seconds": round(elapsed, 3),
             "command": command,
         },

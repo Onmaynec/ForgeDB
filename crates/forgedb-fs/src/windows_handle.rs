@@ -49,7 +49,11 @@ fn identity(file: &File) -> io::Result<(u32, u32, u32)> {
             "database file is linked or a reparse point",
         ));
     }
-    Ok((info.volume_serial, info.file_index_high, info.file_index_low))
+    Ok((
+        info.volume_serial,
+        info.file_index_high,
+        info.file_index_low,
+    ))
 }
 
 /// Check the actual mutable handle and the current path without following
