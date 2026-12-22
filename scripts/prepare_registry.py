@@ -72,6 +72,7 @@ def prepare(output):
                 )
             if name != "forgedb-cli":
                 contents += f'\n[lib]\nname = "{name.replace("-", "_")}"\n'
+            contents += "\n[package.metadata.docs.rs]\nall-features = true\n"
             parsed = tomllib.loads(contents)
             if parsed["package"]["name"] != PREFIX + name or parsed["package"]["publish"] != ["crates-io"]:
                 raise ValueError(f"Не удалось подготовить manifest {name}")

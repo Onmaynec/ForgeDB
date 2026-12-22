@@ -104,6 +104,8 @@ jobs:
         run: python scripts/check_compatibility.py --baseline v1.9.0
       - name: Проверка совместимости v1.10.0
         run: python scripts/check_compatibility.py --baseline v1.10.0
+      - name: Verify v1.11.0 storage compatibility
+        run: python scripts/check_compatibility.py --baseline v1.11.0
       - run: python scripts/check_docs.py
       - run: python scripts/check_workflow_pins.py
       - run: python scripts/check_diagnostics.py
@@ -136,6 +138,9 @@ jobs:
           python3 scripts/prepare_registry.py --out "$RUNNER_TEMP/forgedb-registry"
           cd "$RUNNER_TEMP/forgedb-registry"
           cargo test --locked --offline --workspace --all-features
+      - name: Compile previous release API consumers against registry workspace
+        if: runner.os == 'Linux'
+        run: python scripts/check_registry_api.py --baseline v1.11.0
       - name: Consistent backup smoke (metrics only)
         run: cargo run --locked --release -p forgedb --example backup_bench -- 128
       - run: cargo run --locked --release -p forgedb --example point_lookup_bench -- 256 1024
