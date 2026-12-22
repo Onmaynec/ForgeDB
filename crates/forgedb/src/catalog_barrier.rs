@@ -60,7 +60,7 @@ mod tests {
     fn shared_leases_allow_readers_and_block_exclusive_commit() -> Result<()> {
         let barrier = CatalogBarrier::default();
         let first = barrier.read()?;
-        let second = barrier.try_read()?.expect("shared lease should coexist");
+        let second = barrier.try_read()?.ok_or_else(poisoned)?;
         assert!(barrier.try_write()?.is_none());
         drop(first);
         assert!(barrier.try_write()?.is_none());
