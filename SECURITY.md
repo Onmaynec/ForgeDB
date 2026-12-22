@@ -69,3 +69,16 @@ gh attestation verify forgedb-vX.Y.Z-linux-x86_64.tar.gz \
 ```
 
 The release workflow is not executed by this change. Additional filesystem symlink/hard-link race acceptance and broader allocation-pressure testing remain open under issue #81.
+
+
+### Mutable leaf-file checks
+
+Native create/truncate, append and lock opens now check that the leaf is a
+regular file both before open and on the returned file handle before any
+explicit truncation or append. Unix rejects files with more than one hard
+link and compares the opened device/inode with the named leaf; Linux x86-64
+uses no-follow open and Windows uses open-reparse-point plus attribute checks.
+This is defense in depth for the trusted-directory threat model. It does not
+prevent malicious substitution of ancestor directories, changes after
+validation, or Windows hard-link aliases. Those limitations are not covered
+by the Unix link regression and remain relevant to issue #81.

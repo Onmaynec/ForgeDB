@@ -88,7 +88,7 @@ impl CoordinatorParticipant {
         out.extend_from_slice(&self.digest);
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    fn decode(bytes: &[u8; PARTICIPANT]) -> Result<Self> {
         if bytes[4..8] != [0; 4] {
             return Err(corrupt("participant reserved bytes are not zero"));
         }
@@ -218,7 +218,9 @@ impl CoordinatorRecord {
         let data = match header[6] {
             1 => CoordinatorPayload::Prepare(
                 payload
-                    .chunks_exact(PARTICIPANT)
+                    .as_chunks::<PARTICIPANT>()
+                    .0
+                    .iter()
                     .map(CoordinatorParticipant::decode)
                     .collect::<Result<Vec<_>>>()?,
             ),
