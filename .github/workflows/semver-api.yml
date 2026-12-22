@@ -1,0 +1,33 @@
+name: Public API SemVer
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: semver-api-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+      - name: Install pinned API checker
+        run: cargo install cargo-semver-checks --version 0.52.0 --locked
+      - name: Check API compatibility for a minor release against v1.11.0
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse v1.11.0^{commit}
+          cargo semver-checks check-release -p forgedb --baseline-rev v1.11.0 --all-features --release-type minor
