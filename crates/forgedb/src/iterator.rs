@@ -52,6 +52,13 @@ impl OwnedRange {
         }
     }
 
+    pub(crate) fn user_bounds(&self) -> (Bound<&[u8]>, Bound<&[u8]>) {
+        (
+            self.start.as_ref().map(Vec::as_slice),
+            self.end.as_ref().map(Vec::as_slice),
+        )
+    }
+
     pub(crate) fn bound_bytes(&self) -> usize {
         let (start, end) = self.pruning_bounds();
         start

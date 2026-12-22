@@ -679,9 +679,11 @@ impl StreamingDatabase {
                         .as_ref()
                         .map_or(0, |pending| pending.memtable.cursor_count()),
                 );
+                // The iterator owns its range, and each of the mutable and
+                // pending-flush memtables may retain a shared range and seek key.
                 let metadata_charge = owned_range
                     .bound_bytes()
-                    .saturating_mul(2)
+                    .saturating_mul(5)
                     .saturating_add(cursor_count.saturating_mul(256));
                 let lease = reserve(iterator_budget.as_ref(), metadata_charge)?;
 

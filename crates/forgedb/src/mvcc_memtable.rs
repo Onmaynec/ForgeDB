@@ -270,14 +270,13 @@ impl MvccMemTable {
         reverse: bool,
         budget: Option<Arc<Budget>>,
     ) -> Result<Vec<Box<dyn EntryCursor>>> {
-        let (lower, upper) = range.pruning_bounds();
-        let start = if reverse { upper } else { lower };
+        let bounds = Arc::new(MemTableScanBounds::new(range, reverse)?);
         self.table_layers()
             .into_iter()
             .map(|layer| {
                 Ok(Box::new(MemTableEntryCursor::new(
                     layer,
-                    start,
+                    Arc::clone(&bounds),
                     reverse,
                     budget.clone(),
                     Arc::clone(&self.charge),
@@ -322,10 +321,44 @@ impl MvccMemTable {
     }
 }
 
+// Shared across the mutable and frozen cursors of one memtable. Seek past
+// excluded start keys directly; never clone a value outside the requested range.
+#[derive(Debug)]
+struct MemTableScanBounds {
+    start: Bound<InternalKey>,
+    range: OwnedRange,
+}
+
+impl MemTableScanBounds {
+    fn new(range: &OwnedRange, reverse: bool) -> Result<Self> {
+        let (lower, upper) = range.user_bounds();
+        let maximum = SequenceNumber::new(u64::MAX)?;
+        let start = match (if reverse { upper } else { lower }, reverse) {
+            (Bound::Included(key), false) => {
+                lookup_bound(key, maximum).map_or(Bound::Unbounded, Bound::Included)
+            }
+            (Bound::Excluded(key), false) => {
+                last_bound(key).map_or(Bound::Unbounded, Bound::Excluded)
+            }
+            (Bound::Included(key), true) => {
+                last_bound(key).map_or(Bound::Unbounded, Bound::Included)
+            }
+            (Bound::Excluded(key), true) => {
+                lookup_bound(key, maximum).map_or(Bound::Unbounded, Bound::Excluded)
+            }
+            (Bound::Unbounded, _) => Bound::Unbounded,
+        };
+        Ok(Self {
+            start,
+            range: range.clone(),
+        })
+    }
+}
+
 #[derive(Debug)]
 struct MemTableEntryCursor {
     layer: MemTableLayer,
-    start: Option<InternalKey>,
+    bounds: Arc<MemTableScanBounds>,
     reverse: bool,
     bookmark: Option<InternalKey>,
     current_key: Option<InternalKey>,
@@ -339,19 +372,14 @@ struct MemTableEntryCursor {
 impl MemTableEntryCursor {
     fn new(
         layer: MemTableLayer,
-        start_user_key: Option<&[u8]>,
+        bounds: Arc<MemTableScanBounds>,
         reverse: bool,
         budget: Option<Arc<Budget>>,
         memtable_charge: Arc<Mutex<Option<Lease>>>,
     ) -> Result<Self> {
-        let start = if reverse {
-            start_user_key.and_then(last_bound)
-        } else {
-            start_user_key.and_then(|key| lookup_bound(key, SequenceNumber::new(u64::MAX).ok()?))
-        };
         let mut cursor = Self {
             layer,
-            start,
+            bounds,
             reverse,
             bookmark: None,
             current_key: None,
@@ -369,19 +397,23 @@ impl MemTableEntryCursor {
             invariant: "I-MEMTABLE-LAYER-LOCK",
             reason: "memtable layer read lock poisoned".to_owned(),
         })?;
-        let candidate = match (&self.bookmark, &self.start, self.reverse) {
-            (Some(last), _, false) => table
-                .range((Bound::Excluded(last.clone()), Bound::Unbounded))
+        let candidate = match (&self.bookmark, self.reverse) {
+            (Some(last), false) => table
+                .range::<InternalKey, _>((Bound::Excluded(last), Bound::Unbounded))
                 .next(),
-            (Some(last), _, true) => table
-                .range((Bound::Unbounded, Bound::Excluded(last.clone())))
+            (Some(last), true) => table
+                .range::<InternalKey, _>((Bound::Unbounded, Bound::Excluded(last)))
                 .next_back(),
-            (None, Some(start), false) => table.range(start.clone()..).next(),
-            (None, Some(start), true) => table.range(..=start.clone()).next_back(),
-            (None, None, false) => table.iter().next(),
-            (None, None, true) => table.iter().next_back(),
+            (None, false) => table
+                .range::<InternalKey, _>((self.bounds.start.as_ref(), Bound::Unbounded))
+                .next(),
+            (None, true) => table
+                .range::<InternalKey, _>((Bound::Unbounded, self.bounds.start.as_ref()))
+                .next_back(),
         };
-        let Some((key, value)) = candidate else {
+        let Some((key, value)) =
+            candidate.filter(|(key, _)| self.bounds.range.contains(key.user_key()))
+        else {
             self.current = None;
             self.current_key = None;
             self.lease = None;
@@ -714,6 +746,142 @@ mod tests {
             cursor.current().map(|entry| entry.internal_key.user_key()),
             Some(4u64.to_be_bytes().as_slice())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_cursors_do_not_charge_outside_values() -> Result<()> {
+        use crate::{ResourceGovernor, ResourceLimits};
+
+        let governor = ResourceGovernor::new(ResourceLimits {
+            iterator_bytes: 1024,
+            ..Default::default()
+        })?;
+        let mut table = MvccMemTable::default();
+        insert(&mut table, b"a", &[1; 4096], 1)?;
+        insert(&mut table, b"b", b"inside", 2)?;
+        insert(&mut table, b"c", &[2; 4096], 3)?;
+        let range = OwnedRange::from_range(&(
+            Bound::Excluded(b"a".to_vec()),
+            Bound::Excluded(b"c".to_vec()),
+        ))?;
+
+        for reverse in [false, true] {
+            let sources = table
+                .entry_cursors(&range, reverse, Some(Arc::clone(&governor.iterators)))?
+                .into_iter()
+                .enumerate()
+                .collect();
+            let rows = crate::iterator::DbIterator::new_direction(
+                sources,
+                Some(SequenceNumber::new(3)?),
+                range.clone(),
+                None,
+                reverse,
+            )?
+            .collect::<Result<Vec<_>>>()?;
+            assert_eq!(rows, vec![(b"b".to_vec(), b"inside".to_vec())]);
+            assert_eq!(governor.stats()?.iterators.used, 0);
+            assert_eq!(governor.stats()?.iterators.rejected, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_streaming_scans_match_snapshot_model() -> Result<()> {
+        let mut table = MvccMemTable::default();
+        table.configure_layers(3, 4096)?;
+        let limits = Limits::default();
+        let mut model = BTreeMap::<Vec<u8>, Vec<u8>>::new();
+        let mut snapshots = Vec::new();
+        let mut seed = 0x5eed_f0db_1110_u64;
+
+        for sequence in 1..=96u64 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let index = ((seed >> 32) % 24) as u8;
+            let prefix = match index % 3 {
+                0 => b'p',
+                1 => b'q',
+                _ => u8::MAX,
+            };
+            let key = vec![prefix, index];
+            let mut batch = WriteBatch::new();
+            if sequence.is_multiple_of(5) {
+                batch.delete(&key)?;
+                model.remove(&key);
+            } else {
+                let value = vec![sequence as u8; 128];
+                batch.put(&key, &value)?;
+                model.insert(key, value);
+            }
+            let prepared = table.prepare(
+                SequenceNumber::new(sequence)?,
+                &batch,
+                &limits,
+                1024 * 1024,
+            )?;
+            table.apply(prepared)?;
+            if sequence.is_multiple_of(16) {
+                snapshots.push((SequenceNumber::new(sequence)?, model.clone()));
+            }
+        }
+        assert_eq!(table.frozen_count(), 3);
+
+        let ranges = [
+            (Bound::Unbounded, Bound::Unbounded),
+            (
+                Bound::Included(vec![b'p', 3]),
+                Bound::Excluded(vec![b'q', 10]),
+            ),
+            (
+                Bound::Excluded(vec![b'p', 3]),
+                Bound::Included(vec![b'q', 10]),
+            ),
+            (
+                Bound::Included(vec![b'q', 1]),
+                Bound::Excluded(vec![b'q', 1]),
+            ),
+            (Bound::Unbounded, Bound::Included(Vec::new())),
+            crate::iterator::prefix_range(b"p"),
+            crate::iterator::prefix_range(&[u8::MAX]),
+            crate::iterator::prefix_range(b""),
+        ];
+        for (sequence, snapshot) in snapshots {
+            for bounds in &ranges {
+                let range = OwnedRange::from_range(bounds)?;
+                for reverse in [false, true] {
+                    for limit in [None, Some(0), Some(3)] {
+                        let mut expected: Vec<_> = snapshot
+                            .range(bounds.clone())
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect();
+                        if reverse {
+                            expected.reverse();
+                        }
+                        if let Some(limit) = limit {
+                            expected.truncate(limit);
+                        }
+
+                        let sources = table
+                            .entry_cursors(&range, reverse, None)?
+                            .into_iter()
+                            .enumerate()
+                            .collect();
+                        let actual = crate::iterator::DbIterator::new_direction(
+                            sources,
+                            Some(sequence),
+                            range.clone(),
+                            limit,
+                            reverse,
+                        )?
+                        .collect::<Result<Vec<_>>>()?;
+                        assert_eq!(actual, expected, "snapshot={sequence:?}, reverse={reverse}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
