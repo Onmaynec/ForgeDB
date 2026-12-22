@@ -4,6 +4,8 @@ use forgedb::{
 };
 use forgedb_fs::NativeFileSystem;
 use forgedb_sstable::{TableBuildOptions, TableBuildRequest, TableEntry, build_table};
+use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};
 
@@ -243,4 +245,70 @@ fn promotion_reuses_disjoint_tables_and_preserves_a_pinned_scan() -> Result<()> 
         assert_eq!(reopened.get([i])?, Some(vec![i; 3000]));
     }
     reopened.close()
+}
+
+#[test]
+fn pinned_streaming_scans_match_model_across_flush_and_compaction() -> Result<()> {
+    let dir = Dir::new()?;
+    let db = Database::open(&dir.0, options())?.with_write_pipeline(Default::default())?;
+    let mut model = BTreeMap::new();
+    for index in 0..12u8 {
+        let key = vec![b'p', index];
+        let value = vec![index; 1000];
+        db.put(&key, &value, WriteOptions::sync())?;
+        model.insert(key, value);
+    }
+    db.flush()?;
+    let before = db.snapshot()?;
+    let old_model = model.clone();
+
+    for index in 0..18u8 {
+        let key = vec![b'p', index % 12];
+        if index.is_multiple_of(5) {
+            db.delete(&key, WriteOptions::sync())?;
+            model.remove(&key);
+        } else {
+            let value = vec![index + 32; 1000];
+            db.put(&key, &value, WriteOptions::sync())?;
+            model.insert(key, value);
+        }
+    }
+    db.put(b"q", b"outside prefix", WriteOptions::sync())?;
+    assert!(db.immutable_memtable_count()? > 0);
+
+    let forward = db.scan_prefix(b"p", ReadOptions::default().with_limit(4))?;
+    let bounds = (
+        Bound::Excluded(vec![b'p', 2]),
+        Bound::Included(vec![b'p', 10]),
+    );
+    let reverse = db.scan_reverse(bounds.clone(), ReadOptions::default())?;
+    let historical = db.scan_prefix(b"p", ReadOptions::from_snapshot(&before))?;
+
+    // These iterators must retain their original sequence and file/layer
+    // leases even when the active version changes before iteration starts.
+    db.put([b'p', 1], b"after scan", WriteOptions::sync())?;
+    db.delete([b'p', 10], WriteOptions::sync())?;
+    db.flush()?;
+    db.compact_range(None, None)?;
+    db.cleanup_obsolete_sstables()?;
+
+    let expected_forward: Vec<_> = model
+        .iter()
+        .take(4)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let expected_reverse: Vec<_> = model
+        .range(bounds)
+        .rev()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    assert_eq!(forward.collect::<Result<Vec<_>>>()?, expected_forward);
+    assert_eq!(reverse.collect::<Result<Vec<_>>>()?, expected_reverse);
+    assert_eq!(
+        historical.collect::<Result<Vec<_>>>()?,
+        old_model.into_iter().collect::<Vec<_>>()
+    );
+
+    drop(before);
+    db.close()
 }

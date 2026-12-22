@@ -816,12 +816,8 @@ mod tests {
                 batch.put(&key, &value)?;
                 model.insert(key, value);
             }
-            let prepared = table.prepare(
-                SequenceNumber::new(sequence)?,
-                &batch,
-                &limits,
-                1024 * 1024,
-            )?;
+            let prepared =
+                table.prepare(SequenceNumber::new(sequence)?, &batch, &limits, 1024 * 1024)?;
             table.apply(prepared)?;
             if sequence.is_multiple_of(16) {
                 snapshots.push((SequenceNumber::new(sequence)?, model.clone()));
