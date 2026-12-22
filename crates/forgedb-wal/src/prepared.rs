@@ -80,7 +80,8 @@ impl PreparedWalCodec {
             observed: u64::try_from(total).unwrap_or(u64::MAX),
         })?;
         let nested = WalCodec::encode_frame(sequence_start, batch, limits)?;
-        let nested_len = u32::try_from(nested.len()).map_err(|_| corrupt("batch length overflow"))?;
+        let nested_len =
+            u32::try_from(nested.len()).map_err(|_| corrupt("batch length overflow"))?;
         let mut bytes = Vec::with_capacity(total);
         bytes.resize(PREPARED_WAL_HEADER_SIZE, 0);
         bytes[..4].copy_from_slice(MAGIC);
@@ -303,9 +304,7 @@ mod tests {
                 PreparedWalCodec::decode_frame(&frame.bytes, wrong, frame.digest, &limits).is_err()
             );
         }
-        assert!(
-            PreparedWalCodec::decode_frame(&frame.bytes, expected, [0; 32], &limits).is_err()
-        );
+        assert!(PreparedWalCodec::decode_frame(&frame.bytes, expected, [0; 32], &limits).is_err());
         Ok(())
     }
 
@@ -317,13 +316,8 @@ mod tests {
         let crc = frame_crc(&bytes);
         bytes[12..16].copy_from_slice(&crc.to_le_bytes());
         assert!(
-            PreparedWalCodec::decode_frame(
-                &bytes,
-                identity(),
-                frame.digest,
-                &Limits::default(),
-            )
-            .is_err()
+            PreparedWalCodec::decode_frame(&bytes, identity(), frame.digest, &Limits::default(),)
+                .is_err()
         );
         Ok(())
     }
@@ -349,12 +343,7 @@ mod tests {
         let mut bytes = frame.bytes.clone();
         bytes[4..6].copy_from_slice(&3u16.to_le_bytes());
         assert!(matches!(
-            PreparedWalCodec::decode_frame(
-                &bytes,
-                identity(),
-                frame.digest,
-                &Limits::default(),
-            ),
+            PreparedWalCodec::decode_frame(&bytes, identity(), frame.digest, &Limits::default(),),
             Err(Error::UnsupportedFormat { .. })
         ));
         let limits = Limits::new(1, 1, 8, 1)?;

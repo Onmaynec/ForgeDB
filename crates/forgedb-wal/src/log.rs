@@ -404,6 +404,52 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_replay_rejects_complete_prepared_participant() -> Result<()> {
+        use crate::{PreparedWalCodec, PreparedWalIdentity};
+        use forgedb_core::ColumnFamilyId;
+        use std::io::Write;
+
+        let directory = temporary_directory("prepared")?;
+        let filesystem = NativeFileSystem;
+        let database_id = DatabaseId::random();
+        let limits = Limits::default();
+        drop(create_wal(&filesystem, &directory, database_id, 7)?);
+
+        let mut batch = WriteBatch::new();
+        batch.put(b"key", b"uncommitted")?;
+        let frame = PreparedWalCodec::encode_frame(
+            PreparedWalIdentity {
+                transaction_id: [1; 16],
+                database_id,
+                family_id: ColumnFamilyId::new(2),
+                wal_number: 7,
+            },
+            SequenceNumber::FIRST,
+            &batch,
+            &limits,
+        )?;
+        let path = directory.join(wal_file_name(7));
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|source| Error::io("open_prepared_test_wal", Some(path.clone()), source))?;
+        file.write_all(&frame.bytes)
+            .map_err(|source| Error::io("append_prepared_test_wal", Some(path.clone()), source))?;
+        drop(file);
+
+        let mut replayed = 0;
+        let result = replay_wal_numbered(&filesystem, &path, database_id, 7, &limits, |_| {
+            replayed += 1;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(replayed, 0);
+        fs::remove_dir_all(&directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
+        Ok(())
+    }
+
+    #[test]
     fn numbered_wal_round_trip() -> Result<()> {
         let directory = temporary_directory("numbered")?;
         let filesystem = NativeFileSystem;
