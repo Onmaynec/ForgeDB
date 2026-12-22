@@ -328,8 +328,11 @@ mod tests {
             assert!(filesystem.lock_exclusive(path).is_err());
         }
         assert_eq!(
-            fs::read(&target)
-                .map_err(|error| Error::io("test_read", Some(target.clone()), error))?,
+            fs::read(&target).map_err(|error| Error::io(
+                "test_read",
+                Some(target.clone()),
+                error
+            ))?,
             b"preserve"
         );
         fs::remove_dir_all(&directory)
