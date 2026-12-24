@@ -151,9 +151,9 @@ impl StorageEngine {
         limits.validate_key(key)?;
 
         let (_lock_lease, snapshot, version) = {
-            let state = self.lock_state()?;
+            let mut state = self.lock_state()?;
             let snapshot = self.resolve_read_sequence(&state, &read_options)?;
-            match state.mutable.get_at(key, snapshot)? {
+            match state.mutable.get_at_exclusive(key, snapshot)? {
                 MemLookup::Value(value) => return Ok(Some(value)),
                 MemLookup::Tombstone => return Ok(None),
                 MemLookup::Missing => {}

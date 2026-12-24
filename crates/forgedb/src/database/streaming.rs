@@ -389,40 +389,40 @@ impl StreamingDatabase {
         let (_lease, snapshot, version) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
+            let mutable = state.mutable.read_view()?;
+            let pending = state
+                .pending_flush
+                .as_ref()
+                .map(|pending| pending.memtable.read_view())
+                .transpose()?;
             for group in order.chunk_by(|a, b| keys[*a].as_ref() == keys[*b].as_ref()) {
                 let key = keys[group[0]].as_ref();
-                let mutable_lookup =
-                    state
-                        .mutable
-                        .with_get_at(key, snapshot, |value| match value {
-                            Some(value) => fill_multi_get(
-                                &mut results,
-                                group,
-                                std::borrow::Cow::Borrowed(value),
-                                &mut used,
-                                budget,
-                            ),
-                            None => Ok(()),
-                        })?;
+                let mutable_lookup = mutable.with_get_at(key, snapshot, |value| match value {
+                    Some(value) => fill_multi_get(
+                        &mut results,
+                        group,
+                        std::borrow::Cow::Borrowed(value),
+                        &mut used,
+                        budget,
+                    ),
+                    None => Ok(()),
+                });
                 if let Some(result) = mutable_lookup {
                     result?;
                     continue;
                 }
 
-                if let Some(pending) = &state.pending_flush {
-                    let pending_lookup =
-                        pending
-                            .memtable
-                            .with_get_at(key, snapshot, |value| match value {
-                                Some(value) => fill_multi_get(
-                                    &mut results,
-                                    group,
-                                    std::borrow::Cow::Borrowed(value),
-                                    &mut used,
-                                    budget,
-                                ),
-                                None => Ok(()),
-                            })?;
+                if let Some(pending) = &pending {
+                    let pending_lookup = pending.with_get_at(key, snapshot, |value| match value {
+                        Some(value) => fill_multi_get(
+                            &mut results,
+                            group,
+                            std::borrow::Cow::Borrowed(value),
+                            &mut used,
+                            budget,
+                        ),
+                        None => Ok(()),
+                    });
                     if let Some(result) = pending_lookup {
                         result?;
                         continue;
@@ -430,6 +430,8 @@ impl StreamingDatabase {
                 }
                 misses.push(group);
             }
+            drop(mutable);
+            drop(pending);
             (
                 state.read_lock_lease()?,
                 snapshot,
@@ -687,11 +689,12 @@ impl StreamingDatabase {
                     .saturating_add(cursor_count.saturating_mul(256));
                 let lease = reserve(iterator_budget.as_ref(), metadata_charge)?;
 
-                for cursor in
-                    state
-                        .mutable
-                        .entry_cursors(&owned_range, reverse, iterator_budget.clone())?
-                {
+                for cursor in state.mutable.entry_cursors(
+                    &owned_range,
+                    reverse,
+                    iterator_budget.clone(),
+                    read_options.limit.is_none(),
+                )? {
                     let priority = sources.len();
                     sources.push((priority, cursor));
                 }
@@ -700,6 +703,7 @@ impl StreamingDatabase {
                         &owned_range,
                         reverse,
                         iterator_budget.clone(),
+                        read_options.limit.is_none(),
                     )? {
                         let priority = sources.len();
                         sources.push((priority, cursor));

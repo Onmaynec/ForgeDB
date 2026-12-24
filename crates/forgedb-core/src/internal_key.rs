@@ -47,6 +47,12 @@ impl InternalKey {
         &self.user_key
     }
 
+    /// Consumes the internal key and returns its owned user-key bytes.
+    #[must_use]
+    pub fn into_user_key(self) -> Vec<u8> {
+        self.user_key
+    }
+
     /// Возвращает sequence number.
     #[must_use]
     pub const fn sequence(&self) -> SequenceNumber {

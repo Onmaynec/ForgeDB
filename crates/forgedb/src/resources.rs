@@ -141,6 +141,22 @@ impl Budget {
             amount,
         })
     }
+
+    /// Optional read-ahead never reports a rejection and leaves at least half
+    /// of the shared budget available for mandatory iterator/other-source work.
+    pub(crate) fn try_acquire_read_ahead(self: &Arc<Self>, amount: usize) -> Option<Lease> {
+        let mut stats = self.lock();
+        let soft_limit = (stats.capacity - self.reserved) / 2;
+        if amount > soft_limit.saturating_sub(stats.used) {
+            return None;
+        }
+        stats.used += amount;
+        stats.peak = stats.peak.max(stats.used);
+        Some(Lease {
+            budget: Arc::clone(self),
+            amount,
+        })
+    }
 }
 
 /// Move-only RAII charge. Release also happens on error and early return.

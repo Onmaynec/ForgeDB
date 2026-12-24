@@ -435,9 +435,12 @@ impl DbIterator {
 
         loop {
             let first = self.heap.pop()?;
-            let user_key = first.key.user_key().to_vec();
             let mut visible: Option<TableEntry> = None;
             let first_visible = first.key.sequence() <= snapshot;
+            // A visible entry already owns this user key. Only an invisible
+            // first version needs a separate anchor while searching for an older
+            // visible version; avoid allocating a third key for ordinary rows.
+            let invisible_anchor = (!first_visible).then(|| first.key.user_key().to_vec());
             match self.consume_item(first, first_visible) {
                 Ok(Some(entry)) => visible = Some(entry),
                 Ok(None) => {}
@@ -447,11 +450,13 @@ impl DbIterator {
                 }
             }
 
-            while self
-                .heap
-                .peek()
-                .is_some_and(|item| item.key.user_key() == user_key.as_slice())
-            {
+            while self.heap.peek().is_some_and(|item| {
+                let anchor = visible
+                    .as_ref()
+                    .map(|entry| entry.internal_key.user_key())
+                    .or(invisible_anchor.as_deref());
+                anchor == Some(item.key.user_key())
+            }) {
                 let Some(item) = self.heap.pop() else {
                     self.failed = true;
                     return Some(Err(Error::InternalInvariant {
@@ -490,7 +495,7 @@ impl DbIterator {
                             }));
                         }
                     };
-                    return Some(Ok((user_key, entry.value)));
+                    return Some(Ok((entry.internal_key.into_user_key(), entry.value)));
                 }
             }
         }

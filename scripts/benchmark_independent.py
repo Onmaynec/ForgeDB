@@ -24,7 +24,7 @@ from typing import Any
 from benchmark_soak import peak_rss_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
-METRIC_PATTERN = re.compile(r"\b(p50_ns|p95_ns|p99_ns|iterator_peak_bytes|setup_p50_ns|setup_p95_ns|setup_p99_ns|warm_setup_ns|warm_scan_ns)=(\d+)")
+METRIC_PATTERN = re.compile(r"\b(p50_ns|p95_ns|p99_ns|iterator_peak_bytes|setup_p50_ns|setup_p95_ns|setup_p99_ns|warm_setup_ns|warm_scan_ns|warm_iteration_ns)=(\d+)")
 
 
 def command_output(command: list[str]) -> str:
@@ -153,6 +153,9 @@ def main() -> int:
         "reverse",
         "sst_scan",
         "sst_reverse",
+        "range",
+        "sst_range",
+        "write",
     )
     for mode in modes:
         samples: list[dict[str, int]] = []
@@ -217,7 +220,8 @@ def main() -> int:
             "iterator_peak_bytes is reported by ForgeDB's ResourceGovernor.",
             "Peak RSS samples include database construction and workload; missing samples are null.",
             "Setup time measures iterator construction only, before consuming the first row.",
-            "Full scans include a second warm pass; OS page cache before the first pass is uncontrolled.",
+            "Full scans include a second warm pass; warm_scan_ns includes setup, warm_iteration_ns excludes it. OS page cache before the first pass is uncontrolled.",
+            "Range workloads scan up to 32 contiguous rows, in alternating directions; write measures NoSync PUT for every row (verification is untimed).",
             "These are not OS-cold scans.",
             "Compare results only with matching workload, durability and host conditions.",
         ],

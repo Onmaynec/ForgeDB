@@ -37,6 +37,9 @@ fn main() -> Result<()> {
             | "reverse"
             | "sst_scan"
             | "sst_reverse"
+            | "range"
+            | "sst_range"
+            | "write"
     );
     if rows == 0 || queries == 0 || !supported {
         return Err(Error::invalid_argument(
@@ -80,12 +83,18 @@ fn main() -> Result<()> {
         tx.rollback()?;
     } else {
         for key in 0..rows {
-            db.put(key.to_be_bytes(), VALUE, WriteOptions::no_sync())?;
+            if mode == "write" {
+                let start = Instant::now();
+                db.put(key.to_be_bytes(), VALUE, WriteOptions::no_sync())?;
+                samples.push(start.elapsed().as_nanos());
+            } else {
+                db.put(key.to_be_bytes(), VALUE, WriteOptions::no_sync())?;
+            }
         }
 
         let sst_mode = matches!(
             mode,
-            "sst" | "sst_get" | "sst_multi" | "sst_scan" | "sst_reverse"
+            "sst" | "sst_get" | "sst_multi" | "sst_scan" | "sst_reverse" | "sst_range"
         );
         if sst_mode {
             db.flush()?;
@@ -94,6 +103,62 @@ fn main() -> Result<()> {
         let read_options = ReadOptions::from_snapshot(&snapshot);
 
         match mode {
+            "write" => {
+                // NoSync write timings; correctness verification is untimed.
+                for key in 0..rows {
+                    if !expected_value(
+                        db.get_with_options(key.to_be_bytes(), read_options.clone())?,
+                    ) {
+                        return Err(Error::corruption(
+                            "benchmark",
+                            "write verification mismatch",
+                        ));
+                    }
+                }
+            }
+            "range" | "sst_range" => {
+                const WIDTH: u32 = 32;
+                let width = WIDTH.min(rows);
+                for i in 0..queries {
+                    let lower = i.wrapping_mul(2654435761) % (rows - width + 1);
+                    let upper = lower + width - 1;
+                    let range = lower.to_be_bytes().to_vec()..=upper.to_be_bytes().to_vec();
+                    let reverse = i % 2 != 0;
+                    let start = Instant::now();
+                    let iterator = if reverse {
+                        db.scan_reverse(range, read_options.clone())?
+                    } else {
+                        db.scan(range, read_options.clone())?
+                    };
+                    setup_samples.push(start.elapsed().as_nanos());
+                    let mut count = 0u32;
+                    for row in iterator {
+                        let (key, value) = row?;
+                        let expected = if reverse {
+                            upper.saturating_sub(count)
+                        } else {
+                            lower.saturating_add(count)
+                        };
+                        if count >= width
+                            || key.as_slice() != expected.to_be_bytes()
+                            || value != VALUE
+                        {
+                            return Err(Error::corruption(
+                                "benchmark",
+                                "bounded scan result mismatch",
+                            ));
+                        }
+                        count += 1;
+                    }
+                    if count != width {
+                        return Err(Error::corruption(
+                            "benchmark",
+                            "bounded scan count mismatch",
+                        ));
+                    }
+                    samples.push(start.elapsed().as_nanos());
+                }
+            }
             "get" | "sst_get" => {
                 for i in 0..queries {
                     let key = rows - 1 - (i.wrapping_mul(2654435761) % rows);
@@ -219,7 +284,10 @@ fn main() -> Result<()> {
         );
     }
     if let Some((setup, elapsed)) = warm_scan {
-        println!("warm_setup_ns={setup} warm_scan_ns={elapsed}");
+        println!(
+            "warm_setup_ns={setup} warm_scan_ns={elapsed} warm_iteration_ns={}",
+            elapsed.saturating_sub(setup)
+        );
     }
     db.close()?;
     drop(db);
