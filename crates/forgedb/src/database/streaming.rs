@@ -379,7 +379,20 @@ impl StreamingDatabase {
         for key in keys {
             limits.validate_key(key.as_ref())?;
         }
-        let mut order: Vec<_> = (0..keys.len()).collect();
+        // Common small batches do not need a heap allocation for sort indices.
+        const INLINE_ORDER: usize = 64;
+        let mut inline_order = [0usize; INLINE_ORDER];
+        let mut large_order;
+        let order: &mut [usize] = if keys.len() <= INLINE_ORDER {
+            let order = &mut inline_order[..keys.len()];
+            for (index, slot) in order.iter_mut().enumerate() {
+                *slot = index;
+            }
+            order
+        } else {
+            large_order = (0..keys.len()).collect::<Vec<_>>();
+            &mut large_order
+        };
         if !keys.is_sorted_by(|a, b| a.as_ref() <= b.as_ref()) {
             order.sort_unstable_by(|a, b| keys[*a].as_ref().cmp(keys[*b].as_ref()));
         }
@@ -395,43 +408,31 @@ impl StreamingDatabase {
                 .as_ref()
                 .map(|pending| pending.memtable.read_view())
                 .transpose()?;
+            let mut probe = Vec::new();
             for group in order.chunk_by(|a, b| keys[*a].as_ref() == keys[*b].as_ref()) {
                 let key = keys[group[0]].as_ref();
-                let mutable_lookup = mutable.with_get_at(key, snapshot, |value| match value {
-                    Some(value) => fill_multi_get(
+                let lookup = mutable
+                    .get_at_ref(key, snapshot, &mut probe)
+                    .or_else(|| pending.as_ref()?.get_at_ref(key, snapshot, &mut probe));
+                match lookup {
+                    Some(Some(value)) => fill_multi_get(
                         &mut results,
                         group,
                         std::borrow::Cow::Borrowed(value),
                         &mut used,
                         budget,
-                    ),
-                    None => Ok(()),
-                });
-                if let Some(result) = mutable_lookup {
-                    result?;
-                    continue;
+                    )?,
+                    Some(None) => {}
+                    None => misses.push(group),
                 }
-
-                if let Some(pending) = &pending {
-                    let pending_lookup = pending.with_get_at(key, snapshot, |value| match value {
-                        Some(value) => fill_multi_get(
-                            &mut results,
-                            group,
-                            std::borrow::Cow::Borrowed(value),
-                            &mut used,
-                            budget,
-                        ),
-                        None => Ok(()),
-                    });
-                    if let Some(result) = pending_lookup {
-                        result?;
-                        continue;
-                    }
-                }
-                misses.push(group);
             }
             drop(mutable);
             drop(pending);
+            // Every value/tombstone was resolved at one captured sequence.
+            // Do not pin a disk version or filesystem lock for memory-only hits.
+            if misses.is_empty() {
+                return Ok(results);
+            }
             (
                 state.read_lock_lease()?,
                 snapshot,
@@ -1309,6 +1310,63 @@ mod streaming_wrapper_tests {
         fs::create_dir_all(&path)
             .map_err(|source| Error::io("create_test_directory", Some(path.clone()), source))?;
         Ok(path)
+    }
+
+    #[test]
+    fn multi_get_inline_and_heap_order_preserve_duplicates_and_budget() -> Result<()> {
+        let directory = temporary_directory("multi-get-inline-order")?;
+        let database = StreamingDatabase::open(&directory, Options::default())?;
+        for key in 0..80u8 {
+            database.put([key], [key, key], WriteOptions::no_sync())?;
+        }
+        let snapshot = database.snapshot()?;
+        database.delete([79], WriteOptions::no_sync())?;
+        for count in [0, 1, 63, 64, 65, 81] {
+            let mut keys = (0..count)
+                .rev()
+                .map(|key| [key as u8 % 80])
+                .collect::<Vec<_>>();
+            if count > 1 {
+                keys[count - 1] = keys[0];
+            }
+            for opts in [
+                ReadOptions::default(),
+                ReadOptions::from_snapshot(&snapshot),
+            ] {
+                let expected = keys
+                    .iter()
+                    .map(|key| database.get_with_options(key, opts.clone()))
+                    .collect::<Result<Vec<_>>>()?;
+                assert_eq!(database.multi_get(&keys, opts.clone())?, expected);
+                let total: usize = expected.iter().flatten().map(Vec::len).sum();
+                assert_eq!(
+                    database.multi_get_bounded(&keys, opts.clone(), total)?,
+                    expected
+                );
+                if total > 0 {
+                    assert!(matches!(
+                        database.multi_get_bounded(&keys, opts, total - 1),
+                        Err(Error::ResourceLimit { .. })
+                    ));
+                }
+            }
+        }
+        database.flush()?;
+        let keys = [[79], [0], [1], [1], [100]];
+        assert_eq!(
+            database.multi_get(&keys, ReadOptions::default())?,
+            vec![
+                None,
+                Some(vec![0, 0]),
+                Some(vec![1, 1]),
+                Some(vec![1, 1]),
+                None
+            ]
+        );
+        database.close()?;
+        fs::remove_dir_all(&directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
+        Ok(())
     }
 
     #[test]

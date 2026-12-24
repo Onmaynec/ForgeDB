@@ -20,6 +20,19 @@ pub(crate) trait EntryCursor: Debug + Send {
         self.advance()
     }
 
+    /// Sources that own their current entry can avoid heap keys when they are
+    /// the sole source. The consumed entry supplies the seek bookmark.
+    fn supports_owned_advance(&self) -> bool {
+        false
+    }
+
+    fn take_owned_and_advance(&mut self) -> Result<TableEntry> {
+        Err(Error::InternalInvariant {
+            invariant: "I-ENTRY-CURSOR-OWNED-ADVANCE",
+            reason: "source does not support owned advance".to_owned(),
+        })
+    }
+
     /// Число entries, физически удерживаемых cursor в текущий момент.
     #[cfg(test)]
     fn resident_entries(&self) -> usize {

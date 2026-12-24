@@ -1,16 +1,40 @@
 import json
 import tempfile
+import struct
 import unittest
 import tarfile
 import zipfile
 from pathlib import Path
 
 from create_release_archive import create_release_archive
+from describe_binary_difference import describe_difference, pe_timestamp_range
 
 from release_check import sha256, verify_assets, workspace_version
 
 
 class ReleaseTools(unittest.TestCase):
+    def test_pe_timestamp_difference_is_identified_without_normalizing(self):
+        image = bytearray(512)
+        image[:2] = b"MZ"
+        struct.pack_into("<I", image, 0x3C, 0xF8)
+        image[0xF8:0xFC] = b"PE\0\0"
+        first = bytes(image)
+        image[0x100] = 1
+        second = bytes(image)
+        self.assertEqual(pe_timestamp_range(first), (0x100, 0x104))
+        report = describe_difference(first, second)
+        self.assertIn("cmp byte 257", report)
+        self.assertIn("first difference lies within PE COFF TimeDateStamp", report)
+        self.assertIn("first=0x00000000 second=0x00000001", report)
+        self.assertNotEqual(first, second)
+
+    def test_binary_diagnostics_handle_truncated_and_non_pe_inputs(self):
+        self.assertIsNone(pe_timestamp_range(b"MZ"))
+        self.assertIsNone(pe_timestamp_range(b"MZ" + bytes(62)))
+        self.assertIn("identical bytes", describe_difference(b"abc", b"abc"))
+        self.assertIn("length difference", describe_difference(b"abc", b"abcd"))
+        self.assertIn("cmp byte 3", describe_difference(b"abc", b"abd"))
+
     def test_workspace_metadata(self):
         self.assertRegex(workspace_version(), r"^\d+\.\d+\.\d+$")
 

@@ -32,10 +32,14 @@ jobs:
       attestations: write
       artifact-metadata: write
     env:
+      # rust-toolchain.toml selects stable by default; pin artifact builds explicitly.
+      RUSTUP_TOOLCHAIN: "1.89.0"
       CARGO_INCREMENTAL: "0"
       TZ: UTC
       LC_ALL: C
-      RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/forge-db
+      # MSVC otherwise places time-dependent metadata in PE images.
+      # Do not post-process the executable: both clean links must match as built.
+      RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/forge-db ${{ matrix.os == 'windows-latest' && '-C link-arg=/Brepro -C link-arg=/INCREMENTAL:NO' || '' }}
       BINARY: ${{ matrix.binary }}
       ARCHIVE_FORMAT: ${{ matrix.format }}
     steps:
@@ -55,11 +59,27 @@ jobs:
           python scripts/create_release_archive.py --binary "target/release/$BINARY" --output "$RUNNER_TEMP/first.$ARCHIVE_FORMAT" --format "$ARCHIVE_FORMAT" --source-date-epoch "$SOURCE_DATE_EPOCH"
           cargo clean --release
           cargo build --locked --release -p forgedb-cli
-          cmp "$RUNNER_TEMP/forgedb-first" "target/release/$BINARY"
+          if ! cmp "$RUNNER_TEMP/forgedb-first" "target/release/$BINARY"; then
+            # Preserve the unmodified pair to diagnose any remaining PE/ELF difference.
+            mkdir -p reproducibility-failure
+            cp "$RUNNER_TEMP/forgedb-first" "reproducibility-failure/first-$BINARY"
+            cp "target/release/$BINARY" "reproducibility-failure/second-$BINARY"
+            python scripts/describe_binary_difference.py "reproducibility-failure/first-$BINARY" "reproducibility-failure/second-$BINARY" > reproducibility-failure/difference.txt
+            cat reproducibility-failure/difference.txt
+            exit 1
+          fi
           python scripts/create_release_archive.py --binary "target/release/$BINARY" --output "draft-artifacts/forgedb-draft.$ARCHIVE_FORMAT" --format "$ARCHIVE_FORMAT" --source-date-epoch "$SOURCE_DATE_EPOCH"
           cmp "$RUNNER_TEMP/first.$ARCHIVE_FORMAT" "draft-artifacts/forgedb-draft.$ARCHIVE_FORMAT"
           (cd draft-artifacts && sha256sum "forgedb-draft.$ARCHIVE_FORMAT" > "forgedb-draft.$ARCHIVE_FORMAT.sha256")
           python scripts/generate_sbom.py --output draft-artifacts/forgedb-draft.spdx.json
+      - name: Upload failed reproducibility pair (diagnostic only)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: forgedb-draft-reproducibility-failure-${{ runner.os }}
+          path: reproducibility-failure/*
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Attest draft build provenance (not a release signature)
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
