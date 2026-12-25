@@ -1,6 +1,6 @@
 # ADR 0037 — Encryption at rest and replication architecture evaluation
 
-**Status:** Proposed for v1.12.0 evaluation; no production encryption or replication implementation is included.
+**Status:** Evaluation accepted for v1.12.0; production encryption and replication remain future architectural work.
 **Related:** [issue #87](https://github.com/Onmaynec/ForgeDB/issues/87), [GA readiness](../GA_READINESS.md), [WAL V1](../formats/WAL_V1.md), [PITR V2](../formats/PITR_V2.md), [logical archive](../formats/LOGICAL_ARCHIVE_V1.md).
 
 ## 1. Scope and non-goals

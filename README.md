@@ -10,7 +10,7 @@ An open-source embedded key-value storage engine built from scratch in Rust. For
 
 [Quickstart](#quickstart) · [Rust API](#rust-api) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Русская версия](README.ru.md)
 
-**v1.11.0 — Read Acceleration and Grouped Writes (main branch)** · Latest published release: v1.10.0
+**v1.12.0 — Coordinated Transactions and Native Range Tombstones** · [Latest published release](https://github.com/Onmaynec/ForgeDB/releases/latest)
 
 [Project website](https://onmaynec.github.io/ForgeDB/) · [Quickstart on the website](https://onmaynec.github.io/ForgeDB/en/#start)
 
@@ -18,15 +18,14 @@ An open-source embedded key-value storage engine built from scratch in Rust. For
 
 ForgeDB prioritizes correctness, crash recovery, explicit resource limits and documented on-disk compatibility over premature optimization. It is intended for local applications, embedded storage and developers interested in database internals. It is not a networked SQL server.
 
-## What's new in v1.11.0
+## What's new in v1.12.0
 
-In seven paired Linux benchmark runs on a 100 MB database, the median full warm forward scan fell from 249 ms to 101 ms versus v1.10.0. Results depend on hardware and SST layout. [Measurements, raw data and limitations](docs/benchmarks/v1.11.0/README.md) include comparisons with RocksDB, redb, Fjall, LevelDB and LMDB.
+- Durable atomic Sync batches across named/default Column Families, with snapshot validation and recovery before exposing partial state.
+- Opt-in native MVCC range tombstones, with version fences and logical-archive downgrade.
+- Bounded scan read-ahead, owned SST entries and exact-key snapshot seeks.
+- Filesystem hardening, reproducible releases, signed provenance, and API/packaging verification.
 
-- [Read path](docs/READ_PATH.md): positional Windows SST reads, adaptive prefetch and processing values directly in decoded blocks.
-- [Write path](docs/WRITE_PATH.md): adaptive group commit, bounded queue, multiple immutable memtables and validated SST import.
-- [Benchmark matrix](docs/BENCHMARK_MATRIX.md): Linux profiles, HTML charts and automated comparison against v1.10.0.
-
-[Version 1.11.0 release notes](docs/releases/V1.11.0.md).
+[Release notes](docs/releases/V1.12.0.md) · [Storage protocol and migration](docs/releases/V1.12.0-STORAGE-INTEGRATION.md) · [Performance evidence and limitations](docs/releases/V1.12.0-PERFORMANCE-VALIDATION.md)
 
 ## Capabilities
 
@@ -43,14 +42,14 @@ In seven paired Linux benchmark runs on a 100 MB database, the median full warm 
 
 ## Quickstart
 
-For the last verified published release (v1.10.0), download the appropriate binary and matching SHA-256 file from [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.10.0). Rust is not required for prebuilt binaries. Use new directories for these examples.
+For v1.12.0, once published, download the appropriate binary and matching SHA-256 file from [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases/tag/v1.12.0). Rust is not required for prebuilt binaries. Use new directories for these examples.
 
 ### Windows (PowerShell)
 
 Verify the downloaded checksum as described in [Quickstart](docs/QUICKSTART.md).
 
 ```powershell
-Expand-Archive .\forgedb-v1.10.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
+Expand-Archive .\forgedb-v1.12.0-windows-x86_64.zip -DestinationPath .\forgedb-cli
 Set-Location .\forgedb-cli
 .\forgedb.exe put .\data hello world --sync
 .\forgedb.exe get .\data hello
@@ -60,8 +59,8 @@ Set-Location .\forgedb-cli
 ### Linux
 
 ```sh
-sha256sum -c forgedb-v1.10.0-linux-x86_64.tar.gz.sha256
-tar -xzf forgedb-v1.10.0-linux-x86_64.tar.gz
+sha256sum -c forgedb-v1.12.0-linux-x86_64.tar.gz.sha256
+tar -xzf forgedb-v1.12.0-linux-x86_64.tar.gz
 ./forgedb put ./data hello world --sync
 ./forgedb get ./data hello
 ./forgedb doctor ./data --deep
@@ -71,11 +70,11 @@ These commands create a database, write hello=world and verify it. get, scan and
 
 ## Rust API
 
-Minimum supported Rust: **1.89** (edition 2024). Pin a published Git tag (v1.10.0 shown; check GitHub Releases for newer published versions):
+Minimum supported Rust: **1.89** (edition 2024). Pin a published Git tag (v1.12.0 shown; check GitHub Releases for newer published versions):
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.10.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.12.0" }
 ```
 
 ```rust
@@ -184,8 +183,8 @@ ForgeDB 1.x defaults to WAL V1, SSTable V1, CURRENT/IDENTITY V1 and CF_REGISTRY 
 
 ### Current limitations
 
-- No network SQL server, encryption at rest, replication or atomic cross-family transactions. Families have independent sequence timelines; snapshot_all is a consistent logical cut, not a global sequence number.
-- Native range tombstones are not implemented; bounded range deletion uses point tombstones.
+- No network SQL server, encryption at rest or replication. Families retain independent sequence timelines. The coordinated batch API provides atomic Sync writes; PITR-bound catalogs reject coordinated commits.
+- Native ranges are opt-in and require a compatible reader; legacy incremental/PITR paths reject them. Bounded range deletion continues to use point tombstones. See [migration and recovery](docs/releases/V1.12.0-STORAGE-INTEGRATION.md).
 - One maintenance worker per writable open; no shared queue across all families or parallel compaction installation.
 - Resource limits cover accounted structures and participating databases, not all process RSS or file descriptors.
 - CRC32C detects corruption but is not encryption or authentication. Process-crash tests do not establish power-loss safety.
@@ -227,6 +226,7 @@ English is the primary language for new contributions. Existing technical docume
 
 | Version | Focus |
 |---|---|
+| [1.12.0](docs/releases/V1.12.0.md) | Coordinated transactions and native range tombstones |
 | [1.11.0](docs/releases/V1.11.0.md) | Read acceleration and grouped writes |
 | [1.10.0](docs/releases/V1.10.0.md) | PITR rotation and retention |
 | [1.9.0](docs/releases/V1.9.0.md) | Point-in-time recovery |

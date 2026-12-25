@@ -1,7 +1,7 @@
 # ADR 0031 — SST V2 RLE и range deletion
 
 **Статус:** принято для compression и bounded point deletion. Native range
-tombstones реализованы отдельным версионированным интервальным WAL/SST в draft
+tombstones реализованы отдельным версионированным интервальным WAL/SST в
 v1.12.0; [точный протокол, ограничения и миграция](../releases/V1.12.0-STORAGE-INTEGRATION.md).
 Ниже — историческое обоснование исходного дизайна, не описание текущего формата.
 

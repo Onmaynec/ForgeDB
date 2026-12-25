@@ -1,6 +1,6 @@
 # ADR 0036 — Atomic transactions across Column Families
 
-**Status:** Initial design implemented with modifications in the v1.12.0 draft.
+**Status:** Initial design implemented with modifications in v1.12.0.
 See the [production protocol and compatibility policy](../releases/V1.12.0-STORAGE-INTEGRATION.md).
 The sections below preserve the original design rationale; the linked implementation
 record is authoritative for separate staged WALs, temporary IDENTITY fences,

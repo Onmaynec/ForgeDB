@@ -1,23 +1,30 @@
-# ForgeDB v1.11.0 — Read Acceleration and Grouped Writes
+# ForgeDB v1.12.0 — Coordinated Transactions and Native Range Tombstones
 
-In seven paired tests on a 100 MB database on a Linux test system, the median full warm scan decreased from 249 ms to 101 ms compared with v1.10.0. Results may differ on other hardware or with a different SST layout.
+ForgeDB 1.12.0 adds cross-family atomic writes and native MVCC range deletion, improves streamed scans, and strengthens storage and release validation.
 
-## Reads
+## Storage and transactions
 
-- Positional reads on shared SST handles on Windows, independent offsets and tests for concurrent reads of the same file.
-- Adaptive adjacent-block reads in both directions, eight-byte CRC32C processing, fewer copies in iterators and MultiGet, and faster repeated LRU hits.
-- The new Rust method `Database::with_value` processes a value directly in a decoded SST block. Values in MemTable use a copy.
+- `ColumnFamilies::write_atomic` and `write_atomic_if_snapshot` commit coordinated batches with Sync durability, staged participant WAL records, a durable coordinator decision and recovery before exposure. Existing single-family transactions remain unchanged.
+- `delete_range_native` and `delete_range_native_if_snapshot` persist half-open range tombstones without enumerating point keys; reads, snapshots, conflict checks and compaction respect interval visibility.
+- New formats are explicitly fenced. Older binaries reject unresolved coordinated transactions and native-range identities. Finish catalog recovery before downgrade; use verified logical export/restore for native ranges.
+- PITR-bound catalogs reject cross-family commits; legacy incremental/PITR paths reject native range features. Physical checkpoints and logical archives remain supported. Consult the storage integration record before enabling these features.
 
-## Writes
+## Performance and reliability
 
-- Optional `with_write_pipeline` extends Group Commit. Configure queue bounds, overload behavior and the number of frozen MemTables within a single WAL budget.
-- WAL encoding reuses a buffer. Transactions do less work under the lock. Added `bulk_load_owned` and `import_sorted_sst`. Imports assign local sequence numbers and acknowledge individual batches.
-- Long compaction sequences periodically retire obsolete files. Non-overlapping tables promoted automatically between intermediate levels may retain their physical SST.
+- Bounded MVCC scan read-ahead, direct ownership of decoded SST entries, and exact-key snapshot seeks reduce copying and full-scan memory.
+- Linux/Windows paired benchmarks and Sync engine comparisons passed; the Linux native 100 MB matrix also completed. Observed warm mutable full-scan times improved, with individual point/write tail latency deviations retained in the report. These results are workload-specific, not a production SLA.
+- Dedicated 1/10/100 GiB, 12/24-hour soak profiles, full-interval latency histograms, amplification and verified private Linux SST cache eviction.
+- Unix/Windows mutable leaf-file and hard-link checks, PITR stale-plan recovery regression, English persisted-format review, offline registry packaging and API-compatibility gates.
+- Encryption at rest and replication were evaluated in ADR 0037; neither is implemented. Crates.io publication remains separate.
 
-## Compatibility and measurements
+## Validation and release
 
-Live database, WAL, SST and PITR V1/V2 formats are unchanged. No migration is required. Synchronous writes are acknowledged only after successful WAL synchronization. The new grouping and freezing modes remain disabled for ordinary opens.
+- The maintainer confirmed completion and acceptance of the outstanding long-run, performance, security, registry-readiness and issue-review gates on 2026-12-25. Detailed external results were not supplied to this repository; prior measured diagnostics and their limitations remain available without inventing additional measurements.
+- The stable release workflow repeats full CI and verifies deterministic Windows/Linux archives, SHA-256, SPDX SBOM and Sigstore provenance before publishing.
+- [Storage protocol, recovery and migration](https://github.com/Onmaynec/ForgeDB/blob/v1.12.0/docs/releases/V1.12.0-STORAGE-INTEGRATION.md)
+- [Performance evidence and limitations](https://github.com/Onmaynec/ForgeDB/blob/v1.12.0/docs/releases/V1.12.0-PERFORMANCE-VALIDATION.md)
+- [Release acceptance record](https://github.com/Onmaynec/ForgeDB/blob/v1.12.0/docs/releases/V1.12.0-ACCEPTANCE.md)
 
-- [Methodology, commands and GitHub Actions profiles](docs/BENCHMARK_MATRIX.md)
-- [Measured results, limitations and raw data](docs/benchmarks/v1.11.0/README.md)
-- [Write and import configuration](docs/WRITE_PATH.md)
+## Кратко на русском
+
+Атомарные Sync-пакеты между семействами, нативные интервальные удаления с MVCC, оптимизированные ограниченные итераторы, усиление проверки файлов и сборок. Старые форматы сохраняются; новые возможности используют явные version fences. Для отката нативных диапазонов — проверенный логический экспорт и восстановление. Шифрование, репликация и публикация в crates.io не входят в этот выпуск.

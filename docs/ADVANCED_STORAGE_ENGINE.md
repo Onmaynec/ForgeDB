@@ -37,7 +37,7 @@ phantoms, write skew, delete/reinsert/absent ABA. Disjoint mutations не
 конфликтуют сами по себе. Limit числа predicates и sum bound bytes —
 max_batch_operations/max_batch_size; duplicate intervals бесплатны.
 При конфликте повторяется вся транзакция. Read sets/predicates после
-savepoint rollback остаются. Cross-family atomic writes не реализованы.
+savepoint rollback остаются. В v1.12.0 доступны координированные Sync-пакеты через `ColumnFamilies::write_atomic` и `write_atomic_if_snapshot`; [протокол и ограничения](releases/V1.12.0-STORAGE-INTEGRATION.md).
 
 `Database::delete_range_bounded(range, max_keys, WriteOptions::sync())` и
 одноимённый метод ColumnFamilies удаляют все видимые keys в интервале
@@ -69,8 +69,7 @@ db.close()?;
 V1. Оба формата читаются одним reader, включая point, scan, cache, compaction
 и deep verify. V2 не читается до 1.7; logical export/restore V1 для downgrade.
 Raw fallback при incompressible/oversized block; RLE decoded ceiling 64 KiB.
-Подробнее [SST V2](formats/SSTABLE_V2.md). Native range tombstones описаны
-в [ADR 0031](adr/0031-sst-v2-range-deletion.md), не реализованы.
+Подробнее [SST V2](formats/SSTABLE_V2.md). Нативные range tombstones доступны в v1.12.0 через отдельную плоскость WAL/SST; [протокол и миграция](releases/V1.12.0-STORAGE-INTEGRATION.md).
 
 ## Физические checkpoints
 

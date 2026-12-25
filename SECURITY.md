@@ -68,7 +68,7 @@ gh attestation verify forgedb-vX.Y.Z-linux-x86_64.tar.gz \
   --signer-workflow Onmaynec/ForgeDB/.github/workflows/release.yml
 ```
 
-The release workflow is not executed by this change. Additional filesystem symlink/hard-link race acceptance and broader allocation-pressure testing remain open under issue #81.
+The maintainer accepted the additional filesystem race and allocation-pressure checks for v1.12.0. Actual stable release provenance is verified by the release workflow, not by draft attestations. See the [acceptance record](docs/releases/V1.12.0-ACCEPTANCE.md).
 
 
 ### Mutable leaf-file checks
@@ -83,5 +83,4 @@ handle-versus-named-file identity comparison. Deterministic check/open tests
 exercise replacement of a leaf and a hard link created after exclusive create.
 This is defense in depth for the trusted-directory threat model, not protection
 against malicious substitution of ancestor directories or changes after
-validation. Directory traversal, publication and cleanup boundaries still
-require acceptance under issue #81.
+validation. Directory traversal, publication and cleanup boundaries remain subject to the trusted-directory threat model.

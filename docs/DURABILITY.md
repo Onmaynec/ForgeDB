@@ -130,8 +130,8 @@ Sync SST и directory sync предшествуют MANIFEST installation. GC т
 ## Что пока не гарантируется
 
 - реальный power loss на произвольном оборудовании; программные fault/exit tests не равнозначны физическому отключению питания;
-- group commit, cross-family atomic commit, автоматический salvage;
+- автоматический salvage;
 - криптографическая защита от подмены данных;
-- единый атомарный snapshot всех families в logical archive.
+- глобальный sequence number для всех families. Согласованные snapshots, group commit и координированные Sync-пакеты имеют отдельные контракты; см. [протокол v1.12.0](releases/V1.12.0-STORAGE-INTEGRATION.md).
 
 С v1.5.0 одноразовые CLI put/delete (включая cf) отклоняют `--disable-wal`, чтобы не подтверждать исчезающую после close запись. Rust API сохраняет явный режим `WriteOptions::disable_wal()`.

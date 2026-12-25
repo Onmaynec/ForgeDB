@@ -50,17 +50,17 @@ The packages have not been published by this migration. Future dependency exampl
 
 ```toml
 [dependencies]
-forgedb = { package = "onmaynec-forgedb", version = "1.10.0" }
+forgedb = { package = "onmaynec-forgedb", version = "1.12.0" }
 ```
 
-Existing dependency:
+Existing dependency (once the corresponding GitHub release is published):
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.10.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.12.0" }
 ```
 
-[Issue #27](https://github.com/Onmaynec/ForgeDB/issues/27) was closed as deferred. Registry publication and installed-crate verification remain pending in [issue #83](https://github.com/Onmaynec/ForgeDB/issues/83).
+[Issue #27](https://github.com/Onmaynec/ForgeDB/issues/27) was closed as deferred. Registry-readiness acceptance is recorded in [issue #83](https://github.com/Onmaynec/ForgeDB/issues/83); actual upload to crates.io remains a separate operation.
 
 
 ## Automated pre-publication API and documentation gate
@@ -73,8 +73,7 @@ all-feature documentation offline. Generated manifests specify
 `package.metadata.docs.rs.all-features = true`. Source names and Git
 dependencies remain unchanged. This gate exercises released API consumers,
 not every conceivable SemVer change, and does not prove docs.rs hosting or
-publication. A full API-signature SemVer review plus actual registry name,
-ownership, packaging and installed-package verification remain release gates.
+publication. The maintainer confirmed registry readiness and acceptance for v1.12.0; actual package publication and independently verifiable live registry ownership remain separate from the GitHub release. Source manifests retain `publish = false`.
 
 ## Offline verification of real registry archives
 
