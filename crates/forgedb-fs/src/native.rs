@@ -75,6 +75,18 @@ fn validate_mutable_metadata(metadata: &Metadata, path: &Path) -> Result<()> {
 }
 
 fn open_mutable(path: &Path, options: &mut OpenOptions, operation: &'static str) -> Result<File> {
+    open_mutable_checked(path, options, operation, || Ok(()), || Ok(()))
+}
+
+// Hooks allow deterministic substitution tests at the two check/open
+// boundaries without timing-sensitive competing threads or public test APIs.
+fn open_mutable_checked(
+    path: &Path,
+    options: &mut OpenOptions,
+    operation: &'static str,
+    before_open: impl FnOnce() -> Result<()>,
+    after_open: impl FnOnce() -> Result<()>,
+) -> Result<File> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => validate_mutable_metadata(&metadata, path)?,
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -82,12 +94,15 @@ fn open_mutable(path: &Path, options: &mut OpenOptions, operation: &'static str)
     }
 
     // Linux's no-follow flag prevents a leaf symlink substitution between
-    // inspection and open on the Linux x86-64 runner.
+    // inspection and open on the Linux x86-64 runner. Nonblocking open
+    // prevents a substituted FIFO from hanging before its type is checked;
+    // regular-file I/O is unaffected.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
         const O_NOFOLLOW: i32 = 0o400000;
-        options.custom_flags(O_NOFOLLOW);
+        const O_NONBLOCK: i32 = 0o4000;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -95,9 +110,11 @@ fn open_mutable(path: &Path, options: &mut OpenOptions, operation: &'static str)
         const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
+    before_open()?;
     let file = options
         .open(path)
         .map_err(|source| Error::io(operation, Some(path.into()), source))?;
+    after_open()?;
     let opened = file
         .metadata()
         .map_err(|source| Error::io(operation, Some(path.into()), source))?;
@@ -153,12 +170,11 @@ impl FileSystem for NativeFileSystem {
     }
 
     fn create_new_writable(&self, path: &Path) -> Result<Self::WritableFile> {
-        OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|source| Error::io("create_new_writable", Some(path.into()), source))
+        open_mutable(
+            path,
+            OpenOptions::new().create_new(true).read(true).write(true),
+            "create_new_writable",
+        )
     }
 
     fn open_appendable(&self, path: &Path) -> Result<Self::WritableFile> {
@@ -326,6 +342,7 @@ mod tests {
         let filesystem = NativeFileSystem;
         for path in [&symbolic, &hard, &target] {
             assert!(filesystem.create_writable(path).is_err());
+            assert!(filesystem.create_new_writable(path).is_err());
             assert!(filesystem.open_appendable(path).is_err());
             assert!(filesystem.truncate_file(path, 0).is_err());
             assert!(filesystem.lock_exclusive(path).is_err());
@@ -356,6 +373,7 @@ mod tests {
         let filesystem = NativeFileSystem;
         for path in [&target, &hard] {
             assert!(filesystem.create_writable(path).is_err());
+            assert!(filesystem.create_new_writable(path).is_err());
             assert!(filesystem.open_appendable(path).is_err());
             assert!(filesystem.truncate_file(path, 0).is_err());
             assert!(filesystem.lock_exclusive(path).is_err());
@@ -370,6 +388,93 @@ mod tests {
         );
         fs::remove_dir_all(&directory)
             .map_err(|error| Error::io("test_cleanup", Some(directory), error))?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_leaf_replacement_between_open_and_validation() -> Result<()> {
+        let directory = temporary_directory("leaf-replacement")?;
+        let path = directory.join("target");
+        let original = directory.join("original");
+        fs::write(&path, b"original")
+            .map_err(|e| Error::io("test_write", Some(path.clone()), e))?;
+        let result = open_mutable_checked(
+            &path,
+            OpenOptions::new().write(true).truncate(false),
+            "test_checked_open",
+            || Ok(()),
+            || {
+                fs::rename(&path, &original)
+                    .map_err(|e| Error::io("test_rename", Some(path.clone()), e))?;
+                fs::write(&path, b"replacement")
+                    .map_err(|e| Error::io("test_write", Some(path.clone()), e))?;
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read(&path).map_err(|e| Error::io("test_read", Some(path.clone()), e))?,
+            b"replacement"
+        );
+        assert_eq!(
+            fs::read(&original).map_err(|e| Error::io("test_read", Some(original), e))?,
+            b"original"
+        );
+        fs::remove_dir_all(&directory)
+            .map_err(|e| Error::io("test_cleanup", Some(directory), e))?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_hard_link_added_after_exclusive_creation() -> Result<()> {
+        let directory = temporary_directory("new-linked-leaf")?;
+        let path = directory.join("new");
+        let alias = directory.join("alias");
+        let result = open_mutable_checked(
+            &path,
+            OpenOptions::new().create_new(true).read(true).write(true),
+            "test_checked_create",
+            || Ok(()),
+            || {
+                fs::hard_link(&path, &alias)
+                    .map_err(|e| Error::io("test_link", Some(alias.clone()), e))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(NativeFileSystem.file_size(&alias)?, 0);
+        fs::remove_dir_all(&directory)
+            .map_err(|e| Error::io("test_cleanup", Some(directory), e))?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn rejects_fifo_substituted_after_preflight_without_hanging() -> Result<()> {
+        let directory = temporary_directory("fifo-substitution")?;
+        let path = directory.join("target");
+        fs::write(&path, b"original")
+            .map_err(|e| Error::io("test_write", Some(path.clone()), e))?;
+        let result = open_mutable_checked(
+            &path,
+            OpenOptions::new().write(true).truncate(false),
+            "test_checked_open",
+            || {
+                fs::remove_file(&path)
+                    .map_err(|e| Error::io("test_remove", Some(path.clone()), e))?;
+                let output = std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .map_err(|e| Error::io("test_mkfifo", Some(path.clone()), e))?;
+                if !output.success() {
+                    return Err(Error::invalid_argument("test", "mkfifo failed"));
+                }
+                Ok(())
+            },
+            || Ok(()),
+        );
+        assert!(result.is_err());
+        fs::remove_dir_all(&directory)
+            .map_err(|e| Error::io("test_cleanup", Some(directory), e))?;
         Ok(())
     }
 

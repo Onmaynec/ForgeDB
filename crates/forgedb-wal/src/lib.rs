@@ -6,13 +6,14 @@ mod codec;
 mod coordinator;
 mod log;
 mod prepared;
+mod prepared_file;
 
 pub use bootstrap::create_wal;
 pub use codec::{WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE, WalBatch, WalCodec, WalHeader};
 pub use coordinator::{
-    CoordinatorJournal, CoordinatorParticipant, CoordinatorPayload, CoordinatorRecord,
-    CoordinatorReplay, MAX_COORDINATOR_JOURNAL_BYTES, create_coordinator_journal,
-    open_coordinator_journal, replay_coordinator_bytes,
+    CoordinatorJournal, CoordinatorOutcome, CoordinatorParticipant, CoordinatorPayload,
+    CoordinatorRecord, CoordinatorReplay, MAX_COORDINATOR_JOURNAL_BYTES,
+    create_coordinator_journal, open_coordinator_journal, replay_coordinator_bytes,
 };
 pub use log::{
     ReplaySummary, WAL_FILE_NAME, WAL_FILE_NUMBER, WalWriter, open_wal, open_wal_numbered,
@@ -22,3 +23,4 @@ pub use prepared::{
     PREPARED_WAL_HEADER_SIZE, PreparedWalBatch, PreparedWalCodec, PreparedWalFrame,
     PreparedWalIdentity,
 };
+pub use prepared_file::{create_prepared_wal, read_prepared_wal};

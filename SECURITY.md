@@ -73,12 +73,15 @@ The release workflow is not executed by this change. Additional filesystem symli
 
 ### Mutable leaf-file checks
 
-Native create/truncate, append and lock opens now check that the leaf is a
+Native exclusive creation, create/truncate, append and lock opens check that the leaf is a
 regular file both before open and on the returned file handle before any
 explicit truncation or append. Unix rejects files with more than one hard
 link and compares the opened device/inode with the named leaf; Linux x86-64
-uses no-follow open and Windows uses open-reparse-point plus attribute checks.
-This is defense in depth for the trusted-directory threat model. It does not
-prevent malicious substitution of ancestor directories, changes after
-validation, or Windows hard-link aliases. Those limitations are not covered
-by the Unix link regression and remain relevant to issue #81.
+uses no-follow and nonblocking open (to avoid hanging on a substituted FIFO).
+Windows uses open-reparse-point, attribute checks, single-link-count checks and
+handle-versus-named-file identity comparison. Deterministic check/open tests
+exercise replacement of a leaf and a hard link created after exclusive create.
+This is defense in depth for the trusted-directory threat model, not protection
+against malicious substitution of ancestor directories or changes after
+validation. Directory traversal, publication and cleanup boundaries still
+require acceptance under issue #81.

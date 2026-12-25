@@ -1,5 +1,7 @@
 //! Bounded catalog journal codec, validated replay and synced append.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use forgedb_core::{
     ColumnFamilyId, DatabaseId, Error, Limits, Result, SequenceNumber, Sha256, extend_crc32c,
 };
@@ -27,7 +29,7 @@ pub struct CoordinatorParticipant {
 }
 
 impl CoordinatorParticipant {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.wal_number == 0
             || self.offset < crate::WAL_HEADER_SIZE as u64
             || (self.length as usize) < PREPARED_WAL_HEADER_SIZE + crate::WAL_FRAME_HEADER_SIZE
@@ -133,8 +135,14 @@ impl CoordinatorRecord {
         if let CoordinatorPayload::Prepare(entries) = &self.payload {
             check_count(entries.len(), maximum)?;
             let mut previous = None;
+            let mut identities = BTreeSet::new();
             for entry in entries {
                 entry.validate()?;
+                if !identities.insert(*entry.database_id.as_bytes()) {
+                    return Err(corrupt(
+                        "participant database identity reused by another family",
+                    ));
+                }
                 if previous.is_some_and(|id| id >= entry.family_id) {
                     return Err(corrupt("participants must be unique and sorted"));
                 }
@@ -289,10 +297,73 @@ fn crc(bytes: &[u8]) -> u32 {
 /// Maximum total encoded journal size until catalog checkpoint/GC is implemented.
 pub const MAX_COORDINATOR_JOURNAL_BYTES: usize = 64 * 1024 * 1024;
 
+// Unlike the record stream, a journal file has a mandatory identity-bound
+// header even when no records have been appended. A damaged/truncated header
+// is never treated as a recoverable torn record tail.
+const FILE_MAGIC: &[u8; 8] = b"FORGECJR";
+const FILE_HEADER: usize = 64;
+
+fn journal_header(catalog_id: DatabaseId) -> [u8; FILE_HEADER] {
+    let mut bytes = [0; FILE_HEADER];
+    bytes[..8].copy_from_slice(FILE_MAGIC);
+    bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
+    bytes[10..12].copy_from_slice(&(FILE_HEADER as u16).to_le_bytes());
+    bytes[16..32].copy_from_slice(catalog_id.as_bytes());
+    let crc = forgedb_core::crc32c(&bytes[..60]);
+    bytes[60..64].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+fn verify_journal_header(bytes: &[u8], catalog_id: DatabaseId) -> Result<()> {
+    let Some((header, _)) = bytes.split_first_chunk::<FILE_HEADER>() else {
+        return Err(corrupt("truncated journal file header"));
+    };
+    if &header[..8] != FILE_MAGIC {
+        return Err(corrupt("invalid journal file magic"));
+    }
+    let version = u16::from_le_bytes(field(header, 8)?);
+    if version != VERSION {
+        return Err(Error::UnsupportedFormat {
+            component: "coordinator file",
+            found: u32::from(version),
+            minimum_supported: u32::from(VERSION),
+            maximum_supported: u32::from(VERSION),
+        });
+    }
+    if header != &journal_header(catalog_id) {
+        return Err(corrupt(
+            "journal file identity, header or checksum mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn record_budget(maximum_bytes: usize) -> Result<usize> {
+    let maximum = maximum_bytes.min(MAX_COORDINATOR_JOURNAL_BYTES);
+    maximum
+        .checked_sub(FILE_HEADER)
+        .ok_or(Error::ResourceLimit {
+            resource: "coordinator_journal_bytes",
+            limit: maximum as u64,
+            observed: FILE_HEADER as u64,
+        })
+}
+
+/// Last durable decision, or an undecided PREPARE. A missing transaction is
+/// represented by None; pending is not permission to install any participant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CoordinatorOutcome {
+    Pending,
+    Committed,
+    Aborted,
+}
+
 #[derive(Debug, Default)]
 struct JournalState {
     records: Vec<CoordinatorRecord>,
-    seen: std::collections::BTreeSet<[u8; 16]>,
+    outcomes: BTreeMap<[u8; 16], CoordinatorOutcome>,
+    frontiers: BTreeMap<ColumnFamilyId, CoordinatorParticipant>,
+    identities: BTreeMap<[u8; 16], ColumnFamilyId>,
     valid_bytes: usize,
 }
 
@@ -306,9 +377,29 @@ impl JournalState {
             .last()
             .filter(|prior| matches!(&prior.payload, CoordinatorPayload::Prepare(_)));
         match (&record.payload, pending) {
-            (CoordinatorPayload::Prepare(_), None)
-                if !self.seen.contains(&record.transaction_id) =>
+            (CoordinatorPayload::Prepare(entries), None)
+                if !self.outcomes.contains_key(&record.transaction_id) =>
             {
+                for entry in entries {
+                    if self
+                        .identities
+                        .get(entry.database_id.as_bytes())
+                        .is_some_and(|id| *id != entry.family_id)
+                    {
+                        return Err(corrupt("participant database identity changed family"));
+                    }
+                    if let Some(prior) = self.frontiers.get(&entry.family_id)
+                        && (entry.database_id != prior.database_id
+                            || entry.sequence_start <= prior.sequence_end
+                            || entry.wal_number < prior.wal_number
+                            || (entry.wal_number == prior.wal_number
+                                && entry.offset < prior.offset + u64::from(prior.length)))
+                    {
+                        return Err(corrupt(
+                            "participant identity, sequence or WAL frontier regressed",
+                        ));
+                    }
+                }
                 Ok(())
             }
             (CoordinatorPayload::Commit(_) | CoordinatorPayload::Abort(_), Some(prior)) => {
@@ -321,9 +412,21 @@ impl JournalState {
     }
 
     fn push(&mut self, record: CoordinatorRecord, encoded_len: usize) {
-        if matches!(&record.payload, CoordinatorPayload::Prepare(_)) {
-            self.seen.insert(record.transaction_id);
-        }
+        let outcome = match &record.payload {
+            CoordinatorPayload::Prepare(entries) => {
+                // Even an aborted prepare consumes its transaction ID,
+                // physical location and logical sequence interval.
+                for entry in entries {
+                    self.frontiers.insert(entry.family_id, *entry);
+                    self.identities
+                        .insert(*entry.database_id.as_bytes(), entry.family_id);
+                }
+                CoordinatorOutcome::Pending
+            }
+            CoordinatorPayload::Commit(_) => CoordinatorOutcome::Committed,
+            CoordinatorPayload::Abort(_) => CoordinatorOutcome::Aborted,
+        };
+        self.outcomes.insert(record.transaction_id, outcome);
         self.records.push(record);
         self.valid_bytes += encoded_len;
     }
@@ -345,6 +448,11 @@ impl CoordinatorReplay {
 
     pub fn valid_bytes(&self) -> usize {
         self.state.valid_bytes
+    }
+
+    /// Lookup in the completely validated record prefix.
+    pub fn outcome(&self, transaction_id: [u8; 16]) -> Option<CoordinatorOutcome> {
+        self.state.outcomes.get(&transaction_id).copied()
     }
 }
 
@@ -445,6 +553,13 @@ impl<W: forgedb_fs::WritableFile> CoordinatorJournal<W> {
         Ok(&self.state.records)
     }
 
+    /// Lookup an outcome on the synced journal. An uncertain append prevents
+    /// inspection until reopen, just as it prevents subsequent appends.
+    pub fn outcome(&self, transaction_id: [u8; 16]) -> Result<Option<CoordinatorOutcome>> {
+        self.records()?;
+        Ok(self.state.outcomes.get(&transaction_id).copied())
+    }
+
     /// Append and fsync exactly one legal transition. An uncertain write or
     /// sync poisons this handle; only a fresh replay can resolve the decision.
     pub fn append(&mut self, record: CoordinatorRecord) -> Result<()> {
@@ -483,11 +598,15 @@ pub fn create_coordinator_journal<F: forgedb_fs::FileSystem>(
     maximum_bytes: usize,
 ) -> Result<CoordinatorJournal<F::WritableFile>> {
     use forgedb_fs::WritableFile;
+    use std::io::Write;
 
+    let maximum_bytes = record_budget(maximum_bytes)?;
     let parent = path
         .parent()
         .ok_or_else(|| corrupt("journal requires a parent directory"))?;
-    let file = fs.create_new_writable(path)?;
+    let mut file = fs.create_new_writable(path)?;
+    file.write_all(&journal_header(catalog_id))
+        .map_err(|source| Error::io("write_coordinator_header", Some(path.to_owned()), source))?;
     file.sync_all()
         .map_err(|source| Error::io("sync_coordinator_create", Some(path.to_owned()), source))?;
     fs.sync_directory(parent)?;
@@ -518,14 +637,22 @@ pub fn open_coordinator_journal<F: forgedb_fs::FileSystem>(
     use std::io::Read;
 
     let maximum = maximum_bytes.min(MAX_COORDINATOR_JOURNAL_BYTES);
+    let maximum_bytes = record_budget(maximum_bytes)?;
     let mut bytes = Vec::new();
     fs.open_sequential(path)?
         .take(maximum as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|source| Error::io("read_coordinator", Some(path.to_owned()), source))?;
-    let replay = replay_coordinator_bytes(&bytes, catalog_id, maximum_participants, maximum)?;
+    check_journal_size(bytes.len(), maximum)?;
+    verify_journal_header(&bytes, catalog_id)?;
+    let replay = replay_coordinator_bytes(
+        &bytes[FILE_HEADER..],
+        catalog_id,
+        maximum_participants,
+        maximum_bytes,
+    )?;
     if replay.truncated_tail {
-        fs.truncate_file(path, replay.valid_bytes() as u64)?;
+        fs.truncate_file(path, (FILE_HEADER + replay.valid_bytes()) as u64)?;
     }
     let file = fs.open_appendable(path)?;
     // Seal the observed prefix before exposing any recovered decision, even
@@ -742,12 +869,124 @@ mod tests {
         {
             let mut journal = open_coordinator_journal(&fs, &path, prior.catalog_id, 2, 4096)?;
             assert_eq!(journal.records()?, std::slice::from_ref(&prior));
-            assert_eq!(fs.file_size(&path)?, encoded.len() as u64);
+            assert_eq!(fs.file_size(&path)?, (FILE_HEADER + encoded.len()) as u64);
             journal.append(terminal.clone())?;
         }
         let journal = open_coordinator_journal(&fs, &path, prior.catalog_id, 2, 4096)?;
         assert_eq!(journal.records()?, &[prior, terminal]);
         drop(journal);
+        fs.remove_file(&path)?;
+        std::fs::remove_dir(&directory)
+            .map_err(|source| Error::io("test_remove_dir", Some(directory), source))?;
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_reused_sequence_location_and_identity_after_abort() -> Result<()> {
+        let first = prepare();
+        let prep = first.encode(2)?;
+        let abort = CoordinatorRecord {
+            index: 2,
+            payload: CoordinatorPayload::Abort(Sha256::digest(&prep)),
+            ..first.clone()
+        };
+        let mut bytes = prep;
+        bytes.extend_from_slice(&abort.encode(2)?);
+        let replay = replay_coordinator_bytes(&bytes, first.catalog_id, 2, 4096)?;
+        assert_eq!(
+            replay.outcome(first.transaction_id),
+            Some(CoordinatorOutcome::Aborted)
+        );
+        assert_eq!(replay.outcome([9; 16]), None);
+
+        let next = CoordinatorRecord {
+            index: 3,
+            transaction_id: [2; 16],
+            ..first.clone()
+        };
+        let CoordinatorPayload::Prepare(entries) = &next.payload else {
+            return Err(corrupt("test PREPARE missing"));
+        };
+        let mut advanced = entries.clone();
+        for entry in &mut advanced {
+            entry.sequence_start = SequenceNumber::new(2)?;
+            entry.sequence_end = SequenceNumber::new(2)?;
+            entry.wal_number += 1;
+        }
+        for invalid in [
+            entries.clone(),
+            {
+                let mut entries = advanced.clone();
+                entries[0].wal_number = 1;
+                entries
+            },
+            {
+                let mut entries = advanced.clone();
+                entries[0].database_id = DatabaseId::random();
+                entries
+            },
+            {
+                let mut entries = advanced.clone();
+                entries[0].sequence_start = SequenceNumber::FIRST;
+                entries[0].sequence_end = SequenceNumber::FIRST;
+                entries
+            },
+        ] {
+            let mut trial = bytes.clone();
+            trial.extend_from_slice(
+                &CoordinatorRecord {
+                    payload: CoordinatorPayload::Prepare(invalid),
+                    ..next.clone()
+                }
+                .encode(2)?,
+            );
+            assert!(replay_coordinator_bytes(&trial, first.catalog_id, 2, 4096).is_err());
+        }
+        let next = CoordinatorRecord {
+            payload: CoordinatorPayload::Prepare(advanced),
+            ..next
+        };
+        bytes.extend_from_slice(&next.encode(2)?);
+        let replay = replay_coordinator_bytes(&bytes, first.catalog_id, 2, 4096)?;
+        assert_eq!(
+            replay.outcome(next.transaction_id),
+            Some(CoordinatorOutcome::Pending)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_native_journal_binds_identity_and_rejects_every_short_header() -> Result<()> {
+        use forgedb_fs::{FileSystem, NativeFileSystem};
+        let directory = std::env::temp_dir().join(format!(
+            "forgedb-coordinator-header-{}",
+            DatabaseId::random()
+        ));
+        let fs = NativeFileSystem;
+        fs.create_dir_all(&directory)?;
+        let path = directory.join("COORDINATOR");
+        let catalog_id = DatabaseId::random();
+        assert!(create_coordinator_journal(&fs, &path, catalog_id, 2, FILE_HEADER - 1).is_err());
+        drop(create_coordinator_journal(&fs, &path, catalog_id, 2, 4096)?);
+        assert!(open_coordinator_journal(&fs, &path, DatabaseId::random(), 2, 4096).is_err());
+        let header = journal_header(catalog_id);
+        for cut in 0..FILE_HEADER {
+            std::fs::write(&path, &header[..cut])
+                .map_err(|source| Error::io("test_write", Some(path.clone()), source))?;
+            assert!(open_coordinator_journal(&fs, &path, catalog_id, 2, 4096).is_err());
+            assert_eq!(fs.file_size(&path)?, cut as u64);
+        }
+        let mut damaged = header;
+        damaged[60] ^= 1;
+        std::fs::write(&path, damaged)
+            .map_err(|source| Error::io("test_write", Some(path.clone()), source))?;
+        assert!(open_coordinator_journal(&fs, &path, catalog_id, 2, 4096).is_err());
+        std::fs::write(&path, header)
+            .map_err(|source| Error::io("test_write", Some(path.clone()), source))?;
+        let reopened = open_coordinator_journal(&fs, &path, catalog_id, 2, 4096)?;
+        assert!(reopened.records()?.is_empty());
+        assert_eq!(reopened.outcome([1; 16])?, None);
+        drop(reopened);
         fs.remove_file(&path)?;
         std::fs::remove_dir(&directory)
             .map_err(|source| Error::io("test_remove_dir", Some(directory), source))?;

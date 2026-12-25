@@ -56,3 +56,38 @@ In this repeat the target mutable MultiGet P95/P99 and bounded-range P95/P99 are
 Exact-head Windows draft-artifact jobs previously failed strict `cmp` at byte 257 before archives or attestations. The PE COFF timestamp is a plausible hypothesis, not a verified field without the original binary pair. Pin both draft and release build toolchain to Rust 1.89.0 explicitly, use MSVC `/Brepro` and `/INCREMENTAL:NO`, and keep unmodified raw binary equality and archive equality as mandatory. On failure upload both untouched binaries and the diagnostic first differing offset/PE timestamp. No tag or release is created. Two local Linux clean builds with the pinned toolchain and remapping compared byte-for-byte, as did their tar.gz archives (binary SHA-256 `7fbe128893b200ea081f5b9d33d2bb8bea038676f9c2c3f92247a2f079b211d2`). Actual Windows runner, ZIP and attestation results remain to be verified.
 
 Local validation: 343 workspace all-features tests passed, zero failed, two intentionally ignored. Stable and Rust 1.89 Clippy all-target/all-feature passed, six Python release-tools tests passed, immutable workflow pins verified. New tests include direct-path/heap equivalence across versions, bounds and limits; required-entry budget failure and release; reusable batch probe; inline and heap batch ordering, duplicates, tombstones and byte budget. #111/#81 stay open until their full criteria are met.
+
+## Hosted follow-up on head 45339a1 (2026-12-24)
+
+The [paired CI run](https://github.com/Onmaynec/ForgeDB/actions/runs/51668351835)
+completed all four Linux/Windows, 1k/20k jobs. The following are the reported
+5,000-query, six-trial paired tail summaries for 20k rows (nanoseconds;
+candidate versus v1.11.0, lower is better):
+
+| Workload | Metric | Linux baseline / candidate | Windows baseline / candidate |
+|---|---|---:|---:|
+| Range | P99 | 16,102 / 9,454 | 27,150 / 17,450 |
+| SST range | P99 | 32,181 / 32,837 | 76,550 / 76,400 |
+| Get | P99 | 1,288 / 1,307 | 1,300 / 1,400 |
+| MultiGet | P99 | 38,606 / 37,368 | 53,900 / 47,450 |
+| SST Get | P99 | 9,736 / 9,676 | 41,550 / 46,750 |
+| SST MultiGet | P99 | 212,238 / 211,702 | 804,450 / 838,500 |
+| SST MultiGet | P95 (Windows) | — | 532,100 / 593,100 |
+
+Job logs: [Linux 20k](https://github.com/Onmaynec/ForgeDB/actions/runs/51668351835/job/159714265955),
+[Windows 20k](https://github.com/Onmaynec/ForgeDB/actions/runs/51668351835/job/159714265587),
+[Linux 1k](https://github.com/Onmaynec/ForgeDB/actions/runs/51668351835/job/159714265992),
+[Windows 1k](https://github.com/Onmaynec/ForgeDB/actions/runs/51668351835/job/159714265996).
+
+The local 20k SST-range P99 outlier above (+266%) was not reproduced in
+these hosted jobs (+2.0% Linux, -0.2% Windows). Windows SST Get P99 (+12.5%)
+and SST MultiGet P95 (+11.5%) still warrant investigation and dedicated-host
+reproduction. At 1k rows, Get P99 increased 5.8% on Linux and 10% on
+Windows. Hosted runner measurements are not a performance acceptance
+gate, controlled OS-cold measurements, or independent dedicated-host evidence.
+
+The exact same prior head also passed the hosted Windows/Linux draft artifact
+reproducibility, SBOM/provenance attestation, SemVer, and storage compatibility
+workflows. These results apply to that head and must be repeated for subsequent
+code changes. No registry publication, release tag, or issue closure is
+implied.
