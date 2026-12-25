@@ -2,6 +2,7 @@ use super::background::BackgroundOwner;
 use super::group_commit::GroupCommit;
 use super::*;
 use crate::physical_checkpoint::LiveFile;
+use std::ops::Bound;
 
 /// Публичный Database wrapper с block-at-a-time SSTable scan и единым public write gate.
 #[derive(Debug)]
@@ -723,48 +724,71 @@ impl StreamingDatabase {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
             let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = Vec::new();
-            let memory_lease = if snapshot.is_some() && read_options.limit != Some(0) {
+            let memory_lease = if let Some(snapshot) =
+                snapshot.filter(|_| read_options.limit != Some(0))
+            {
                 let iterator_budget = self
                     .inner
                     .filesystem
                     .0
                     .as_ref()
                     .map(|governor| Arc::clone(&governor.iterators));
-                let cursor_count = state.mutable.cursor_count().saturating_add(
-                    state
-                        .pending_flush
-                        .as_ref()
-                        .map_or(0, |pending| pending.memtable.cursor_count()),
-                );
-                // The iterator owns its range, and each of the mutable and
-                // pending-flush memtables may retain a shared range and seek key.
-                let metadata_charge = owned_range
-                    .bound_bytes()
-                    .saturating_mul(5)
-                    .saturating_add(cursor_count.saturating_mul(256));
-                let lease = reserve(iterator_budget.as_ref(), metadata_charge)?;
-
-                for cursor in state.mutable.entry_cursors(
-                    &owned_range,
-                    reverse,
-                    iterator_budget.clone(),
-                    read_options.limit.is_none(),
-                )? {
-                    let priority = sources.len();
-                    sources.push((priority, cursor));
-                }
-                if let Some(pending) = &state.pending_flush {
-                    for cursor in pending.memtable.entry_cursors(
+                if let (Bound::Included(lower), Bound::Included(upper)) = owned_range.user_bounds()
+                    && lower == upper
+                {
+                    // Exactly one user key: no layer pins or repeat seeks.
+                    let lease = reserve(iterator_budget.as_ref(), owned_range.bound_bytes())?;
+                    if let Some(cursor) =
+                        state
+                            .mutable
+                            .point_cursor(lower, snapshot, iterator_budget.as_ref())?
+                    {
+                        sources.push((sources.len(), cursor));
+                    }
+                    if let Some(pending) = &state.pending_flush
+                        && let Some(cursor) = pending.memtable.point_cursor(
+                            lower,
+                            snapshot,
+                            iterator_budget.as_ref(),
+                        )?
+                    {
+                        sources.push((sources.len(), cursor));
+                    }
+                    lease
+                } else {
+                    let cursor_count = state.mutable.cursor_count().saturating_add(
+                        state
+                            .pending_flush
+                            .as_ref()
+                            .map_or(0, |pending| pending.memtable.cursor_count()),
+                    );
+                    // The iterator owns its range, and each of the mutable and
+                    // pending-flush memtables may retain a shared range and seek key.
+                    let metadata_charge = owned_range
+                        .bound_bytes()
+                        .saturating_mul(5)
+                        .saturating_add(cursor_count.saturating_mul(256));
+                    let lease = reserve(iterator_budget.as_ref(), metadata_charge)?;
+                    for cursor in state.mutable.entry_cursors(
                         &owned_range,
                         reverse,
                         iterator_budget.clone(),
                         read_options.limit.is_none(),
                     )? {
-                        let priority = sources.len();
-                        sources.push((priority, cursor));
+                        sources.push((sources.len(), cursor));
                     }
+                    if let Some(pending) = &state.pending_flush {
+                        for cursor in pending.memtable.entry_cursors(
+                            &owned_range,
+                            reverse,
+                            iterator_budget.clone(),
+                            read_options.limit.is_none(),
+                        )? {
+                            sources.push((sources.len(), cursor));
+                        }
+                    }
+                    lease
                 }
-                lease
             } else {
                 None
             };

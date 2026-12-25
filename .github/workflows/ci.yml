@@ -33,7 +33,11 @@ jobs:
       - name: SPDX SBOM generator tests
         run: python scripts/test_sbom.py
       - name: Extended soak metrics parser tests
-        run: python scripts/test_benchmark_soak.py
+        run: |
+          python scripts/test_benchmark_soak.py
+          python scripts/test_benchmark_cache.py
+          python scripts/test_benchmark_process.py
+          python scripts/test_benchmark_independent.py
       - name: Generate SPDX 2.3 workspace SBOM
         if: runner.os == 'Linux'
         run: python scripts/generate_sbom.py --output target/sbom/forgedb.spdx.json

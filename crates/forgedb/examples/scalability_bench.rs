@@ -48,17 +48,24 @@ fn main() -> Result<()> {
         ));
     }
 
-    let path = std::env::temp_dir().join(format!("forgedb-scalability-{}", DatabaseId::random()));
+    let root = args
+        .get(5)
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let path = root.join(format!("forgedb-scalability-{}", DatabaseId::random()));
+    let verified_cold = args.get(6).is_some_and(|arg| arg == "verified-cold");
+    if verified_cold && !matches!(mode, "sst_scan" | "sst_reverse") {
+        return Err(Error::invalid_argument(
+            "benchmark",
+            "verified cold requires an SST full scan",
+        ));
+    }
     let governor = Arc::new(ResourceGovernor::new(ResourceLimits::default())?);
-    let db = Database::open_with_resources(
-        &path,
-        Options {
-            data_block_size: 4096,
-            memtable_size: 64 * 1024 * 1024,
-            ..Options::default()
-        },
-        Arc::clone(&governor),
-    )?;
+    let options = Options {
+        data_block_size: 4096,
+        memtable_size: 64 * 1024 * 1024,
+        ..Options::default()
+    };
+    let mut db = Database::open_with_resources(&path, options.clone(), Arc::clone(&governor))?;
     let mut samples = Vec::new();
     let mut setup_samples = Vec::new();
     let mut warm_scan = None;
@@ -98,6 +105,12 @@ fn main() -> Result<()> {
         );
         if sst_mode {
             db.flush()?;
+        }
+        if verified_cold {
+            db.close()?;
+            drop(db);
+            db = Database::open_with_resources(&path, options, Arc::clone(&governor))?;
+            benchmark_handshake(&format!("COLD_READY={}", path.display()))?;
         }
         let snapshot = db.snapshot()?;
         let read_options = ReadOptions::from_snapshot(&snapshot);
@@ -289,8 +302,30 @@ fn main() -> Result<()> {
             elapsed.saturating_sub(setup)
         );
     }
+    if args.get(4).is_some_and(|arg| arg == "rss-handshake") {
+        benchmark_handshake("RSS_READY")?;
+    }
     db.close()?;
     drop(db);
     std::fs::remove_dir_all(&path).map_err(|e| Error::io("bench_cleanup", Some(path), e))?;
+    Ok(())
+}
+
+fn benchmark_handshake(marker: &str) -> Result<()> {
+    use std::io::Write;
+    println!("{marker}");
+    std::io::stdout()
+        .flush()
+        .map_err(|e| Error::io("bench_stdout", None, e))?;
+    let mut reply = String::new();
+    std::io::stdin()
+        .read_line(&mut reply)
+        .map_err(|e| Error::io("bench_stdin", None, e))?;
+    if reply.trim() != "go" {
+        return Err(Error::invalid_argument(
+            "benchmark",
+            "monitor handshake missing",
+        ));
+    }
     Ok(())
 }

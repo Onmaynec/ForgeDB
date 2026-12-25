@@ -16,8 +16,8 @@ const ENTRY_OVERHEAD_BYTES: usize = 72;
 // One short read-lock acquisition/B-tree seek per bounded window, not per row.
 // First entry and limited scans remain strictly lazy. A large entry is admitted
 // individually under the existing governor limit, never as speculative read-ahead.
-const SCAN_WINDOW_ENTRIES: usize = 16;
-const SCAN_WINDOW_BYTES: usize = 8 * 1024;
+const SCAN_WINDOW_ENTRIES: usize = 32;
+const SCAN_WINDOW_BYTES: usize = 16 * 1024;
 
 type MemTableLayer = Arc<RwLock<BTreeMap<InternalKey, Vec<u8>>>>;
 
@@ -325,6 +325,29 @@ impl MvccMemTable {
         }
     }
 
+    /// An exact inclusive key range can contain at most one snapshot-visible
+    /// mutation per memtable. Seek directly to that sequence rather than pinning
+    /// every layer and walking older versions. The database state lock is held
+    /// by the caller; reserve before cloning and retain tombstones for SST merge.
+    pub(crate) fn point_cursor(
+        &self,
+        user_key: &[u8],
+        snapshot: SequenceNumber,
+        budget: Option<&Arc<Budget>>,
+    ) -> Result<Option<Box<dyn EntryCursor>>> {
+        self.lookup(user_key, snapshot, |key, value| {
+            let lease = reserve(budget, scan_entry_charge(key, value))?;
+            Ok(Box::new(PointEntryCursor {
+                entry: Some(TableEntry {
+                    internal_key: key.clone(),
+                    value: value.to_vec(),
+                }),
+                _lease: lease,
+            }) as Box<dyn EntryCursor>)
+        })?
+        .transpose()
+    }
+
     /// Creates one lazy, seek-based cursor for each mutable/immutable layer.
     /// Each cursor retains a small bounded window; the merge owns its ordering bookmark.
     pub(crate) fn entry_cursors(
@@ -542,14 +565,23 @@ impl MemTableEntryCursor {
         let mut count = 1;
         let mut candidates = [None; SCAN_WINDOW_ENTRIES - 1];
         if bookmark.is_some() && self.read_ahead {
-            while count < SCAN_WINDOW_ENTRIES {
+            // Bounded ranges frequently stop after a few rows. Keep their
+            // original smaller window; full scans amortize seeks over 32 rows.
+            let (lower, upper) = self.bounds.range.user_bounds();
+            let full_scan = matches!((lower, upper), (Bound::Unbounded, Bound::Unbounded));
+            let (window_entries, window_bytes) = if full_scan {
+                (SCAN_WINDOW_ENTRIES, SCAN_WINDOW_BYTES)
+            } else {
+                (SCAN_WINDOW_ENTRIES / 2, SCAN_WINDOW_BYTES / 2)
+            };
+            while count < window_entries {
                 let Some((key, value)) = next_scan_entry(&mut range, self.reverse)
                     .filter(|(key, _)| self.bounds.range.contains(key.user_key()))
                 else {
                     break;
                 };
                 let projected = charge.saturating_add(scan_entry_charge(key, value));
-                if projected > SCAN_WINDOW_BYTES {
+                if projected > window_bytes {
                     break;
                 }
                 candidates[count - 1] = Some((key, value));
@@ -623,6 +655,38 @@ fn next_scan_entry<'a>(
 fn scan_entry_charge(key: &InternalKey, value: &[u8]) -> usize {
     entry_charge(key.user_key().len().saturating_mul(5), value.len())
         .saturating_add(std::mem::size_of::<InternalKey>().saturating_mul(3))
+}
+
+// A point-range needs no retained layer, seek bookmark or read-ahead window.
+#[derive(Debug)]
+struct PointEntryCursor {
+    entry: Option<TableEntry>,
+    _lease: Option<Lease>,
+}
+
+impl EntryCursor for PointEntryCursor {
+    fn current(&self) -> Option<&TableEntry> {
+        self.entry.as_ref()
+    }
+
+    fn current_mut(&mut self) -> Option<&mut TableEntry> {
+        self.entry.as_mut()
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        self.take_owned_and_advance().map(drop)
+    }
+
+    fn supports_owned_advance(&self) -> bool {
+        true
+    }
+
+    fn take_owned_and_advance(&mut self) -> Result<TableEntry> {
+        self.entry.take().ok_or_else(|| Error::InternalInvariant {
+            invariant: "I-POINT-CURSOR-ADVANCE",
+            reason: "attempt to advance an exhausted point cursor".to_owned(),
+        })
+    }
 }
 
 impl EntryCursor for MemTableEntryCursor {

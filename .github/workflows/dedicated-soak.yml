@@ -96,7 +96,7 @@ jobs:
           PY
           python scripts/benchmark_soak.py \
             --rows "$ROWS" --value-bytes 131072 --seconds "$SECONDS_REQUESTED" \
-            --data-root "$DATA_ROOT" --setup-grace-seconds 14400 --durability sync \
+            --data-root "$DATA_ROOT" --setup-grace-seconds 14400 --durability sync --require-cold-cache \
             --max-rss-mb "$MAX_RSS_MB" --max-p95-batch-ms "$MAX_P95_BATCH_MS" \
             --max-p99-batch-ms "$MAX_P99_BATCH_MS" --max-sst-write-amp "$MAX_SST_WRITE_AMP" \
             --max-merge-read-amp "$MAX_MERGE_READ_AMP" --max-live-space-amp "$MAX_LIVE_SPACE_AMP" \

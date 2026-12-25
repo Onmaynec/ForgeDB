@@ -17,6 +17,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from benchmark_cache import evict_sst_pages
+from benchmark_process import run_monitored
+
 ROOT = Path(__file__).resolve().parents[1]
 METRIC_PATTERN = re.compile(r"([a-zA-Z][a-zA-Z0-9_]*)=([0-9]+(?:\.[0-9]+)?)")
 
@@ -199,6 +202,7 @@ def main() -> int:
     parser.add_argument("--data-root", type=Path, default=Path(tempfile.gettempdir()))
     parser.add_argument("--setup-grace-seconds", type=int, default=600)
     parser.add_argument("--durability", choices=("sync", "no-sync"), default="no-sync")
+    parser.add_argument("--require-cold-cache", action="store_true", help="Linux: verify all private SST pages nonresident before each live-key probe")
     parser.add_argument("--max-rss-mb", type=float, default=0.0)
     parser.add_argument("--max-p95-batch-ms", type=float, default=0.0)
     parser.add_argument("--max-p99-batch-ms", type=float, default=0.0)
@@ -215,6 +219,8 @@ def main() -> int:
         parser.error("--seconds must be in 1..86400")
     if not 60 <= args.setup_grace_seconds <= 14_400:
         parser.error("--setup-grace-seconds must be in 60..14400")
+    if args.require_cold_cache and platform.system() != "Linux":
+        parser.error("--require-cold-cache needs Linux mincore")
     data_root = args.data_root.resolve()
     if not data_root.is_dir():
         parser.error("--data-root must be an existing directory")
@@ -250,44 +256,45 @@ def main() -> int:
     if not executable.is_file():
         raise FileNotFoundError(f"churn benchmark executable was not produced: {executable}")
 
-    command = [
-        str(executable), str(args.rows), str(args.value_bytes), str(args.seconds),
-        str(data_root), args.durability,
-    ]
-    started = time.monotonic()
-    process = subprocess.Popen(
-        command,
-        cwd=ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    peak_rss = peak_rss_bytes(process.pid) or 0
-    deadline = started + args.seconds + args.setup_grace_seconds
-    while process.poll() is None:
-        observed = peak_rss_bytes(process.pid)
-        if observed is not None:
-            peak_rss = max(peak_rss, observed)
-        if time.monotonic() > deadline:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-            output = process.communicate()[0] if process.stdout else ""
-            raise TimeoutError(
-                f"churn benchmark exceeded {args.seconds + args.setup_grace_seconds}s; output: {output[-4000:]}"
-            )
-        time.sleep(0.05)
-    output = process.communicate()[0] if process.stdout else ""
-    elapsed = time.monotonic() - started
-    if process.returncode != 0:
-        raise subprocess.CalledProcessError(process.returncode, command, output=output)
+    cold_receipts = []
+    peak_rss = None
+    with tempfile.TemporaryDirectory(prefix="forgedb-soak-", dir=data_root) as private:
+        command = [
+            str(executable), str(args.rows), str(args.value_bytes), str(args.seconds),
+            private, args.durability, "verified-cold" if args.require_cold_cache else "monitored",
+        ]
+
+        def marker(line, child):
+            nonlocal peak_rss
+            if line.startswith("COLD_READY="):
+                if not args.require_cold_cache or len(cold_receipts) >= 3:
+                    raise RuntimeError("unexpected cold-cache marker")
+                cold_receipts.append(evict_sst_pages(Path(line.split("=", 1)[1]), Path(private)))
+            elif line == "RSS_READY":
+                if peak_rss is not None:
+                    raise RuntimeError("duplicate RSS marker")
+                peak_rss = peak_rss_bytes(child.pid)
+                if peak_rss is None or peak_rss <= 0:
+                    raise RuntimeError("peak RSS unavailable at workload boundary")
+            else:
+                return
+            child.stdin.write("go\n")
+            child.stdin.flush()
+
+        started = time.monotonic()
+        output, _ = run_monitored(command, ROOT, args.seconds + args.setup_grace_seconds,
+                                  peak_rss_bytes, marker)
+        elapsed = time.monotonic() - started
+    if not peak_rss:
+        raise RuntimeError("missing RSS handshake")
+    if args.require_cold_cache and len(cold_receipts) != 3:
+        raise RuntimeError("missing verified cold live-key probes")
 
     metrics = parse_metrics(output)
+    if metrics.get("churn_elapsed_ms", 0) < args.seconds * 1000 or not metrics.get("batch_samples"):
+        raise RuntimeError("incomplete sustained workload")
+    if args.require_cold_cache and metrics.get("cold_probes") != len(cold_receipts):
+        raise RuntimeError("cold probe count mismatch")
 
     gates = {
         "max_rss_mb": args.max_rss_mb,
@@ -314,7 +321,7 @@ def main() -> int:
             violations.append(f"{gate}: {value:.4f} exceeds {limit:.4f}")
 
     report: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "commit": command_output(["git", "rev-parse", "HEAD"]),
         "working_tree": command_output(["git", "status", "--porcelain", "--untracked-files=no"]),
@@ -322,7 +329,8 @@ def main() -> int:
             "rows": args.rows,
             "value_bytes": args.value_bytes,
             "initial_value_bytes": args.rows * args.value_bytes,
-            "cache_state": "uncontrolled OS cache; fresh database; engine reopen only",
+            "cache_state": ("verified nonresident private SST file pages at each probe" if args.require_cold_cache else "uncontrolled OS cache; engine reopen only"),
+            "cold_cache_receipts": cold_receipts,
             "requested_seconds": args.seconds,
             "data_root": str(data_root),
             "durability": args.durability,
@@ -359,7 +367,9 @@ def main() -> int:
             "Amplification values are workload-specific measurements, not universal SLAs.",
             "Peak RSS is measured by /proc high-water RSS on Linux and sampled PSAPI peak working set on Windows.",
             "Compare reports only when workload and host conditions are recorded and sufficiently similar.",
-            "Engine-cold latency is the first read after reopen, not an OS-cold cache measurement.",
+            "Cold probes are live-key reads after independent reopen; verified mode checks SST file pages, not hardware/controller caches.",
+            "Batch P95/P99 are conservative histogram upper bounds over the complete sustained interval, including periodic flushes.",
+            "SST write and merge read amplification use churn-only counter deltas, including final flush; lifetime counters and absolute live space are also reported.",
             "Total physical memory may differ from a container's memory limit.",
         ],
     }

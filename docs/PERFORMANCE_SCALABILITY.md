@@ -109,22 +109,21 @@ CI сравнивает median per-run P95/P99, RSS и iterator peak с v1.5.0;
 проверяет mutations, делает deep verify и reopen. Engine-cold последующее
 чтение в новом handle не является cold OS storage.
 
-Для длительных dedicated-host прогонов с 1/10/100 GiB исходных values
-при 1 KiB value (нужен запас диска для WAL, уровней и compaction outputs):
+For v1.12.0 dedicated-host runs, use the [Dedicated release soak](../.github/workflows/dedicated-soak.yml) workflow or the following equivalent command for each row count. The logical value payload is exactly 1, 10 or 100 GiB; the database's physical footprint will differ. Use a private scratch filesystem with at least four times the dataset size free (this is a preflight check, not a reservation).
 
 ```sh
-cargo build --locked --release -p forgedb --example churn_bench
-target/release/examples/churn_bench 1048576 1024 43200 /path/to/benchmark-volume
-target/release/examples/churn_bench 10485760 1024 43200 /path/to/benchmark-volume
-target/release/examples/churn_bench 104857600 1024 86400 /path/to/benchmark-volume
+# ROWS: 8192 / 81920 / 819200; DURATION: 43200 / 86400.
+# Set all six limits to approved positive workload-specific values first.
+python scripts/benchmark_soak.py --rows "$ROWS" --value-bytes 131072 \
+  --seconds "$DURATION" --data-root "$SCRATCH" --setup-grace-seconds 14400 \
+  --durability sync --require-cold-cache \
+  --max-rss-mb "$MAX_RSS_MB" --max-p95-batch-ms "$MAX_P95_BATCH_MS" \
+  --max-p99-batch-ms "$MAX_P99_BATCH_MS" --max-sst-write-amp "$MAX_SST_WRITE_AMP" \
+  --max-merge-read-amp "$MAX_MERGE_READ_AMP" --max-live-space-amp "$MAX_LIVE_SPACE_AMP" \
+  --output "target/soak-$ROWS.json"
 ```
 
-Запуски создают отдельный уникальный каталог, никогда не открывают
-существующую базу. При успехе удаляют только свой тестовый каталог.
-Duration относится к churn фазе, не к initial load/verify. P95/P99 churn
-по последним 4096 batch iterations. Это команды для дальнейшей приёмки,
-не результаты состоявшихся длительных прогонов.
-
+The measured duration is the churn phase (including periodic flushes). A fixed-size logarithmic histogram covers **all** batches and reports conservative nearest-rank upper bounds; initial loading and final deep verification are not timed as individual batches. Churn-only amplification excludes the initial load and includes final flush; lifetime counters remain in the report. Three separate post-churn live-key reads are made after fresh opens. On Linux, before each read the child pauses, the parent evicts only its own SST file pages with `posix_fadvise`, and `mincore` must confirm zero remaining resident pages; disk/controller caches are not controlled. Failure to verify cache state, incomplete duration, an invalid read or exceeded gate fails the run. No global cache drops; tmpfs is not a suitable cold-storage filesystem. The commands describe acceptance profiles, not completed long runs.
 
 ## Зафиксированный локальный результат
 
@@ -188,7 +187,7 @@ default branch. Until this workflow is intentionally promoted from
 `develop` to `main`, use the local command above; this work does not update
 `main`.
 
-A report is a measurement artifact, not a release gate. Compare trials only
+A report is a measurement artifact unless the caller supplies an approved paired `--gate-ratio`. The latter requires at least three paired trials and also checks governor and RSS metrics; missing values fail closed. For identical candidate and baseline harnesses, Linux `--verified-cold --mode sst_scan --mode sst_reverse --data-root /path/to/scratch` measures first scans after verified private SST eviction and a second warm pass. Full-scan p95/p99 fields each describe the single first pass, not population tail estimates. Compare trials only
 under equivalent workload and host conditions; do not infer cross-platform
 performance from shared hosted-runner timings alone.
 
@@ -225,3 +224,5 @@ GitHub only exposes `workflow_dispatch` after the workflow file is present on
 the repository's default branch. Until this workflow is intentionally
 promoted from `develop` to `main`, use the local command above; this work does
 not update `main`.
+
+See [v1.12.0 performance evidence](releases/V1.12.0-PERFORMANCE-VALIDATION.md) for verified measurements and outstanding release gates.

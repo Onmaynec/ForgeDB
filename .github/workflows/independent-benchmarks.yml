@@ -72,7 +72,16 @@ jobs:
             --baseline-root "$baseline" \
             --output target/independent-tail-benchmarks.json \
             --baseline-output target/independent-tail-baseline.json
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            python scripts/benchmark_independent.py \
+              --rows "$BENCH_ROWS" --queries "$BENCH_QUERIES" --trials "$BENCH_TRIALS" \
+              --mode sst_scan --mode sst_reverse --verified-cold \
+              --baseline-root "$baseline" \
+              --output target/independent-cold-benchmarks.json \
+              --baseline-output target/independent-cold-baseline.json
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
         with:
           name: forgedb-independent-benchmark-${{ runner.os }}-${{ inputs.rows || matrix.rows }}
           path: |
@@ -80,5 +89,6 @@ jobs:
             target/independent-baseline.json
             target/independent-tail-benchmarks.json
             target/independent-tail-baseline.json
+            target/independent-cold-*.json
           if-no-files-found: error
           retention-days: 30

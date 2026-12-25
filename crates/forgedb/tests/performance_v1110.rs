@@ -312,3 +312,45 @@ fn pinned_streaming_scans_match_model_across_flush_and_compaction() -> Result<()
     drop(before);
     db.close()
 }
+
+#[test]
+fn exact_point_scan_pins_snapshot_and_tombstone_across_flush() -> Result<()> {
+    let dir = Dir::new()?;
+    let db = Database::open(&dir.0, options())?.with_write_pipeline(Default::default())?;
+    db.put(b"a", b"old", WriteOptions::sync())?;
+    let historical = db.snapshot()?;
+    db.flush()?;
+    for index in 0..18u8 {
+        db.put([b'b', index], vec![index; 1000], WriteOptions::sync())?;
+        if index == 9 {
+            db.put(b"a", b"new", WriteOptions::sync())?;
+        }
+    }
+    let key = b"a".to_vec();
+    let latest = db.scan(key.clone()..=key.clone(), ReadOptions::default())?;
+    let old = db.scan_reverse(
+        key.clone()..=key.clone(),
+        ReadOptions::from_snapshot(&historical),
+    )?;
+    db.delete(b"a", WriteOptions::sync())?;
+    let absent = db.scan_reverse(key.clone()..=key.clone(), ReadOptions::default())?;
+    db.flush()?;
+    db.compact_range(None, None)?;
+    db.cleanup_obsolete_sstables()?;
+    assert_eq!(
+        latest.collect::<Result<Vec<_>>>()?,
+        vec![(key.clone(), b"new".to_vec())]
+    );
+    assert_eq!(
+        old.collect::<Result<Vec<_>>>()?,
+        vec![(key.clone(), b"old".to_vec())]
+    );
+    assert!(absent.collect::<Result<Vec<_>>>()?.is_empty());
+    assert!(
+        db.scan(key.clone()..=key, ReadOptions::default())?
+            .collect::<Result<Vec<_>>>()?
+            .is_empty()
+    );
+    drop(historical);
+    db.close()
+}
