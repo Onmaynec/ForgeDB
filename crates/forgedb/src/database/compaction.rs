@@ -56,7 +56,7 @@ impl StorageEngine {
         }
 
         let limits = self.options.limits()?;
-        let (plan, oldest_snapshot) = {
+        let (plan, oldest_snapshot, ranges) = {
             let mut state = self.lock_state()?;
             ensure_writer_healthy(&state)?;
             if state.flush_in_progress {
@@ -90,13 +90,17 @@ impl StorageEngine {
                 });
             }
             state.flush_in_progress = true;
-            (plan, oldest_snapshot)
+            (
+                plan,
+                oldest_snapshot,
+                state.ranges.as_ref().map(|r| Arc::clone(&r.version)),
+            )
         };
 
         let result = if plan.relocate {
             self.relocate_compaction(&plan, &limits, control)
         } else {
-            self.execute_compaction(&plan, oldest_snapshot, &limits, control)
+            self.execute_compaction(&plan, oldest_snapshot, ranges.as_deref(), &limits, control)
         };
         if result.is_err() {
             self.clear_flush_flag()?;
@@ -246,6 +250,7 @@ impl StorageEngine {
         &self,
         plan: &CompactionPlan,
         oldest_snapshot: Option<u64>,
+        ranges: Option<&native_ranges::RangeVersion>,
         limits: &Limits,
         control: Option<&Control>,
     ) -> Result<()> {
@@ -280,6 +285,7 @@ impl StorageEngine {
             &mut cursors,
             oldest_snapshot,
             plan.bottommost,
+            ranges,
             self.options.target_sst_size,
             self.options.max_compaction_bytes,
             control,
@@ -466,6 +472,62 @@ impl StorageEngine {
             });
         state.version = Arc::new(next_version);
         state.flush_in_progress = false;
+        Ok(())
+    }
+
+    pub(super) fn compact_native_bottom(&self) -> Result<()> {
+        let limits = self.options.limits()?;
+        let (level, candidates, ranges) = {
+            let state = self.lock_state()?;
+            if self.snapshots.oldest_active_horizon()?.is_some() {
+                return Ok(());
+            }
+            let Some(ranges) = &state.ranges else {
+                return Ok(());
+            };
+            let level = state.version.level_count() - 1;
+            let ranges = Arc::clone(&ranges.version);
+            let candidates = state.version.level_files(level)?.to_vec();
+            (level, candidates, ranges)
+        };
+        for table in candidates {
+            let meta = table.metadata();
+            if meta.file_size > self.options.max_compaction_bytes
+                || !ranges.block.entries().iter().any(|entry| {
+                    entry.sequence() >= meta.smallest_sequence
+                        && entry.start() <= meta.largest_user_key.as_slice()
+                        && entry.end() > meta.smallest_user_key.as_slice()
+                })
+            {
+                continue;
+            }
+            {
+                let mut state = self.lock_state()?;
+                ensure_writer_healthy(&state)?;
+                if state.flush_in_progress || state.pending_flush.is_some() {
+                    return Err(Error::Busy {
+                        reason: "maintenance in progress during range compaction".into(),
+                    });
+                }
+                // A snapshot opened since the first check is at the current
+                // (post-range-deletion) horizon; capture it nonetheless.
+                state.flush_in_progress = true;
+            }
+            let plan = CompactionPlan {
+                target_level: level,
+                inputs: vec![(level, table)],
+                bottommost: true,
+                relocate: false,
+                superseded: Vec::new(),
+            };
+            // Same-level rewrite: only versions masked by the captured interval
+            // plane are removed. A new snapshot is at the current horizon.
+            let result = self.execute_compaction(&plan, None, Some(&ranges), &limits, None);
+            if result.is_err() {
+                self.clear_flush_flag()?;
+            }
+            result?;
+        }
         Ok(())
     }
 
@@ -852,10 +914,12 @@ impl Retention {
 /// One heap entry per source, one decoded block per SST, one output chunk.
 /// A retained user-key group is never split between SSTables. Chunk emission
 /// reserves and builds one output at a time; only output metadata survives.
+#[allow(clippy::too_many_arguments)]
 fn merge_chunks(
     cursors: &mut [SstEntryCursor],
     oldest_snapshot: Option<u64>,
     bottommost: bool,
+    ranges: Option<&native_ranges::RangeVersion>,
     target: u64,
     budget: u64,
     control: Option<&Control>,
@@ -879,6 +943,7 @@ fn merge_chunks(
         oldest: oldest_snapshot,
     };
 
+    let horizon = SequenceNumber::new(oldest_snapshot.unwrap_or(u64::MAX)).ok();
     while let Some(Reverse((key, source))) = heap.pop() {
         check_cancel(control)?;
         if previous.as_ref().is_some_and(|old| old >= &key) {
@@ -899,7 +964,13 @@ fn merge_chunks(
             retention = Retention::new(&key, oldest_snapshot, bottommost);
         }
         let cursor = &mut cursors[source];
-        if retention.keep(&key) {
+        if retention.keep(&key)
+            && !horizon.is_some_and(|snapshot| {
+                ranges.is_some_and(|ranges| {
+                    ranges.hides_point(key.user_key(), key.sequence(), snapshot)
+                })
+            })
+        {
             let entry = cursor.current().ok_or(Error::InternalInvariant {
                 invariant: "I-COMPACTION-CURSOR",
                 reason: "heap source exhausted".into(),

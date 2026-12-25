@@ -209,6 +209,7 @@ pub struct DbIterator {
     version_lease: Option<Arc<VersionSet>>,
     lock_lease: Option<Arc<ManagedLock>>,
     memory_lease: Option<Lease>,
+    range_version: Option<Arc<crate::database::native_ranges::RangeVersion>>,
 }
 
 impl DbIterator {
@@ -270,6 +271,7 @@ impl DbIterator {
             version_lease: None,
             lock_lease: None,
             memory_lease: None,
+            range_version: None,
         };
         if !direct {
             for source_index in 0..iterator.sources.len() {
@@ -293,6 +295,7 @@ impl DbIterator {
             version_lease: None,
             lock_lease: None,
             memory_lease: None,
+            range_version: None,
         }
     }
 
@@ -313,6 +316,27 @@ impl DbIterator {
         self
     }
 
+    pub(crate) fn with_range_version(
+        mut self,
+        ranges: Option<Arc<crate::database::native_ranges::RangeVersion>>,
+    ) -> Self {
+        if self.has_current() {
+            self.range_version = ranges;
+        }
+        self
+    }
+
+    fn hidden_by_range(
+        &self,
+        key: &[u8],
+        sequence: SequenceNumber,
+        snapshot: SequenceNumber,
+    ) -> bool {
+        self.range_version
+            .as_ref()
+            .is_some_and(|ranges| ranges.hides_point(key, sequence, snapshot))
+    }
+
     fn has_current(&self) -> bool {
         if self.direct {
             self.sources
@@ -329,6 +353,7 @@ impl DbIterator {
         self.version_lease.take();
         self.lock_lease.take();
         self.memory_lease.take();
+        self.range_version.take();
     }
 
     fn queue_current(&mut self, source_index: usize) -> Result<()> {
@@ -492,8 +517,11 @@ impl DbIterator {
                 return Ok(None);
             }
             let first = self.take_direct()?;
-            let mut visible = (first.internal_key.sequence() <= snapshot)
-                .then_some((first.internal_key.value_type(), first.value));
+            let mut visible = (first.internal_key.sequence() <= snapshot).then_some((
+                first.internal_key.value_type(),
+                first.internal_key.sequence(),
+                first.value,
+            ));
             let key = first.internal_key.into_user_key();
             while self
                 .sources
@@ -506,10 +534,17 @@ impl DbIterator {
                 // forward and last in reverse scans (including type ordering).
                 if entry.internal_key.sequence() <= snapshot && (visible.is_none() || self.reverse)
                 {
-                    visible = Some((entry.internal_key.value_type(), entry.value));
+                    visible = Some((
+                        entry.internal_key.value_type(),
+                        entry.internal_key.sequence(),
+                        entry.value,
+                    ));
                 }
             }
-            if let Some((ValueType::Value, value)) = visible {
+            if let Some((ValueType::Value, sequence, value)) = visible {
+                if self.hidden_by_range(&key, sequence, snapshot) {
+                    continue;
+                }
                 self.emitted = self.emitted.checked_add(1).ok_or(Error::ResourceLimit {
                     resource: "scan_result_count",
                     limit: u64::MAX,
@@ -583,6 +618,13 @@ impl DbIterator {
             let Some(entry) = visible else {
                 continue;
             };
+            if self.hidden_by_range(
+                entry.internal_key.user_key(),
+                entry.internal_key.sequence(),
+                snapshot,
+            ) {
+                continue;
+            }
             match entry.internal_key.value_type() {
                 ValueType::Deletion => continue,
                 ValueType::Value => {

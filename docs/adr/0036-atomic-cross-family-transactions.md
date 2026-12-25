@@ -1,6 +1,10 @@
 # ADR 0036 — Atomic transactions across Column Families
 
-**Status:** Proposed for v1.12.0; implementation is not included.
+**Status:** Initial design implemented with modifications in the v1.12.0 draft.
+See the [production protocol and compatibility policy](../releases/V1.12.0-STORAGE-INTEGRATION.md).
+The sections below preserve the original design rationale; the linked implementation
+record is authoritative for separate staged WALs, temporary IDENTITY fences,
+bounded outcome receipts and the snapshot-validated batch API.
 **Related:** [issue #85](https://github.com/Onmaynec/ForgeDB/issues/85), [ADR 0030](0030-coordinated-families-predicates.md).
 
 ## Context

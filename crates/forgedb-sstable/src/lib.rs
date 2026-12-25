@@ -671,6 +671,20 @@ impl TableReader {
         cache: &BlockCache,
         fill_cache: bool,
     ) -> Result<PinnedLookup> {
+        self.pin_at_after(user_key, snapshot, None, cache, fill_cache)
+    }
+
+    /// The newest covering native range deletion, if present, acts as a
+    /// tombstone for any point at or below its sequence.
+    #[doc(hidden)]
+    pub fn pin_at_after(
+        &self,
+        user_key: &[u8],
+        snapshot: Option<SequenceNumber>,
+        floor: Option<SequenceNumber>,
+        cache: &BlockCache,
+        fill_cache: bool,
+    ) -> Result<PinnedLookup> {
         self.limits.validate_key(user_key)?;
         let Some(snapshot) = snapshot else {
             return Ok(PinnedLookup::Missing);
@@ -686,6 +700,11 @@ impl TableReader {
                     Ordering::Less => continue,
                     Ordering::Greater => return Ok(PinnedLookup::Missing),
                     Ordering::Equal if entry.internal_key.sequence() > snapshot => continue,
+                    Ordering::Equal
+                        if floor.is_some_and(|floor| entry.internal_key.sequence() <= floor) =>
+                    {
+                        return Ok(PinnedLookup::Tombstone);
+                    }
                     Ordering::Equal => {
                         return match entry.internal_key.value_type() {
                             ValueType::Deletion => Ok(PinnedLookup::Tombstone),

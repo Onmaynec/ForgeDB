@@ -71,6 +71,20 @@ impl StreamingDatabase {
         })
     }
 
+    /// Internal catalog open, which must finish recovery before being exposed.
+    pub(crate) fn open_for_catalog(
+        path: impl AsRef<Path>,
+        options: Options,
+        filesystem: crate::managed_fs::ManagedFs,
+    ) -> Result<Self> {
+        StorageEngine::open_with_catalog_mode(path, options, filesystem, true).map(|inner| Self {
+            inner: Arc::new(inner),
+            write_gate: Arc::new(Mutex::new(())),
+            background: None,
+            group_commit: None,
+        })
+    }
+
     /// Фоновый режим с общим ResourceGovernor.
     pub fn open_background_with_resources(
         path: impl AsRef<Path>,
@@ -312,6 +326,21 @@ impl StreamingDatabase {
         let (_lease, snapshot, version) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
+            if state.ranges.is_some() {
+                let snapshot = self.inner.snapshots.register(
+                    self.identity(),
+                    self.inner.handle_id,
+                    snapshot,
+                )?;
+                drop(state);
+                let mut options = options;
+                options.snapshot = Some(snapshot);
+                return Ok(self
+                    .inner
+                    .get_with_options(key, options)?
+                    .as_deref()
+                    .map(visit));
+            }
             let mut value = state
                 .mutable
                 .with_get_at(key, snapshot, |value| value.map(<[u8]>::to_vec))?;
@@ -402,6 +431,31 @@ impl StreamingDatabase {
         let (_lease, snapshot, version) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
+            if state.ranges.is_some() {
+                let snapshot = self.inner.snapshots.register(
+                    self.identity(),
+                    self.inner.handle_id,
+                    snapshot,
+                )?;
+                drop(state);
+                let mut options = options;
+                options.snapshot = Some(snapshot);
+                for group in order.chunk_by(|a, b| keys[*a].as_ref() == keys[*b].as_ref()) {
+                    if let Some(value) = self
+                        .inner
+                        .get_with_options(keys[group[0]].as_ref(), options.clone())?
+                    {
+                        fill_multi_get(
+                            &mut results,
+                            group,
+                            std::borrow::Cow::Owned(value),
+                            &mut used,
+                            budget,
+                        )?;
+                    }
+                }
+                return Ok(results);
+            }
             let mutable = state.mutable.read_view()?;
             let pending = state
                 .pending_flush
@@ -665,7 +719,7 @@ impl StreamingDatabase {
         self.inner.ensure_open()?;
         let owned_range = OwnedRange::from_range(&range)?;
         let limits = self.inner.options.limits()?;
-        let (lock_lease, snapshot, version, mut sources, memory_lease) = {
+        let (lock_lease, snapshot, version, mut sources, memory_lease, ranges) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
             let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = Vec::new();
@@ -720,6 +774,10 @@ impl StreamingDatabase {
                 Arc::clone(&state.version),
                 sources,
                 memory_lease,
+                state
+                    .ranges
+                    .as_ref()
+                    .map(|ranges| Arc::clone(&ranges.version)),
             )
         };
         if snapshot.is_none() || read_options.limit == Some(0) {
@@ -729,7 +787,13 @@ impl StreamingDatabase {
         let mut priority = sources.len();
         let (lower, upper) = owned_range.pruning_bounds();
         for table in version.files_for_scan(lower, upper) {
-            if !owned_range.overlaps(table.metadata()) {
+            if !owned_range.overlaps(table.metadata())
+                || snapshot.is_some_and(|snapshot| {
+                    ranges
+                        .as_ref()
+                        .is_some_and(|ranges| ranges.covers_table(table.metadata(), snapshot))
+                })
+            {
                 continue;
             }
             let cursor = crate::sst_entry_cursor::SstEntryCursor::open_pooled_direction(
@@ -756,7 +820,8 @@ impl StreamingDatabase {
         Ok(
             DbIterator::new_direction(sources, snapshot, owned_range, read_options.limit, reverse)?
                 .with_leases(version, lock_lease)
-                .with_memory_lease(memory_lease),
+                .with_memory_lease(memory_lease)
+                .with_range_version(ranges),
         )
     }
 
@@ -941,6 +1006,14 @@ impl StreamingDatabase {
                 let name = file.name();
                 copy.copy_file(&db.path().join(&name), &destination.join(&name))?;
             }
+            if let Some(ranges) = &state.ranges {
+                let name = ranges.sst_name();
+                copy.copy_file(&db.path().join(&name), &destination.join(&name))?;
+                let name = ranges.wal_name();
+                if native_ranges::wal_exists(db.path(), &name)? {
+                    copy.copy_file(&db.path().join(&name), &destination.join(&name))?;
+                }
+            }
             copy.filesystem.sync_directory(destination)?;
             copy.report.families.push(crate::CheckpointFamily {
                 id: *id,
@@ -976,11 +1049,24 @@ impl StreamingDatabase {
             ));
         }
         let state = self.inner.lock_state()?;
+        if state.ranges.is_some() {
+            return Err(Error::invalid_argument(
+                "source",
+                "incremental V1 backup does not support native ranges; use a physical checkpoint or logical archive",
+            ));
+        }
         Self::checkpoint_files(&state)
     }
 
     pub(crate) fn attach_pitr(&self, binding: crate::incremental::pitr::Binding) -> Result<()> {
-        self.inner.lock_state()?.pitr = Some(binding);
+        let mut state = self.inner.lock_state()?;
+        if state.ranges.is_some() {
+            return Err(Error::invalid_argument(
+                "pitr",
+                "PITR V2 does not support native ranges",
+            ));
+        }
+        state.pitr = Some(binding);
         Ok(())
     }
 
@@ -1188,6 +1274,38 @@ impl StreamingDatabase {
                 }
                 return self
                     .retry_after_memtable_full(|| self.inner.write_ref(&batch, write_options));
+            }
+            if let Some(ranges) = &state.ranges {
+                for entry in ranges
+                    .version
+                    .block
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.sequence().get() > threshold)
+                {
+                    if predicates.iter().any(|predicate| {
+                        use std::ops::Bound;
+                        let (lower, upper) = predicate.user_bounds();
+                        (match lower {
+                            Bound::Included(key) | Bound::Excluded(key) => key < entry.end(),
+                            Bound::Unbounded => true,
+                        }) && (match upper {
+                            Bound::Included(key) => key >= entry.start(),
+                            Bound::Excluded(key) => key > entry.start(),
+                            Bound::Unbounded => true,
+                        })
+                    }) {
+                        return Err(Error::Conflict { keys: Vec::new() });
+                    }
+                    let covered = keys
+                        .iter()
+                        .filter(|key| entry.covers(key))
+                        .map(|key| key.to_vec())
+                        .collect::<Vec<_>>();
+                    if !covered.is_empty() {
+                        return Err(Error::Conflict { keys: covered });
+                    }
+                }
             }
             // Check raw mutations, including tombstones and absent-key ABA.
             // Active snapshot retention keeps mutations newer than its horizon.

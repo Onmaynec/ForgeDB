@@ -285,6 +285,16 @@ impl VersionSet {
         snapshot: Option<SequenceNumber>,
         fill_cache: bool,
     ) -> Result<PinnedLookup> {
+        self.pin_at_after(user_key, snapshot, None, fill_cache)
+    }
+
+    pub(crate) fn pin_at_after(
+        &self,
+        user_key: &[u8],
+        snapshot: Option<SequenceNumber>,
+        floor: Option<SequenceNumber>,
+        fill_cache: bool,
+    ) -> Result<PinnedLookup> {
         let Some(level_zero) = self.levels.first() else {
             return Err(Error::InternalInvariant {
                 invariant: "I-VERSIONSET-L0-PRESENT",
@@ -295,9 +305,16 @@ impl VersionSet {
             if !table.metadata.may_contain_user_key(user_key) {
                 continue;
             }
-            let lookup = table
-                .reader
-                .pin_at(user_key, snapshot, &self.block_cache, fill_cache)?;
+            if floor.is_some_and(|floor| table.metadata.largest_sequence <= floor) {
+                continue;
+            }
+            let lookup = table.reader.pin_at_after(
+                user_key,
+                snapshot,
+                floor,
+                &self.block_cache,
+                fill_cache,
+            )?;
             if !matches!(lookup, PinnedLookup::Missing) {
                 return Ok(lookup);
             }
@@ -312,9 +329,16 @@ impl VersionSet {
             else {
                 continue;
             };
-            let lookup = table
-                .reader
-                .pin_at(user_key, snapshot, &self.block_cache, fill_cache)?;
+            if floor.is_some_and(|floor| table.metadata.largest_sequence <= floor) {
+                continue;
+            }
+            let lookup = table.reader.pin_at_after(
+                user_key,
+                snapshot,
+                floor,
+                &self.block_cache,
+                fill_cache,
+            )?;
             if !matches!(lookup, PinnedLookup::Missing) {
                 return Ok(lookup);
             }

@@ -176,6 +176,24 @@ impl MvccMemTable {
         Ok(MemLookup::Missing)
     }
 
+    /// Like point lookup but an interval deletion hides older visible points.
+    pub(crate) fn get_at_after(
+        &self,
+        user_key: &[u8],
+        snapshot: SequenceNumber,
+        floor: SequenceNumber,
+    ) -> Result<MemLookup> {
+        Ok(self
+            .lookup(user_key, snapshot, |key, value| {
+                if key.sequence() <= floor || key.value_type() == ValueType::Deletion {
+                    MemLookup::Tombstone
+                } else {
+                    MemLookup::Value(value.to_vec())
+                }
+            })?
+            .unwrap_or(MemLookup::Missing))
+    }
+
     /// Batch lookups hold each layer's read guard for the batch, not each key.
     /// Callers must already hold the database state lock and not run user callbacks.
     pub(crate) fn read_view(&self) -> Result<MemTableReadView<'_>> {

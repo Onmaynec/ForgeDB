@@ -1,11 +1,13 @@
 mod background;
 mod bootstrap;
 mod compaction;
+pub(crate) mod coordinated;
 #[cfg(test)]
 mod fault_tests;
 mod flush;
 mod group_commit;
 mod maintenance;
+pub(crate) mod native_ranges;
 mod sorted_import;
 mod streaming;
 mod write_path;
@@ -43,7 +45,8 @@ use crate::obsolete::{CleanupReport, GcPlan, RetiredSstable};
 use crate::resources::{Lease, ResourceGovernor, reserve};
 use crate::retirement_journal::{fingerprint, read_journal, write_journal};
 use crate::snapshot::SnapshotRegistry;
-use crate::table_scan::{self, TableSnapshotLookup};
+use crate::table_scan;
+use crate::table_scan::TableSnapshotLookup;
 use crate::verify::{VerifyOptions, VerifyReport, verify_version};
 use crate::version_set::VersionSet;
 use crate::{Durability, Options, ReadOptions, Snapshot, WriteOptions};
@@ -61,6 +64,7 @@ struct PendingFlush {
 #[derive(Debug)]
 struct DatabaseState {
     mutable: MvccMemTable,
+    ranges: Option<native_ranges::RangeState>,
     pending_flush: Option<PendingFlush>,
     flush_in_progress: bool,
     wal: Option<WalWriter<ManagedFile>>,
@@ -123,6 +127,7 @@ pub struct StorageEngine {
     state: Mutex<DatabaseState>,
     snapshots: Arc<SnapshotRegistry>,
     closed: AtomicBool,
+    recovery_required: AtomicBool,
 }
 
 impl StorageEngine {
@@ -150,16 +155,28 @@ impl StorageEngine {
         let limits = self.options.limits()?;
         limits.validate_key(key)?;
 
-        let (_lock_lease, snapshot, version) = {
+        let (_lock_lease, snapshot, version, floor) = {
             let mut state = self.lock_state()?;
             let snapshot = self.resolve_read_sequence(&state, &read_options)?;
-            match state.mutable.get_at_exclusive(key, snapshot)? {
+            let floor =
+                snapshot.and_then(|seq| state.ranges.as_ref()?.version.covering_sequence(key, seq));
+            let mutable = if let (Some(snapshot), Some(floor)) = (snapshot, floor) {
+                state.mutable.get_at_after(key, snapshot, floor)?
+            } else {
+                state.mutable.get_at_exclusive(key, snapshot)?
+            };
+            match mutable {
                 MemLookup::Value(value) => return Ok(Some(value)),
                 MemLookup::Tombstone => return Ok(None),
                 MemLookup::Missing => {}
             }
             if let Some(pending) = &state.pending_flush {
-                match pending.memtable.get_at(key, snapshot)? {
+                let found = if let (Some(snapshot), Some(floor)) = (snapshot, floor) {
+                    pending.memtable.get_at_after(key, snapshot, floor)?
+                } else {
+                    pending.memtable.get_at(key, snapshot)?
+                };
+                match found {
                     MemLookup::Value(value) => return Ok(Some(value)),
                     MemLookup::Tombstone => return Ok(None),
                     MemLookup::Missing => {}
@@ -169,19 +186,15 @@ impl StorageEngine {
                 state.read_lock_lease()?,
                 snapshot,
                 Arc::clone(&state.version),
+                floor,
             )
         };
-
-        match version.get_at(
-            key,
-            snapshot,
-            &limits,
-            read_options.verify_checksums,
-            read_options.fill_cache,
-        )? {
-            TableSnapshotLookup::Missing | TableSnapshotLookup::Tombstone => Ok(None),
-            TableSnapshotLookup::Value(value) => Ok(Some(value)),
-        }
+        Ok(
+            match version.pin_at_after(key, snapshot, floor, read_options.fill_cache)? {
+                forgedb_sstable::PinnedLookup::Value(value) => Some(value.as_ref().to_vec()),
+                _ => None,
+            },
+        )
     }
 
     /// Фиксирует latest visible sequence и регистрирует active snapshot.
@@ -202,7 +215,7 @@ impl StorageEngine {
         self.ensure_open()?;
         let owned_range = OwnedRange::from_range(&range)?;
         let limits = self.options.limits()?;
-        let (lock_lease, snapshot, version, mut sources) = {
+        let (lock_lease, snapshot, version, mut sources, ranges) = {
             let state = self.lock_state()?;
             let snapshot = self.resolve_read_sequence(&state, &read_options)?;
             let mut sources = vec![(0_usize, state.mutable.table_entries()?)];
@@ -214,6 +227,7 @@ impl StorageEngine {
                 snapshot,
                 Arc::clone(&state.version),
                 sources,
+                state.ranges.as_ref().map(|r| Arc::clone(&r.version)),
             )
         };
         if snapshot.is_none() {
@@ -222,7 +236,13 @@ impl StorageEngine {
 
         let mut priority = sources.len();
         for table in version.files_in_read_order()? {
-            if !owned_range.overlaps(table.metadata()) {
+            if !owned_range.overlaps(table.metadata())
+                || snapshot.is_some_and(|snapshot| {
+                    ranges
+                        .as_ref()
+                        .is_some_and(|ranges| ranges.covers_table(table.metadata(), snapshot))
+                })
+            {
                 continue;
             }
             let entries = table_scan::read_entries(
@@ -243,7 +263,8 @@ impl StorageEngine {
         }
         Ok(
             DbIterator::new(sources, snapshot, owned_range, read_options.limit)?
-                .with_leases(version, lock_lease),
+                .with_leases(version, lock_lease)
+                .with_range_version(ranges),
         )
     }
 
@@ -366,6 +387,12 @@ impl StorageEngine {
     fn ensure_open(&self) -> Result<()> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::Closed);
+        }
+        if self.recovery_required.load(Ordering::SeqCst) {
+            return Err(Error::Busy {
+                reason: "storage recovery requires reopening the database or ColumnFamilies"
+                    .to_owned(),
+            });
         }
         Ok(())
     }

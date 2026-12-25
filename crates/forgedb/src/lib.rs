@@ -44,6 +44,7 @@ pub use column_families::{
     ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo, FamilyMaintenance,
     FamilyMaintenanceBatchReport, FamilyMaintenanceReport, FamilyResidency,
 };
+pub use database::coordinated::CatalogTransactionOutcome;
 pub use database::{
     BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,
     MaintenanceStats, StreamingDatabase as Database, WritePipelineOptions,

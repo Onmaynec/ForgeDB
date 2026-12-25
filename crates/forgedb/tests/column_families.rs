@@ -224,3 +224,81 @@ fn orphan_directory_from_crash_is_not_reused_or_cleaned() -> Result<()> {
     drop(families);
     cleanup(root)
 }
+
+#[test]
+fn catalog_atomic_batch_preserves_old_snapshot_and_reopens() -> Result<()> {
+    let root = temp_directory("atomic-catalog")?;
+    let group = ColumnFamilies::open(&root, Options::default())?;
+    let a = group.create("a")?;
+    let b = group.create("b")?;
+    group.put(a, b"k", b"before-a", WriteOptions::no_sync())?;
+    group.put(b, b"k", b"before-b", WriteOptions::sync())?;
+    let before = group.snapshot_all()?;
+    let mut ba = WriteBatch::new();
+    ba.put(b"k", b"after-a")?;
+    let mut bb = WriteBatch::new();
+    bb.put(b"k", b"after-b")?;
+    group.write_atomic(vec![(b, bb), (a, ba)])?;
+    assert_eq!(before.get(a, b"k")?, Some(b"before-a".to_vec()));
+    assert_eq!(before.get(b, b"k")?, Some(b"before-b".to_vec()));
+    let after = group.snapshot_all()?;
+    assert_eq!(after.get(a, b"k")?, Some(b"after-a".to_vec()));
+    assert_eq!(after.get(b, b"k")?, Some(b"after-b".to_vec()));
+    drop(before);
+    drop(after);
+    group.close()?;
+    drop(group);
+    let group = ColumnFamilies::open(&root, Options::default())?;
+    assert_eq!(group.get(a, b"k")?, Some(b"after-a".to_vec()));
+    assert_eq!(group.get(b, b"k")?, Some(b"after-b".to_vec()));
+    group.close()?;
+    drop(group);
+    cleanup(root)
+}
+
+#[test]
+fn catalog_snapshot_conflict_and_atomic_concurrent_visibility() -> Result<()> {
+    use std::sync::Arc;
+    let root = temp_directory("atomic-concurrent")?;
+    let group = Arc::new(ColumnFamilies::open(&root, Options::default())?);
+    let a = ColumnFamilyId::DEFAULT;
+    let b = group.create("named")?;
+    let c = group.create("read-only-participant")?;
+    let batches = |value: &[u8]| -> Result<Vec<(ColumnFamilyId, WriteBatch)>> {
+        let mut batch = WriteBatch::new();
+        batch.put(b"key", value)?;
+        Ok(vec![(a, batch.clone()), (b, batch)])
+    };
+    group.write_atomic(batches(b"initial")?)?;
+    let stale = group.snapshot_all()?;
+    group.put(c, b"predicate", b"changed", WriteOptions::sync())?;
+    assert!(matches!(
+        group.write_atomic_if_snapshot(&stale, batches(b"wrong")?),
+        Err(Error::Conflict { .. })
+    ));
+    drop(stale);
+    let snapshot = group.snapshot_all()?;
+    group.write_atomic_if_snapshot(&snapshot, batches(b"checked")?)?;
+    assert_eq!(snapshot.get(a, b"key")?, Some(b"initial".to_vec()));
+    assert_eq!(snapshot.get(b, b"key")?, Some(b"initial".to_vec()));
+    drop(snapshot);
+    std::thread::scope(|scope| -> Result<()> {
+        let writer = Arc::clone(&group);
+        let join = scope.spawn(move || -> Result<()> {
+            for i in 0u8..20 {
+                writer.write_atomic(batches(&[i])?)?;
+            }
+            Ok(())
+        });
+        for _ in 0..50 {
+            let snapshot = group.snapshot_all()?;
+            assert_eq!(snapshot.get(a, b"key")?, snapshot.get(b, b"key")?);
+        }
+        join.join()
+            .map_err(|_| Error::corruption("test", "catalog writer thread panicked"))??;
+        Ok(())
+    })?;
+    group.close()?;
+    drop(group);
+    cleanup(root)
+}
