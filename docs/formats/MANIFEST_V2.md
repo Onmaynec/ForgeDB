@@ -1,40 +1,40 @@
 # MANIFEST V2
 
-## Статус
+## Status
 
-MANIFEST V2 введён в ForgeDB v0.4.0 для authoritative persisted placement SSTables в L1+.
+MANIFEST V2 was introduced in ForgeDB v0.4.0 to persist authoritative SSTable placement in L1 and higher levels.
 
-WAL и SSTable остаются V1. MANIFEST V1 продолжает поддерживаться на чтение.
+At introduction, WAL and SSTable formats remained V1. Current readers also support optional SSTable V2 compression; MANIFEST V1 continues to be supported for reading.
 
 ## Compatibility
 
 | Reader | MANIFEST V1 | MANIFEST V2 |
 |---|---|---|
-| ForgeDB v0.3.x | да | нет, future version rejection |
-| ForgeDB v0.4.x | да | да |
+| ForgeDB v0.3.x | yes | no; future-version rejection |
+| ForgeDB v0.4.x | yes | yes |
 
-Новая read-write база создаёт MANIFEST V2.
+A new read-write database creates MANIFEST V2.
 
-Read-only open существующей V1 базы не изменяет каталог.
+Opening an existing V1 database in read-only mode does not modify its directory.
 
-Read-write open существующей V1 базы выполняет crash-safe rotation в V2:
+Opening an existing V1 database in read-write mode performs a crash-safe rotation to V2:
 
-1. replay и validate V1;
-2. выделить новый unique `manifest_number` из `next_file_number`;
-3. продвинуть `next_file_number`;
-4. записать полный V2 snapshot во временный MANIFEST;
-5. sync MANIFEST;
-6. atomic rename;
-7. sync database directory;
-8. записать и sync `CURRENT.tmp`;
-9. atomic rename в `CURRENT`;
-10. sync database directory.
+1. Replay and validate V1.
+2. Allocate a new unique `manifest_number` from `next_file_number`.
+3. Advance `next_file_number`.
+4. Write a complete V2 snapshot to a temporary MANIFEST.
+5. Synchronize MANIFEST.
+6. Atomically rename the file.
+7. Synchronize the database directory.
+8. Write and synchronize `CURRENT.tmp`.
+9. Atomically rename it to `CURRENT`.
+10. Synchronize the database directory.
 
-До шага 9 V1 остаётся authoritative. После durable CURRENT replacement authoritative становится новый V2 MANIFEST.
+V1 remains authoritative until step 9. After the replacement of `CURRENT` is durable, the new V2 MANIFEST becomes authoritative.
 
 ## Header
 
-Header остаётся 64 bytes и сохраняет layout MANIFEST V1. Изменяется только `format_version`:
+The header remains 64 bytes and retains the MANIFEST V1 layout. Only `format_version` changes:
 
 ```text
 offset  size  field
@@ -50,26 +50,26 @@ offset  size  field
 60      4     CRC32C bytes [0..60)
 ```
 
-Reader v0.4 принимает format versions `1..=2` и отклоняет future version.
+ForgeDB v0.4 readers accept format versions `1..=2` and reject future versions.
 
 ## Frame
 
-Frame header остаётся 32 bytes. V2 использует magic `FMV2`; V1 использует `FMV1`.
+The frame header remains 32 bytes. V2 uses magic `FMV2`; V1 uses `FMV1`.
 
-Frame format version и payload version обязаны совпадать с header version активного MANIFEST.
+The frame format version and payload version MUST match the header version of the active MANIFEST.
 
 ## VersionEdit fields
 
-V1 tags 1–9 сохраняют прежнюю семантику.
+V1 tags 1–9 retain their existing semantics.
 
-V2 добавляет:
+V2 adds:
 
 ```text
 10  ADD_LEVEL_FILE
 11  DELETE_LEVEL_FILE
 ```
 
-Unknown tag является unsupported format, а не silently ignored field.
+An unknown tag is an unsupported format, not a field that may be silently ignored.
 
 ### ADD_LEVEL_FILE
 
@@ -80,45 +80,45 @@ level: u32 little-endian
 legacy_table_meta: bytes
 ```
 
-`level` обязан находиться в `1..=63`.
+`level` MUST be in the range `1..=63`.
 
-`legacy_table_meta` использует тот же bounded TableMeta record, что V1 `ADD_FILE`; его внутреннее legacy level field остаётся `0` для стабильности вложенного layout. Реальный target level задаётся внешним V2 `level`.
+`legacy_table_meta` uses the same bounded TableMeta record as V1 `ADD_FILE`. Its embedded legacy level field remains `0` to preserve the nested layout. The actual target level is specified by the outer V2 `level` field.
 
 ### DELETE_LEVEL_FILE
 
-Payload ровно 12 bytes:
+The payload is exactly 12 bytes:
 
 ```text
 level: u32 little-endian
 file_number: u64 little-endian
 ```
 
-Оба значения должны быть ненулевыми; level — `1..=63`.
+Both values MUST be non-zero; `level` MUST be in the range `1..=63`.
 
 ## State invariants
 
-После каждого complete edit состояние проверяется:
+After every complete edit, the state is validated:
 
-- file number уникален между всеми уровнями;
-- L0 отсортирован по file number;
-- L1+ отсортированы по smallest user key;
-- L1+ key ranges не перекрываются внутри одного уровня;
-- `next_file_number` больше каждого использованного storage file number;
-- comparator совпадает с `forgedb.internal-key.bytewise.v1`;
-- unknown feature flags отклоняются;
-- `last_sequence` не уменьшается.
+- File numbers are unique across all levels.
+- L0 is sorted by file number.
+- L1 and higher levels are sorted by smallest user key.
+- Key ranges in L1 and higher MUST NOT overlap within the same level.
+- `next_file_number` is greater than every storage file number already used.
+- The comparator matches `forgedb.internal-key.bytewise.v1`.
+- Unknown feature flags are rejected.
+- `last_sequence` MUST NOT decrease.
 
 ## Compaction edit
 
-Atomic compaction installation может одновременно содержать:
+An atomic compaction installation may contain all of the following in one edit:
 
-- V1 `DELETE_FILE` для L0 inputs;
-- V2 `DELETE_LEVEL_FILE` для L1+ inputs;
-- V2 `ADD_LEVEL_FILE` для target outputs;
+- V1 `DELETE_FILE` for L0 inputs;
+- V2 `DELETE_LEVEL_FILE` for L1+ inputs;
+- V2 `ADD_LEVEL_FILE` for target outputs;
 - `LAST_SEQUENCE`.
 
-Reader не должен наблюдать частично применённую compaction: frame сначала полностью читается, проверяется CRC/lengths, затем целиком применяется к cloned `ManifestState` и только после validation становится новым state.
+The reader MUST NOT observe a partially applied compaction. The frame is read and validated in full (including CRC and lengths), then applied in full to a cloned `ManifestState`; only after validation does the clone become the new state.
 
 ## Unknown future versions
 
-MANIFEST format > 2, frame version > 2, payload version > 2 или неизвестный required field tag не интерпретируются как V2 и возвращают `UnsupportedFormat`.
+A MANIFEST format version greater than 2, a frame version inconsistent with the file header, a mismatched payload version, or an unknown required field tag is rejected. The reader validates frame magic before the frame version field: an unknown frame magic is corruption, while unsupported version fields or required tags return `UnsupportedFormat`. No unknown frame is applied.

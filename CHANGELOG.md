@@ -4,6 +4,16 @@
 
 До v1.0 публичный API может меняться между minor-версиями. Persisted-форматы всё равно изменяются только через явную новую версию, ADR, compatibility tests и документированную migration policy.
 
+## [1.12.0] — 2026-12-25
+
+- #85: атомарные Sync-пакеты Column Families с durable coordinator, подготовленными WAL-записями, восстановлением до открытия и проверкой catalog snapshot.
+- #93: нативные MVCC range tombstones, индекс покрытия, проверка конфликтов с point/range mutations, snapshot-safe compaction и version fences. Для downgrade — логический архив.
+- #111: ограниченный read-ahead потоковых MVCC-итераторов, прямое владение декодированными SST entries, точный seek по snapshot; парные измерения Linux/Windows с сохранением неблагоприятных результатов.
+- #80, #102: длительные профили нагрузки, полная гистограмма задержек, amplification, проверенное Linux SST cache eviction; взаимовоспроизводимые сравнения движков.
+- #81, #83: проверки файловых handles и hard links, воспроизводимые сборки, SPDX SBOM, Sigstore provenance, SemVer и offline registry packaging. Выпуск crates.io — отдельная операция.
+- #87, #103, #104: архитектурная оценка шифрования/репликации, регрессия PITR V2, проверка и перевод persisted-format спецификаций.
+- Явные ограничения новых форматов и приёмка: [заметки выпуска](docs/releases/V1.12.0.md).
+
 ## [1.11.0] — 2026-12-13
 
 - Для Windows добавлено позиционное чтение SST. Прямой и обратный

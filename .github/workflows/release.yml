@@ -88,10 +88,14 @@ jobs:
     env:
       VERSION: ${{ needs.metadata.outputs.version }}
       TAG: ${{ needs.metadata.outputs.tag }}
+      # rust-toolchain.toml selects stable by default; pin artifact builds explicitly.
+      RUSTUP_TOOLCHAIN: "1.89.0"
       CARGO_INCREMENTAL: "0"
       TZ: UTC
       LC_ALL: C
-      RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/forge-db
+      # MSVC otherwise places time-dependent metadata in PE images.
+      # Do not post-process the executable: both clean links must match as built.
+      RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/forge-db ${{ matrix.os == 'windows-latest' && '-C link-arg=/Brepro -C link-arg=/INCREMENTAL:NO' || '' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

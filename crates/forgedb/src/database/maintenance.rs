@@ -57,6 +57,24 @@ impl StorageEngine {
         let limits = self.options.limits()?;
         let (_lock_lease, manifest, version) = {
             let state = self.lock_state()?;
+            if let Some(ranges) = &state.ranges {
+                let disk = native_ranges::load_ranges(
+                    &self.filesystem,
+                    &self.directory,
+                    self.identity,
+                    ranges.generation,
+                    &limits,
+                    true,
+                )?;
+                if disk.version.block != ranges.version.block
+                    || disk.version.frontier != ranges.version.frontier
+                {
+                    return Err(Error::corruption(
+                        "native ranges",
+                        "disk state differs from live range version",
+                    ));
+                }
+            }
             (
                 state.read_lock_lease()?,
                 state.manifest.clone(),

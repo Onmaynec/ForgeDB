@@ -1,7 +1,9 @@
 # ADR 0031 — SST V2 RLE и range deletion
 
-**Статус:** принято для compression и bounded point deletion; native range
-tombstones — проект следующего этапа.
+**Статус:** принято для compression и bounded point deletion. Native range
+tombstones реализованы отдельным версионированным интервальным WAL/SST в
+v1.12.0; [точный протокол, ограничения и миграция](../releases/V1.12.0-STORAGE-INTEGRATION.md).
+Ниже — историческое обоснование исходного дизайна, не описание текущего формата.
 
 ## Compression
 V1 всегда raw. V2 explicit opt-in на уровне writer, читается совместно с V1;
@@ -35,5 +37,5 @@ snapshot, которому они нужны. Metadata-only promotion/supersessi
 учитывать range spans. File header и WAL feature fence старого reader запрещают
 частичную интерпретацию. Acceptance: overlap/nested/adjacent bounds,
 delete+reinsert, empty horizon, forward/reverse, WAL crash before/after durable
-commit, multi-level compaction и downgrade logical archive. Реализация native
-формата не включена: сохраняем безопасный bounded point path.
+commit, multi-level compaction и downgrade logical archive. В исходной версии реализация native
+формата не была включена; v1.12.0 сохраняет безопасный bounded point path.

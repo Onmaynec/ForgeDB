@@ -1,6 +1,6 @@
 use std::fmt::Debug;
 
-use forgedb_core::{Error, Result};
+use forgedb_core::{Error, InternalKey, Result};
 use forgedb_sstable::TableEntry;
 
 /// Owned sorted source internal entries для merge iterator.
@@ -13,6 +13,25 @@ pub(crate) trait EntryCursor: Debug + Send {
 
     /// Перемещает cursor на следующую entry.
     fn advance(&mut self) -> Result<()>;
+
+    /// The merge owns the consumed ordering key even after moving the entry.
+    /// Seek-based sources can reuse it instead of cloning cursor bookmarks.
+    fn advance_with_key(&mut self, _consumed: &InternalKey) -> Result<()> {
+        self.advance()
+    }
+
+    /// Sources that own their current entry can avoid heap keys when they are
+    /// the sole source. The consumed entry supplies the seek bookmark.
+    fn supports_owned_advance(&self) -> bool {
+        false
+    }
+
+    fn take_owned_and_advance(&mut self) -> Result<TableEntry> {
+        Err(Error::InternalInvariant {
+            invariant: "I-ENTRY-CURSOR-OWNED-ADVANCE",
+            reason: "source does not support owned advance".to_owned(),
+        })
+    }
 
     /// Число entries, физически удерживаемых cursor в текущий момент.
     #[cfg(test)]

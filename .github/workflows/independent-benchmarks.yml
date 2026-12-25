@@ -1,6 +1,8 @@
 name: Independent cross-platform benchmarks
 
 on:
+  pull_request:
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       rows:
@@ -16,24 +18,27 @@ on:
       trials:
         description: Trials per workload
         required: true
-        default: "5"
+        default: "6"
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: independent-benchmarks-${{ github.run_id }}
-  cancel-in-progress: false
+  group: independent-benchmarks-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   benchmark:
-    name: ${{ matrix.os }} / stable
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'release/1.12.0'
+    name: ${{ matrix.os }} / stable / ${{ inputs.rows || matrix.rows }} rows
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
+        rows: ${{ fromJSON(github.event_name == 'pull_request' && '[1000,20000]' || '[20000]') }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -41,22 +46,49 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
-      - name: Record environment and run identical workloads
+      - name: Run alternating candidate and v1.11.0 trials
         shell: bash
         env:
-          BENCH_ROWS: ${{ inputs.rows }}
-          BENCH_QUERIES: ${{ inputs.queries }}
-          BENCH_TRIALS: ${{ inputs.trials }}
+          BENCH_ROWS: ${{ inputs.rows || matrix.rows }}
+          BENCH_QUERIES: ${{ inputs.queries || '500' }}
+          BENCH_TRIALS: ${{ inputs.trials || '6' }}
         run: |
           set -euo pipefail
+          baseline="$RUNNER_TEMP/forgedb-scan-baseline"
+          git worktree add --detach "$baseline" v1.11.0
+          trap 'git worktree remove --force "$baseline"' EXIT
+          cp crates/forgedb/examples/scalability_bench.rs "$baseline/crates/forgedb/examples/"
           python scripts/benchmark_independent.py \
             --rows "$BENCH_ROWS" \
             --queries "$BENCH_QUERIES" \
             --trials "$BENCH_TRIALS" \
-            --output "target/independent-benchmarks.json"
+            --baseline-root "$baseline" \
+            --output target/independent-benchmarks.json \
+            --baseline-output target/independent-baseline.json
+          # Preserve the original workload and add high-sample tail measurements.
+          python scripts/benchmark_independent.py \
+            --rows "$BENCH_ROWS" --queries 5000 --trials "$BENCH_TRIALS" \
+            --mode get --mode multi --mode sst_get --mode sst_multi --mode range --mode sst_range --mode mutable \
+            --baseline-root "$baseline" \
+            --output target/independent-tail-benchmarks.json \
+            --baseline-output target/independent-tail-baseline.json
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            python scripts/benchmark_independent.py \
+              --rows "$BENCH_ROWS" --queries "$BENCH_QUERIES" --trials "$BENCH_TRIALS" \
+              --mode sst_scan --mode sst_reverse --verified-cold \
+              --baseline-root "$baseline" \
+              --output target/independent-cold-benchmarks.json \
+              --baseline-output target/independent-cold-baseline.json
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
         with:
-          name: forgedb-independent-benchmark-${{ runner.os }}
-          path: target/independent-benchmarks.json
+          name: forgedb-independent-benchmark-${{ runner.os }}-${{ inputs.rows || matrix.rows }}
+          path: |
+            target/independent-benchmarks.json
+            target/independent-baseline.json
+            target/independent-tail-benchmarks.json
+            target/independent-tail-baseline.json
+            target/independent-cold-*.json
           if-no-files-found: error
           retention-days: 30

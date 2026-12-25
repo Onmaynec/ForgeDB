@@ -52,6 +52,13 @@ impl OwnedRange {
         }
     }
 
+    pub(crate) fn user_bounds(&self) -> (Bound<&[u8]>, Bound<&[u8]>) {
+        (
+            self.start.as_ref().map(Vec::as_slice),
+            self.end.as_ref().map(Vec::as_slice),
+        )
+    }
+
     pub(crate) fn bound_bytes(&self) -> usize {
         let (start, end) = self.pruning_bounds();
         start
@@ -191,6 +198,7 @@ impl PartialOrd for HeapItem {
 pub struct DbIterator {
     sources: Vec<SourceCursor>,
     heap: BinaryHeap<HeapItem>,
+    direct: bool,
     snapshot: Option<SequenceNumber>,
     range: OwnedRange,
     limit: Option<usize>,
@@ -201,6 +209,7 @@ pub struct DbIterator {
     version_lease: Option<Arc<VersionSet>>,
     lock_lease: Option<Arc<ManagedLock>>,
     memory_lease: Option<Lease>,
+    range_version: Option<Arc<crate::database::native_ranges::RangeVersion>>,
 }
 
 impl DbIterator {
@@ -241,6 +250,7 @@ impl DbIterator {
         if limit == Some(0) {
             return Ok(Self::empty(snapshot, limit));
         }
+        let direct = sources.len() == 1 && sources[0].1.supports_owned_advance();
         let mut iterator = Self {
             sources: sources
                 .into_iter()
@@ -251,6 +261,7 @@ impl DbIterator {
                 })
                 .collect(),
             heap: BinaryHeap::new(),
+            direct,
             snapshot,
             range,
             limit,
@@ -260,9 +271,12 @@ impl DbIterator {
             version_lease: None,
             lock_lease: None,
             memory_lease: None,
+            range_version: None,
         };
-        for source_index in 0..iterator.sources.len() {
-            iterator.queue_current(source_index)?;
+        if !direct {
+            for source_index in 0..iterator.sources.len() {
+                iterator.queue_current(source_index)?;
+            }
         }
         Ok(iterator)
     }
@@ -271,6 +285,7 @@ impl DbIterator {
         Self {
             sources: Vec::new(),
             heap: BinaryHeap::new(),
+            direct: false,
             snapshot,
             range: OwnedRange::all(),
             limit,
@@ -280,11 +295,12 @@ impl DbIterator {
             version_lease: None,
             lock_lease: None,
             memory_lease: None,
+            range_version: None,
         }
     }
 
     pub(crate) fn with_leases(mut self, version: Arc<VersionSet>, lock: Arc<ManagedLock>) -> Self {
-        if !self.heap.is_empty() {
+        if self.has_current() {
             self.version_lease = Some(version);
             self.lock_lease = Some(lock);
         } else {
@@ -294,10 +310,41 @@ impl DbIterator {
     }
 
     pub(crate) fn with_memory_lease(mut self, lease: Option<Lease>) -> Self {
-        if !self.heap.is_empty() {
+        if self.has_current() {
             self.memory_lease = lease;
         }
         self
+    }
+
+    pub(crate) fn with_range_version(
+        mut self,
+        ranges: Option<Arc<crate::database::native_ranges::RangeVersion>>,
+    ) -> Self {
+        if self.has_current() {
+            self.range_version = ranges;
+        }
+        self
+    }
+
+    fn hidden_by_range(
+        &self,
+        key: &[u8],
+        sequence: SequenceNumber,
+        snapshot: SequenceNumber,
+    ) -> bool {
+        self.range_version
+            .as_ref()
+            .is_some_and(|ranges| ranges.hides_point(key, sequence, snapshot))
+    }
+
+    fn has_current(&self) -> bool {
+        if self.direct {
+            self.sources
+                .first()
+                .is_some_and(|source| source.cursor.current().is_some())
+        } else {
+            !self.heap.is_empty()
+        }
     }
 
     fn release_leases(&mut self) {
@@ -306,6 +353,7 @@ impl DbIterator {
         self.version_lease.take();
         self.lock_lease.take();
         self.memory_lease.take();
+        self.range_version.take();
     }
 
     fn queue_current(&mut self, source_index: usize) -> Result<()> {
@@ -401,7 +449,14 @@ impl DbIterator {
             },
             value: std::mem::take(&mut entry.value),
         });
-        source.cursor.advance()?;
+        let consumed = source
+            .previous
+            .as_ref()
+            .ok_or_else(|| Error::InternalInvariant {
+                invariant: "I-MERGE-SOURCE-BOOKMARK",
+                reason: "consumed source key missing".to_owned(),
+            })?;
+        source.cursor.advance_with_key(consumed)?;
         Ok(visible_entry)
     }
 
@@ -413,17 +468,116 @@ impl DbIterator {
 }
 
 impl DbIterator {
+    fn take_direct(&mut self) -> Result<TableEntry> {
+        let source = self
+            .sources
+            .first_mut()
+            .ok_or_else(|| Error::InternalInvariant {
+                invariant: "I-DIRECT-SOURCE",
+                reason: "missing direct cursor".to_owned(),
+            })?;
+        let entry = source.cursor.take_owned_and_advance()?;
+        // The merge compares each consumed key to its previous key. Here the
+        // owned key is still available, so validate the next key immediately.
+        if source.cursor.current().is_some_and(|next| {
+            if self.reverse {
+                next.internal_key >= entry.internal_key
+            } else {
+                next.internal_key <= entry.internal_key
+            }
+        }) {
+            return Err(Error::corruption(
+                "direct iterator source",
+                "source internal keys out of order",
+            ));
+        }
+        Ok(entry)
+    }
+
+    fn next_direct(&mut self, snapshot: SequenceNumber) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        loop {
+            let Some(current) = self
+                .sources
+                .first()
+                .and_then(|source| source.cursor.current())
+            else {
+                return Ok(None);
+            };
+            let position = self.range.position(current.internal_key.user_key());
+            if position != RangePosition::Inside {
+                let before = if self.reverse {
+                    position == RangePosition::After
+                } else {
+                    position == RangePosition::Before
+                };
+                if before {
+                    self.take_direct()?;
+                    continue;
+                }
+                return Ok(None);
+            }
+            let first = self.take_direct()?;
+            let mut visible = (first.internal_key.sequence() <= snapshot).then_some((
+                first.internal_key.value_type(),
+                first.internal_key.sequence(),
+                first.value,
+            ));
+            let key = first.internal_key.into_user_key();
+            while self
+                .sources
+                .first()
+                .and_then(|source| source.cursor.current())
+                .is_some_and(|entry| entry.internal_key.user_key() == key.as_slice())
+            {
+                let entry = self.take_direct()?;
+                // Strict internal ordering places newest versions first in
+                // forward and last in reverse scans (including type ordering).
+                if entry.internal_key.sequence() <= snapshot && (visible.is_none() || self.reverse)
+                {
+                    visible = Some((
+                        entry.internal_key.value_type(),
+                        entry.internal_key.sequence(),
+                        entry.value,
+                    ));
+                }
+            }
+            if let Some((ValueType::Value, sequence, value)) = visible {
+                if self.hidden_by_range(&key, sequence, snapshot) {
+                    continue;
+                }
+                self.emitted = self.emitted.checked_add(1).ok_or(Error::ResourceLimit {
+                    resource: "scan_result_count",
+                    limit: u64::MAX,
+                    observed: u64::MAX,
+                })?;
+                return Ok(Some((key, value)));
+            }
+        }
+    }
+
     fn next_entry(&mut self) -> Option<Result<(Vec<u8>, Vec<u8>)>> {
         if self.failed || self.limit.is_some_and(|limit| self.emitted >= limit) {
             return None;
         }
         let snapshot = self.snapshot?;
+        if self.direct {
+            return match self.next_direct(snapshot) {
+                Ok(row) => row.map(Ok),
+                Err(error) => {
+                    self.failed = true;
+                    Some(Err(error))
+                }
+            };
+        }
 
         loop {
             let first = self.heap.pop()?;
-            let user_key = first.key.user_key().to_vec();
             let mut visible: Option<TableEntry> = None;
             let first_visible = first.key.sequence() <= snapshot;
+            // A visible entry already owns this user key. Only an invisible
+            // first version needs a separate anchor while searching for an older
+            // visible version; avoid allocating a third key for ordinary rows.
+            let invisible_anchor = (!first_visible).then(|| first.key.user_key().to_vec());
             match self.consume_item(first, first_visible) {
                 Ok(Some(entry)) => visible = Some(entry),
                 Ok(None) => {}
@@ -433,11 +587,13 @@ impl DbIterator {
                 }
             }
 
-            while self
-                .heap
-                .peek()
-                .is_some_and(|item| item.key.user_key() == user_key.as_slice())
-            {
+            while self.heap.peek().is_some_and(|item| {
+                let anchor = visible
+                    .as_ref()
+                    .map(|entry| entry.internal_key.user_key())
+                    .or(invisible_anchor.as_deref());
+                anchor == Some(item.key.user_key())
+            }) {
                 let Some(item) = self.heap.pop() else {
                     self.failed = true;
                     return Some(Err(Error::InternalInvariant {
@@ -462,6 +618,13 @@ impl DbIterator {
             let Some(entry) = visible else {
                 continue;
             };
+            if self.hidden_by_range(
+                entry.internal_key.user_key(),
+                entry.internal_key.sequence(),
+                snapshot,
+            ) {
+                continue;
+            }
             match entry.internal_key.value_type() {
                 ValueType::Deletion => continue,
                 ValueType::Value => {
@@ -476,7 +639,7 @@ impl DbIterator {
                             }));
                         }
                     };
-                    return Some(Ok((user_key, entry.value)));
+                    return Some(Ok((entry.internal_key.into_user_key(), entry.value)));
                 }
             }
         }
@@ -489,7 +652,7 @@ impl Iterator for DbIterator {
     fn next(&mut self) -> Option<Self::Item> {
         let result = self.next_entry();
         if result.as_ref().is_none_or(Result::is_err)
-            || self.heap.is_empty()
+            || !self.has_current()
             || self.limit.is_some_and(|limit| self.emitted >= limit)
         {
             self.release_leases();

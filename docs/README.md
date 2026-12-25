@@ -2,7 +2,7 @@
 
 <img src="assets/forgedb-logo.png" width="720" alt="ForgeDB">
 
-**v1.11.0 — Ускорение чтения и групповая запись** · справочник по библиотеке и CLI.
+**v1.12.0 — Координированные транзакции и нативные диапазоны** · справочник по библиотеке и CLI.
 
 [README проекта](../README.md) · [GitHub Releases](https://github.com/Onmaynec/ForgeDB/releases) · [История изменений](../CHANGELOG.md)
 
@@ -38,6 +38,7 @@
 ## Производительность и ресурсы
 
 - [Матрица нагрузок и обнаружение регрессий](BENCHMARK_MATRIX.md)
+- [Результаты измерений v1.12.0](releases/V1.12.0-PERFORMANCE-VALIDATION.md)
 - [Результаты измерений v1.11.0](benchmarks/v1.11.0/README.md)
 - [Resource Governor: FD и память](RESOURCE_GOVERNOR.md)
 - [Background Engine: очередь, backpressure и остановка](BACKGROUND_ENGINE.md)
@@ -123,7 +124,9 @@ ADR описывают контекст, решение и последстви�
 - [ADR 0033 — Неизменяемые поколения физических копий](adr/0033-incremental-backup.md)
 - [ADR 0034 — Архивирование пакетов WAL и восстановление по времени](adr/0034-point-in-time-recovery.md)
 - [ADR 0035 — Ротация и сокращение истории PITR](adr/0035-pitr-retention.md)
-- [ADR 0036 — Atomic transactions across Column Families (proposed)](adr/0036-atomic-cross-family-transactions.md)
+- [ADR 0036 — Atomic transactions across Column Families](adr/0036-atomic-cross-family-transactions.md)
+
+- [ADR 0037 — Encryption at rest and replication evaluation](adr/0037-encryption-at-rest-and-replication.md)
 
 ## История выпусков
 
@@ -131,6 +134,7 @@ ADR описывают контекст, решение и последстви�
 
 - [JSON-диагностика doctor](DIAGNOSTICS_JSON.md)
 - [Performance & Scalability — руководство](PERFORMANCE_SCALABILITY.md)
+- [ForgeDB v1.12.0 — Координированные транзакции и нативные диапазоны](releases/V1.12.0.md)
 - [ForgeDB v1.11.0 — Ускорение чтения и групповая запись](releases/V1.11.0.md)
 - [ForgeDB v1.10.0 — Ротация журналов и хранение резервных копий](releases/V1.10.0.md)
 - [ForgeDB v1.9.0 — Восстановление на момент времени](releases/V1.9.0.md)

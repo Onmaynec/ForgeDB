@@ -33,7 +33,11 @@ jobs:
       - name: SPDX SBOM generator tests
         run: python scripts/test_sbom.py
       - name: Extended soak metrics parser tests
-        run: python scripts/test_benchmark_soak.py
+        run: |
+          python scripts/test_benchmark_soak.py
+          python scripts/test_benchmark_cache.py
+          python scripts/test_benchmark_process.py
+          python scripts/test_benchmark_independent.py
       - name: Generate SPDX 2.3 workspace SBOM
         if: runner.os == 'Linux'
         run: python scripts/generate_sbom.py --output target/sbom/forgedb.spdx.json
@@ -104,6 +108,8 @@ jobs:
         run: python scripts/check_compatibility.py --baseline v1.9.0
       - name: Проверка совместимости v1.10.0
         run: python scripts/check_compatibility.py --baseline v1.10.0
+      - name: Verify v1.11.0 storage compatibility
+        run: python scripts/check_compatibility.py --baseline v1.11.0
       - run: python scripts/check_docs.py
       - run: python scripts/check_workflow_pins.py
       - run: python scripts/check_diagnostics.py
@@ -136,6 +142,12 @@ jobs:
           python3 scripts/prepare_registry.py --out "$RUNNER_TEMP/forgedb-registry"
           cd "$RUNNER_TEMP/forgedb-registry"
           cargo test --locked --offline --workspace --all-features
+      - name: Verify registry archives and install CLI from temporary local registry
+        if: runner.os == 'Linux'
+        run: python scripts/check_registry_packages.py
+      - name: Compile previous release API consumers against registry workspace
+        if: runner.os == 'Linux'
+        run: python scripts/check_registry_api.py --baseline v1.11.0
       - name: Consistent backup smoke (metrics only)
         run: cargo run --locked --release -p forgedb --example backup_bench -- 128
       - run: cargo run --locked --release -p forgedb --example point_lookup_bench -- 256 1024

@@ -28,15 +28,15 @@ pub(crate) struct SstEntryCursor {
     blocks: Vec<forgedb_sstable::ScanBlock>,
     full_scan: bool,
     next_block: usize,
-    block_entries: Vec<TableEntry>,
-    position: usize,
+    // The decoded block owns its entries. Moving a row out avoids a second
+    // key allocation and the merge heap when this is the only scan source.
+    block_entries: std::vec::IntoIter<TableEntry>,
     previous_block_last: Option<InternalKey>,
     entries_seen: u64,
     first_user_key: Option<Vec<u8>>,
     last_user_key: Option<Vec<u8>>,
     smallest_sequence: Option<SequenceNumber>,
     largest_sequence: Option<SequenceNumber>,
-    finished: bool,
     reverse: bool,
     prefetch: bool,
     prefetched: Vec<Vec<u8>>,
@@ -178,15 +178,13 @@ impl SstEntryCursor {
             blocks,
             full_scan,
             next_block: 0,
-            block_entries: Vec::new(),
-            position: 0,
+            block_entries: Vec::new().into_iter(),
             previous_block_last: None,
             entries_seen: 0,
             first_user_key: None,
             last_user_key: None,
             smallest_sequence: None,
             largest_sequence: None,
-            finished: false,
             reverse,
             prefetch,
             prefetched: Vec::new(),
@@ -425,10 +423,9 @@ impl SstEntryCursor {
             }
             self.observe_block(&entries)?;
             self.previous_block_last = entries.last().map(|entry| entry.internal_key.clone());
-            self.block_entries = entries;
+            self.block_entries = entries.into_iter();
             self.block_lease = block_lease;
             self.block_bytes = charge;
-            self.position = 0;
             #[cfg(test)]
             {
                 self.blocks_loaded =
@@ -444,14 +441,12 @@ impl SstEntryCursor {
             return Ok(());
         }
 
-        self.block_entries = Vec::new();
+        self.block_entries = Vec::new().into_iter();
         self.block_lease = None;
         self.block_bytes = 0;
-        self.position = 0;
         if self.full_scan {
             self.validate_complete_metadata()?;
         }
-        self.finished = true;
         Ok(())
     }
 
@@ -564,32 +559,36 @@ impl SstEntryCursor {
 
 impl EntryCursor for SstEntryCursor {
     fn current(&self) -> Option<&TableEntry> {
-        if self.finished {
-            None
-        } else {
-            self.block_entries.get(self.position)
-        }
+        self.block_entries.as_slice().first()
     }
 
     fn current_mut(&mut self) -> Option<&mut TableEntry> {
-        self.block_entries.get_mut(self.position)
+        self.block_entries.as_mut_slice().first_mut()
     }
+
     fn advance(&mut self) -> Result<()> {
-        if self.current().is_none() {
-            return Err(Error::InternalInvariant {
+        self.take_owned_and_advance().map(drop)
+    }
+
+    fn supports_owned_advance(&self) -> bool {
+        true
+    }
+
+    fn take_owned_and_advance(&mut self) -> Result<TableEntry> {
+        let entry = self
+            .block_entries
+            .next()
+            .ok_or_else(|| Error::InternalInvariant {
                 invariant: "I-SST-CURSOR-ADVANCE",
-                reason: "попытка advance завершённого SstEntryCursor".to_owned(),
-            });
-        }
-        self.position = self.position.checked_add(1).ok_or(Error::ResourceLimit {
-            resource: "sstable_cursor_entry_position",
-            limit: u64::MAX,
-            observed: u64::MAX,
-        })?;
-        if self.position >= self.block_entries.len() {
+                reason: "attempt to advance an exhausted SST cursor".to_owned(),
+            })?;
+        // Block CRC, separator, metadata and strict ordering are validated
+        // before any entry is exposed, including at the next block boundary.
+        // Keep the existing block lease until the backing allocation is freed.
+        if self.block_entries.as_slice().is_empty() {
             self.load_next_block()?;
         }
-        Ok(())
+        Ok(entry)
     }
 }
 
@@ -719,6 +718,39 @@ mod tests {
         assert_eq!(observed, entries.len());
         assert!(cursor.blocks_loaded() > 1);
         assert!(cursor.max_resident_entries() < entries.len());
+        drop(cursor);
+
+        // Owned advance is used by single-source public scans. Validate that
+        // moving entries, including at a data-block boundary, preserves the
+        // exact forward and reverse order and exhausts metadata validation.
+        for reverse in [false, true] {
+            let mut cursor = SstEntryCursor::open_managed(
+                &path,
+                identity,
+                &metadata,
+                &limits,
+                u64::MAX,
+                true,
+                &ManagedFs::default(),
+                reverse,
+                false,
+                (None, None),
+            )?;
+            assert!(cursor.supports_owned_advance());
+            for index in 0..entries.len() {
+                let expected = &entries[if reverse {
+                    entries.len() - 1 - index
+                } else {
+                    index
+                }];
+                let actual = cursor.take_owned_and_advance()?;
+                assert_eq!(actual.internal_key, expected.internal_key);
+                assert_eq!(actual.value, expected.value);
+            }
+            assert!(cursor.current().is_none());
+            assert!(cursor.take_owned_and_advance().is_err());
+            assert!(cursor.blocks_loaded() > 1);
+        }
         fs::remove_dir_all(&directory)
             .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
         Ok(())

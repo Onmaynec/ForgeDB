@@ -2,6 +2,7 @@ use super::background::BackgroundOwner;
 use super::group_commit::GroupCommit;
 use super::*;
 use crate::physical_checkpoint::LiveFile;
+use std::ops::Bound;
 
 /// Публичный Database wrapper с block-at-a-time SSTable scan и единым public write gate.
 #[derive(Debug)]
@@ -64,6 +65,20 @@ impl StreamingDatabase {
         filesystem: crate::managed_fs::ManagedFs,
     ) -> Result<Self> {
         StorageEngine::open_with_filesystem(path, options, filesystem).map(|inner| Self {
+            inner: Arc::new(inner),
+            write_gate: Arc::new(Mutex::new(())),
+            background: None,
+            group_commit: None,
+        })
+    }
+
+    /// Internal catalog open, which must finish recovery before being exposed.
+    pub(crate) fn open_for_catalog(
+        path: impl AsRef<Path>,
+        options: Options,
+        filesystem: crate::managed_fs::ManagedFs,
+    ) -> Result<Self> {
+        StorageEngine::open_with_catalog_mode(path, options, filesystem, true).map(|inner| Self {
             inner: Arc::new(inner),
             write_gate: Arc::new(Mutex::new(())),
             background: None,
@@ -312,6 +327,21 @@ impl StreamingDatabase {
         let (_lease, snapshot, version) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
+            if state.ranges.is_some() {
+                let snapshot = self.inner.snapshots.register(
+                    self.identity(),
+                    self.inner.handle_id,
+                    snapshot,
+                )?;
+                drop(state);
+                let mut options = options;
+                options.snapshot = Some(snapshot);
+                return Ok(self
+                    .inner
+                    .get_with_options(key, options)?
+                    .as_deref()
+                    .map(visit));
+            }
             let mut value = state
                 .mutable
                 .with_get_at(key, snapshot, |value| value.map(<[u8]>::to_vec))?;
@@ -379,7 +409,20 @@ impl StreamingDatabase {
         for key in keys {
             limits.validate_key(key.as_ref())?;
         }
-        let mut order: Vec<_> = (0..keys.len()).collect();
+        // Common small batches do not need a heap allocation for sort indices.
+        const INLINE_ORDER: usize = 64;
+        let mut inline_order = [0usize; INLINE_ORDER];
+        let mut large_order;
+        let order: &mut [usize] = if keys.len() <= INLINE_ORDER {
+            let order = &mut inline_order[..keys.len()];
+            for (index, slot) in order.iter_mut().enumerate() {
+                *slot = index;
+            }
+            order
+        } else {
+            large_order = (0..keys.len()).collect::<Vec<_>>();
+            &mut large_order
+        };
         if !keys.is_sorted_by(|a, b| a.as_ref() <= b.as_ref()) {
             order.sort_unstable_by(|a, b| keys[*a].as_ref().cmp(keys[*b].as_ref()));
         }
@@ -389,46 +432,61 @@ impl StreamingDatabase {
         let (_lease, snapshot, version) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &options)?;
-            for group in order.chunk_by(|a, b| keys[*a].as_ref() == keys[*b].as_ref()) {
-                let key = keys[group[0]].as_ref();
-                let mutable_lookup =
-                    state
-                        .mutable
-                        .with_get_at(key, snapshot, |value| match value {
-                            Some(value) => fill_multi_get(
-                                &mut results,
-                                group,
-                                std::borrow::Cow::Borrowed(value),
-                                &mut used,
-                                budget,
-                            ),
-                            None => Ok(()),
-                        })?;
-                if let Some(result) = mutable_lookup {
-                    result?;
-                    continue;
-                }
-
-                if let Some(pending) = &state.pending_flush {
-                    let pending_lookup =
-                        pending
-                            .memtable
-                            .with_get_at(key, snapshot, |value| match value {
-                                Some(value) => fill_multi_get(
-                                    &mut results,
-                                    group,
-                                    std::borrow::Cow::Borrowed(value),
-                                    &mut used,
-                                    budget,
-                                ),
-                                None => Ok(()),
-                            })?;
-                    if let Some(result) = pending_lookup {
-                        result?;
-                        continue;
+            if state.ranges.is_some() {
+                let snapshot = self.inner.snapshots.register(
+                    self.identity(),
+                    self.inner.handle_id,
+                    snapshot,
+                )?;
+                drop(state);
+                let mut options = options;
+                options.snapshot = Some(snapshot);
+                for group in order.chunk_by(|a, b| keys[*a].as_ref() == keys[*b].as_ref()) {
+                    if let Some(value) = self
+                        .inner
+                        .get_with_options(keys[group[0]].as_ref(), options.clone())?
+                    {
+                        fill_multi_get(
+                            &mut results,
+                            group,
+                            std::borrow::Cow::Owned(value),
+                            &mut used,
+                            budget,
+                        )?;
                     }
                 }
-                misses.push(group);
+                return Ok(results);
+            }
+            let mutable = state.mutable.read_view()?;
+            let pending = state
+                .pending_flush
+                .as_ref()
+                .map(|pending| pending.memtable.read_view())
+                .transpose()?;
+            let mut probe = Vec::new();
+            for group in order.chunk_by(|a, b| keys[*a].as_ref() == keys[*b].as_ref()) {
+                let key = keys[group[0]].as_ref();
+                let lookup = mutable
+                    .get_at_ref(key, snapshot, &mut probe)
+                    .or_else(|| pending.as_ref()?.get_at_ref(key, snapshot, &mut probe));
+                match lookup {
+                    Some(Some(value)) => fill_multi_get(
+                        &mut results,
+                        group,
+                        std::borrow::Cow::Borrowed(value),
+                        &mut used,
+                        budget,
+                    )?,
+                    Some(None) => {}
+                    None => misses.push(group),
+                }
+            }
+            drop(mutable);
+            drop(pending);
+            // Every value/tombstone was resolved at one captured sequence.
+            // Do not pin a disk version or filesystem lock for memory-only hits.
+            if misses.is_empty() {
+                return Ok(results);
             }
             (
                 state.read_lock_lease()?,
@@ -662,48 +720,75 @@ impl StreamingDatabase {
         self.inner.ensure_open()?;
         let owned_range = OwnedRange::from_range(&range)?;
         let limits = self.inner.options.limits()?;
-        let (lock_lease, snapshot, version, mut sources, memory_lease) = {
+        let (lock_lease, snapshot, version, mut sources, memory_lease, ranges) = {
             let state = self.inner.lock_state()?;
             let snapshot = self.inner.resolve_read_sequence(&state, &read_options)?;
             let mut sources: Vec<(usize, Box<dyn crate::entry_cursor::EntryCursor>)> = Vec::new();
-            let memory_lease = if snapshot.is_some() && read_options.limit != Some(0) {
+            let memory_lease = if let Some(snapshot) =
+                snapshot.filter(|_| read_options.limit != Some(0))
+            {
                 let iterator_budget = self
                     .inner
                     .filesystem
                     .0
                     .as_ref()
                     .map(|governor| Arc::clone(&governor.iterators));
-                let cursor_count = state.mutable.cursor_count().saturating_add(
-                    state
-                        .pending_flush
-                        .as_ref()
-                        .map_or(0, |pending| pending.memtable.cursor_count()),
-                );
-                let metadata_charge = owned_range
-                    .bound_bytes()
-                    .saturating_mul(2)
-                    .saturating_add(cursor_count.saturating_mul(256));
-                let lease = reserve(iterator_budget.as_ref(), metadata_charge)?;
-
-                for cursor in
-                    state
-                        .mutable
-                        .entry_cursors(&owned_range, reverse, iterator_budget.clone())?
+                if let (Bound::Included(lower), Bound::Included(upper)) = owned_range.user_bounds()
+                    && lower == upper
                 {
-                    let priority = sources.len();
-                    sources.push((priority, cursor));
-                }
-                if let Some(pending) = &state.pending_flush {
-                    for cursor in pending.memtable.entry_cursors(
+                    // Exactly one user key: no layer pins or repeat seeks.
+                    let lease = reserve(iterator_budget.as_ref(), owned_range.bound_bytes())?;
+                    if let Some(cursor) =
+                        state
+                            .mutable
+                            .point_cursor(lower, snapshot, iterator_budget.as_ref())?
+                    {
+                        sources.push((sources.len(), cursor));
+                    }
+                    if let Some(pending) = &state.pending_flush
+                        && let Some(cursor) = pending.memtable.point_cursor(
+                            lower,
+                            snapshot,
+                            iterator_budget.as_ref(),
+                        )?
+                    {
+                        sources.push((sources.len(), cursor));
+                    }
+                    lease
+                } else {
+                    let cursor_count = state.mutable.cursor_count().saturating_add(
+                        state
+                            .pending_flush
+                            .as_ref()
+                            .map_or(0, |pending| pending.memtable.cursor_count()),
+                    );
+                    // The iterator owns its range, and each of the mutable and
+                    // pending-flush memtables may retain a shared range and seek key.
+                    let metadata_charge = owned_range
+                        .bound_bytes()
+                        .saturating_mul(5)
+                        .saturating_add(cursor_count.saturating_mul(256));
+                    let lease = reserve(iterator_budget.as_ref(), metadata_charge)?;
+                    for cursor in state.mutable.entry_cursors(
                         &owned_range,
                         reverse,
                         iterator_budget.clone(),
+                        read_options.limit.is_none(),
                     )? {
-                        let priority = sources.len();
-                        sources.push((priority, cursor));
+                        sources.push((sources.len(), cursor));
                     }
+                    if let Some(pending) = &state.pending_flush {
+                        for cursor in pending.memtable.entry_cursors(
+                            &owned_range,
+                            reverse,
+                            iterator_budget.clone(),
+                            read_options.limit.is_none(),
+                        )? {
+                            sources.push((sources.len(), cursor));
+                        }
+                    }
+                    lease
                 }
-                lease
             } else {
                 None
             };
@@ -713,6 +798,10 @@ impl StreamingDatabase {
                 Arc::clone(&state.version),
                 sources,
                 memory_lease,
+                state
+                    .ranges
+                    .as_ref()
+                    .map(|ranges| Arc::clone(&ranges.version)),
             )
         };
         if snapshot.is_none() || read_options.limit == Some(0) {
@@ -722,7 +811,13 @@ impl StreamingDatabase {
         let mut priority = sources.len();
         let (lower, upper) = owned_range.pruning_bounds();
         for table in version.files_for_scan(lower, upper) {
-            if !owned_range.overlaps(table.metadata()) {
+            if !owned_range.overlaps(table.metadata())
+                || snapshot.is_some_and(|snapshot| {
+                    ranges
+                        .as_ref()
+                        .is_some_and(|ranges| ranges.covers_table(table.metadata(), snapshot))
+                })
+            {
                 continue;
             }
             let cursor = crate::sst_entry_cursor::SstEntryCursor::open_pooled_direction(
@@ -749,7 +844,8 @@ impl StreamingDatabase {
         Ok(
             DbIterator::new_direction(sources, snapshot, owned_range, read_options.limit, reverse)?
                 .with_leases(version, lock_lease)
-                .with_memory_lease(memory_lease),
+                .with_memory_lease(memory_lease)
+                .with_range_version(ranges),
         )
     }
 
@@ -934,6 +1030,14 @@ impl StreamingDatabase {
                 let name = file.name();
                 copy.copy_file(&db.path().join(&name), &destination.join(&name))?;
             }
+            if let Some(ranges) = &state.ranges {
+                let name = ranges.sst_name();
+                copy.copy_file(&db.path().join(&name), &destination.join(&name))?;
+                let name = ranges.wal_name();
+                if native_ranges::wal_exists(db.path(), &name)? {
+                    copy.copy_file(&db.path().join(&name), &destination.join(&name))?;
+                }
+            }
             copy.filesystem.sync_directory(destination)?;
             copy.report.families.push(crate::CheckpointFamily {
                 id: *id,
@@ -969,11 +1073,24 @@ impl StreamingDatabase {
             ));
         }
         let state = self.inner.lock_state()?;
+        if state.ranges.is_some() {
+            return Err(Error::invalid_argument(
+                "source",
+                "incremental V1 backup does not support native ranges; use a physical checkpoint or logical archive",
+            ));
+        }
         Self::checkpoint_files(&state)
     }
 
     pub(crate) fn attach_pitr(&self, binding: crate::incremental::pitr::Binding) -> Result<()> {
-        self.inner.lock_state()?.pitr = Some(binding);
+        let mut state = self.inner.lock_state()?;
+        if state.ranges.is_some() {
+            return Err(Error::invalid_argument(
+                "pitr",
+                "PITR V2 does not support native ranges",
+            ));
+        }
+        state.pitr = Some(binding);
         Ok(())
     }
 
@@ -1182,6 +1299,38 @@ impl StreamingDatabase {
                 return self
                     .retry_after_memtable_full(|| self.inner.write_ref(&batch, write_options));
             }
+            if let Some(ranges) = &state.ranges {
+                for entry in ranges
+                    .version
+                    .block
+                    .entries()
+                    .iter()
+                    .filter(|entry| entry.sequence().get() > threshold)
+                {
+                    if predicates.iter().any(|predicate| {
+                        use std::ops::Bound;
+                        let (lower, upper) = predicate.user_bounds();
+                        (match lower {
+                            Bound::Included(key) | Bound::Excluded(key) => key < entry.end(),
+                            Bound::Unbounded => true,
+                        }) && (match upper {
+                            Bound::Included(key) => key >= entry.start(),
+                            Bound::Excluded(key) => key > entry.start(),
+                            Bound::Unbounded => true,
+                        })
+                    }) {
+                        return Err(Error::Conflict { keys: Vec::new() });
+                    }
+                    let covered = keys
+                        .iter()
+                        .filter(|key| entry.covers(key))
+                        .map(|key| key.to_vec())
+                        .collect::<Vec<_>>();
+                    if !covered.is_empty() {
+                        return Err(Error::Conflict { keys: covered });
+                    }
+                }
+            }
             // Check raw mutations, including tombstones and absent-key ABA.
             // Active snapshot retention keeps mutations newer than its horizon.
             for range in predicates {
@@ -1303,6 +1452,63 @@ mod streaming_wrapper_tests {
         fs::create_dir_all(&path)
             .map_err(|source| Error::io("create_test_directory", Some(path.clone()), source))?;
         Ok(path)
+    }
+
+    #[test]
+    fn multi_get_inline_and_heap_order_preserve_duplicates_and_budget() -> Result<()> {
+        let directory = temporary_directory("multi-get-inline-order")?;
+        let database = StreamingDatabase::open(&directory, Options::default())?;
+        for key in 0..80u8 {
+            database.put([key], [key, key], WriteOptions::no_sync())?;
+        }
+        let snapshot = database.snapshot()?;
+        database.delete([79], WriteOptions::no_sync())?;
+        for count in [0, 1, 63, 64, 65, 81] {
+            let mut keys = (0..count)
+                .rev()
+                .map(|key| [key as u8 % 80])
+                .collect::<Vec<_>>();
+            if count > 1 {
+                keys[count - 1] = keys[0];
+            }
+            for opts in [
+                ReadOptions::default(),
+                ReadOptions::from_snapshot(&snapshot),
+            ] {
+                let expected = keys
+                    .iter()
+                    .map(|key| database.get_with_options(key, opts.clone()))
+                    .collect::<Result<Vec<_>>>()?;
+                assert_eq!(database.multi_get(&keys, opts.clone())?, expected);
+                let total: usize = expected.iter().flatten().map(Vec::len).sum();
+                assert_eq!(
+                    database.multi_get_bounded(&keys, opts.clone(), total)?,
+                    expected
+                );
+                if total > 0 {
+                    assert!(matches!(
+                        database.multi_get_bounded(&keys, opts, total - 1),
+                        Err(Error::ResourceLimit { .. })
+                    ));
+                }
+            }
+        }
+        database.flush()?;
+        let keys = [[79], [0], [1], [1], [100]];
+        assert_eq!(
+            database.multi_get(&keys, ReadOptions::default())?,
+            vec![
+                None,
+                Some(vec![0, 0]),
+                Some(vec![1, 1]),
+                Some(vec![1, 1]),
+                None
+            ]
+        );
+        database.close()?;
+        fs::remove_dir_all(&directory)
+            .map_err(|source| Error::io("remove_test_directory", Some(directory), source))?;
+        Ok(())
     }
 
     #[test]

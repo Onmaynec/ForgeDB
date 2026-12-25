@@ -50,14 +50,53 @@ The packages have not been published by this migration. Future dependency exampl
 
 ```toml
 [dependencies]
-forgedb = { package = "onmaynec-forgedb", version = "1.10.0" }
+forgedb = { package = "onmaynec-forgedb", version = "1.12.0" }
 ```
 
-Existing dependency:
+Existing dependency (once the corresponding GitHub release is published):
 
 ```toml
 [dependencies]
-forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.10.0" }
+forgedb = { git = "https://github.com/Onmaynec/ForgeDB.git", tag = "v1.12.0" }
 ```
 
-[Issue #27](https://github.com/Onmaynec/ForgeDB/issues/27) was closed as deferred. Registry publication and installed-crate verification remain pending in [issue #83](https://github.com/Onmaynec/ForgeDB/issues/83).
+[Issue #27](https://github.com/Onmaynec/ForgeDB/issues/27) was closed as deferred. Registry-readiness acceptance is recorded in [issue #83](https://github.com/Onmaynec/ForgeDB/issues/83); actual upload to crates.io remains a separate operation.
+
+
+## Automated pre-publication API and documentation gate
+
+CI generates a disposable renamed registry workspace and tests it offline
+with all features. It also runs `python scripts/check_registry_api.py --baseline v1.11.0`,
+which checks out the previous release, compiles its integration tests and
+examples against the **current** registry package aliases, and builds
+all-feature documentation offline. Generated manifests specify
+`package.metadata.docs.rs.all-features = true`. Source names and Git
+dependencies remain unchanged. This gate exercises released API consumers,
+not every conceivable SemVer change, and does not prove docs.rs hosting or
+publication. The maintainer confirmed registry readiness and acceptance for v1.12.0; actual package publication and independently verifiable live registry ownership remain separate from the GitHub release. Source manifests retain `publish = false`.
+
+## Offline verification of real registry archives
+
+Run this preflight from the repository root:
+
+```bash
+python scripts/check_registry_packages.py
+```
+
+This stage packages all seven renamed packages in dependency order with
+`cargo package --offline --all-features`, including Cargo's build verification.
+Each exact archive is checked for its license and normalized publication
+metadata, hashed, then added to a temporary **local registry**. Dependent
+packages must resolve the preceding archives, not source path dependencies.
+The final step installs the CLI from those archives with its lockfile and
+executes the installed binary to verify the version. The disposable workspace,
+local registry and install root are deleted automatically. The source
+replacement is scoped to these Cargo invocations; no package is uploaded,
+no credentials are needed, and no global Cargo configuration is altered.
+
+A plain offline `cargo package --workspace` is insufficient while the
+internal names have not been published: Cargo cannot resolve those dependency
+versions from the real index. The isolated preflight does not replace checking
+name availability, actual account ownership, docs.rs hosting or authorized
+publication. CI runs the preflight on Linux before compiling prior release
+API consumers.

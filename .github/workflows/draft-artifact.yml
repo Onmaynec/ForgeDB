@@ -1,0 +1,99 @@
+name: Draft artifact reproducibility
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: draft-artifact-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  artifacts:
+    if: github.head_ref == 'release/1.12.0' && github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            binary: forgedb
+            format: tar.gz
+          - os: windows-latest
+            binary: forgedb.exe
+            format: zip
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      # rust-toolchain.toml selects stable by default; pin artifact builds explicitly.
+      RUSTUP_TOOLCHAIN: "1.89.0"
+      CARGO_INCREMENTAL: "0"
+      TZ: UTC
+      LC_ALL: C
+      # MSVC otherwise places time-dependent metadata in PE images.
+      # Do not post-process the executable: both clean links must match as built.
+      RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/forge-db ${{ matrix.os == 'windows-latest' && '-C link-arg=/Brepro -C link-arg=/INCREMENTAL:NO' || '' }}
+      BINARY: ${{ matrix.binary }}
+      ARCHIVE_FORMAT: ${{ matrix.format }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # 1.89.0
+        with:
+          toolchain: 1.89.0
+      - name: Compare two clean binaries and archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          mkdir -p draft-artifacts
+          cargo clean --release
+          cargo build --locked --release -p forgedb-cli
+          cp "target/release/$BINARY" "$RUNNER_TEMP/forgedb-first"
+          python scripts/create_release_archive.py --binary "target/release/$BINARY" --output "$RUNNER_TEMP/first.$ARCHIVE_FORMAT" --format "$ARCHIVE_FORMAT" --source-date-epoch "$SOURCE_DATE_EPOCH"
+          cargo clean --release
+          cargo build --locked --release -p forgedb-cli
+          if ! cmp "$RUNNER_TEMP/forgedb-first" "target/release/$BINARY"; then
+            # Preserve the unmodified pair to diagnose any remaining PE/ELF difference.
+            mkdir -p reproducibility-failure
+            cp "$RUNNER_TEMP/forgedb-first" "reproducibility-failure/first-$BINARY"
+            cp "target/release/$BINARY" "reproducibility-failure/second-$BINARY"
+            python scripts/describe_binary_difference.py "reproducibility-failure/first-$BINARY" "reproducibility-failure/second-$BINARY" > reproducibility-failure/difference.txt
+            cat reproducibility-failure/difference.txt
+            exit 1
+          fi
+          python scripts/create_release_archive.py --binary "target/release/$BINARY" --output "draft-artifacts/forgedb-draft.$ARCHIVE_FORMAT" --format "$ARCHIVE_FORMAT" --source-date-epoch "$SOURCE_DATE_EPOCH"
+          cmp "$RUNNER_TEMP/first.$ARCHIVE_FORMAT" "draft-artifacts/forgedb-draft.$ARCHIVE_FORMAT"
+          (cd draft-artifacts && sha256sum "forgedb-draft.$ARCHIVE_FORMAT" > "forgedb-draft.$ARCHIVE_FORMAT.sha256")
+          python scripts/generate_sbom.py --output draft-artifacts/forgedb-draft.spdx.json
+      - name: Upload failed reproducibility pair (diagnostic only)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: forgedb-draft-reproducibility-failure-${{ runner.os }}
+          path: reproducibility-failure/*
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Attest draft build provenance (not a release signature)
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            draft-artifacts/forgedb-draft.${{ matrix.format }}
+            draft-artifacts/forgedb-draft.${{ matrix.format }}.sha256
+            draft-artifacts/forgedb-draft.spdx.json
+      - name: Attest the draft SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: draft-artifacts/forgedb-draft.${{ matrix.format }}
+          sbom-path: draft-artifacts/forgedb-draft.spdx.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: forgedb-draft-reproducible-${{ runner.os }}
+          path: draft-artifacts/*
+          if-no-files-found: error

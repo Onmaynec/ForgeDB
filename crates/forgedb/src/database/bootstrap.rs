@@ -20,6 +20,15 @@ impl StorageEngine {
         options: Options,
         filesystem: ManagedFs,
     ) -> Result<Self> {
+        Self::open_with_catalog_mode(path, options, filesystem, false)
+    }
+
+    pub(super) fn open_with_catalog_mode(
+        path: impl AsRef<Path>,
+        options: Options,
+        filesystem: ManagedFs,
+        allow_catalog_fence: bool,
+    ) -> Result<Self> {
         options.validate()?;
         let directory = std::path::absolute(path.as_ref()).map_err(|source| {
             Error::io(
@@ -76,12 +85,50 @@ impl StorageEngine {
                 }
             }
         }
-        let identity = if options.read_only {
-            read_identity(&filesystem, &directory)?
+        let storage_identity = if directory.join(IDENTITY_FILE_NAME).exists() {
+            let identity = forgedb_fs::read_storage_identity(&filesystem, &directory)?;
+            if identity.catalog_transaction.is_some() {
+                if !allow_catalog_fence {
+                    return Err(Error::UnsupportedFormat {
+                        component: "catalog transaction fence",
+                        found: 2,
+                        minimum_supported: 1,
+                        maximum_supported: 1,
+                    });
+                }
+                if options.read_only {
+                    return Err(Error::Busy {
+                        reason: "catalog recovery requires a writable open".to_owned(),
+                    });
+                }
+            }
+            identity
         } else {
-            load_or_create_identity(&filesystem, &directory)?
+            forgedb_fs::StorageIdentity {
+                database: if options.read_only {
+                    read_identity(&filesystem, &directory)?
+                } else {
+                    load_or_create_identity(&filesystem, &directory)?
+                },
+                catalog_transaction: None,
+                range_generation: None,
+            }
         };
+        let identity = storage_identity.database;
         let limits = options.limits()?;
+        let ranges = storage_identity
+            .range_generation
+            .map(|generation| {
+                native_ranges::load_ranges(
+                    &filesystem,
+                    &directory,
+                    identity,
+                    generation,
+                    &limits,
+                    options.read_only,
+                )
+            })
+            .transpose()?;
         let journal = read_journal(&filesystem, &directory, identity)?;
 
         let current_exists = directory.join(CURRENT_FILE_NAME).exists();
@@ -182,6 +229,10 @@ impl StorageEngine {
                 inventory.blockers.join("; "),
             ));
         }
+        recovered_last = maximum_sequence(
+            recovered_last,
+            ranges.as_ref().and_then(|ranges| ranges.version.frontier),
+        );
         let next_sequence = match recovered_last {
             Some(last) => last.checked_next()?,
             None => SequenceNumber::FIRST,
@@ -196,6 +247,7 @@ impl StorageEngine {
             compress_tables: AtomicBool::new(false),
             state: Mutex::new(DatabaseState {
                 mutable,
+                ranges,
                 pending_flush,
                 flush_in_progress: false,
                 wal,
@@ -212,6 +264,7 @@ impl StorageEngine {
             }),
             snapshots: Arc::new(SnapshotRegistry::default()),
             closed: AtomicBool::new(false),
+            recovery_required: AtomicBool::new(false),
         })
     }
 }

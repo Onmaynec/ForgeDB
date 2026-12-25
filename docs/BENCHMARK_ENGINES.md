@@ -15,6 +15,16 @@ python scripts/benchmark_engines.py --engine forge --engine forge-group --keys 6
 
 Можно передать `--data-root /path/on/test-filesystem`, `--target-dir`, `--exe` для уже собранного harness. Данные создаются только в новых временных каталогах. Baseline — настоящий tagged source v1.3.0, собранный с тем же harness без новых API. Отдельный manual GitHub workflow **Engine benchmark** сохраняет JSON отчёт как artifact.
 
+## v1.12.0 reproduction
+
+The release PR runs the existing 8-byte key / 256-byte value Sync protocol on both Linux and Windows, with three alternating/rotated trials and complete raw subprocess output. The current lockfile pins redb 5.0.1, Fjall 3.1.13 and the RocksDB Rust wrapper 0.25.0; the older results below used different dependency versions. The full comparison includes RocksDB, redb, Fjall, current ForgeDB with/without group commit, and the actual v1.3.0 tag. The separate portable job omits RocksDB and the old tag. On Windows, install a compatible LLVM/libclang and Visual Studio C++ toolchain before building RocksDB.
+
+```sh
+python scripts/benchmark_engines.py --keys 6000 --trials 3 --baseline v1.3.0 --data-root /path/to/scratch --metadata-output engine-environment.json > engine-benchmark.json
+```
+
+The metadata captures the source and baseline commits, harness/lockfile/binary hashes, dependency versions, command, dataset, compiler, host memory, filesystem and durability/cache policy. All process-exit readbacks must pass. OS cache state is uncontrolled; these are not cold-storage results. The separate [v1.11 six-engine matrix](BENCHMARK_MATRIX.md) is not interchangeable with this protocol. See [v1.12.0 evidence](releases/V1.12.0-PERFORMANCE-VALIDATION.md) for actual artifacts.
+
 ## Условия и методика
 
 - Linux x86_64, kernel 6.18.57, ext4 workspace (/dev/vdb), Rust stable 1.100.1, GCC 14.2, release profile. Rocks C++ сборка с `-g0 -O2`, отключены compression features; использован bindgen с GCC system include при отсутствии resource headers Clang.

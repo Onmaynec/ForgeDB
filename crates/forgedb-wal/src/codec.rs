@@ -12,6 +12,7 @@ pub const WAL_FRAME_HEADER_SIZE: usize = 32;
 const WAL_MAGIC: &[u8; 8] = b"FORGEWAL";
 const FRAME_MAGIC: &[u8; 4] = b"FWF1";
 const WAL_VERSION: u16 = 1;
+pub(crate) const PREPARED_WAL_VERSION: u16 = 2;
 const WRITE_BATCH_RECORD: u8 = 1;
 
 /// Заголовок файла WAL V1.
@@ -40,9 +41,13 @@ impl WalHeader {
     /// Кодирует заголовок в фиксированные 64 байта.
     #[must_use]
     pub fn encode(self) -> [u8; WAL_HEADER_SIZE] {
+        self.encode_version(WAL_VERSION)
+    }
+
+    pub(crate) fn encode_version(self, version: u16) -> [u8; WAL_HEADER_SIZE] {
         let mut output = [0_u8; WAL_HEADER_SIZE];
         output[0..8].copy_from_slice(WAL_MAGIC);
-        output[8..10].copy_from_slice(&WAL_VERSION.to_le_bytes());
+        output[8..10].copy_from_slice(&version.to_le_bytes());
         output[10..12].copy_from_slice(&(WAL_HEADER_SIZE as u16).to_le_bytes());
         output[12..16].copy_from_slice(&0_u32.to_le_bytes());
         output[16..32].copy_from_slice(self.database_id.as_bytes());
@@ -59,16 +64,30 @@ impl WalHeader {
         expected_database_id: DatabaseId,
         expected_file_number: u64,
     ) -> Result<Self> {
+        Self::decode_version(
+            input,
+            expected_database_id,
+            expected_file_number,
+            WAL_VERSION,
+        )
+    }
+
+    pub(crate) fn decode_version(
+        input: &[u8; WAL_HEADER_SIZE],
+        expected_database_id: DatabaseId,
+        expected_file_number: u64,
+        expected_version: u16,
+    ) -> Result<Self> {
         if &input[0..8] != WAL_MAGIC {
             return Err(Error::corruption("WAL header", "неверная сигнатура"));
         }
         let version = read_u16(input, 8, "format_version")?;
-        if version != WAL_VERSION {
+        if version != expected_version {
             return Err(Error::UnsupportedFormat {
                 component: "WAL",
                 found: u32::from(version),
-                minimum_supported: u32::from(WAL_VERSION),
-                maximum_supported: u32::from(WAL_VERSION),
+                minimum_supported: u32::from(expected_version),
+                maximum_supported: u32::from(expected_version),
             });
         }
         let header_length = read_u16(input, 10, "header_length")?;

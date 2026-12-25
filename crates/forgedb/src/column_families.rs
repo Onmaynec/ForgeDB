@@ -1,7 +1,7 @@
 //! Изолированные именованные Column Families поверх проверенного локального LSM path.
 //!
 //! Каждая family — отдельный WAL/LSM каталог. Реестр хранит только ID↔name;
-//! глобальных транзакций между families нет. Старые default файлы не мигрируются.
+//! Cross-family writes use an explicit synced catalog transaction.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -143,7 +143,7 @@ pub struct FamilyMaintenanceReport {
 /// Группа независимых LSM families с долговечным реестром имён.
 ///
 /// У каждой family собственные WAL, MANIFEST, sequence numbers и process lock.
-/// Транзакции и WriteBatch атомарны только в пределах одной family.
+/// Ordinary transactions remain single-family; write_atomic is catalog-wide.
 #[derive(Debug)]
 pub struct ColumnFamilies {
     root: PathBuf,
@@ -204,7 +204,7 @@ impl ColumnFamilies {
         options: Options,
         filesystem: ManagedFs,
     ) -> Result<Self> {
-        let default = Arc::new(Database::open_with_managed_fs(
+        let default = Arc::new(Database::open_for_catalog(
             path,
             options.clone(),
             filesystem.clone(),
@@ -212,7 +212,7 @@ impl ColumnFamilies {
         let root = default.path().to_path_buf();
         let data = load_registry(&root, &filesystem)?;
         let root_lock = default.catalog_lock_lease()?;
-        Ok(Self {
+        let group = Self {
             root,
             default,
             options,
@@ -227,7 +227,201 @@ impl ColumnFamilies {
             snapshot_pin: Arc::new(()),
             max_open_named: MAX_FAMILIES,
             closed: AtomicBool::new(false),
-        })
+        };
+        group.recover_catalog_transaction()?;
+        Ok(group)
+    }
+
+    fn recover_catalog_transaction(&self) -> Result<()> {
+        use crate::database::coordinated::*;
+        use forgedb_wal::{CoordinatorPayload, open_coordinator_journal};
+
+        let (_, fence) = forgedb_fs::read_catalog_identity(&self.filesystem, &self.root)?;
+        let Some(transaction) = fence else {
+            return Ok(());
+        };
+        let stage = stage_path(&self.root, transaction);
+        reject_symlink(&stage)?;
+        let path = stage.join(CATALOG_JOURNAL);
+        reject_symlink(&path)?;
+        let mut journal = open_coordinator_journal(
+            &self.filesystem,
+            &path,
+            self.default.identity(),
+            CATALOG_MAX_PARTICIPANTS,
+            CATALOG_JOURNAL_BYTES,
+        )?;
+        let records = journal.records()?;
+        let Some(first) = records.first() else {
+            return Err(Error::corruption(
+                "catalog recovery",
+                "missing durable PREPARE",
+            ));
+        };
+        if first.transaction_id != *transaction.as_bytes() || records.len() > 2 {
+            return Err(Error::corruption(
+                "catalog recovery",
+                "journal transaction mismatch",
+            ));
+        }
+        let CoordinatorPayload::Prepare(descriptors) = &first.payload else {
+            return Err(Error::corruption(
+                "catalog recovery",
+                "missing participant manifest",
+            ));
+        };
+        let descriptors = descriptors.clone();
+        let mut registry = self.lock_registry()?;
+        let mut databases = vec![(ColumnFamilyId::DEFAULT, Arc::clone(&self.default))];
+        for entry in &descriptors {
+            if entry.family_id == ColumnFamilyId::DEFAULT {
+                continue;
+            }
+            if !registry.data.names.contains_key(&entry.family_id.get()) {
+                return Err(unknown_family(entry.family_id));
+            }
+            self.ensure_open_slot(&mut registry)?;
+            let child_path = family_path(&self.root, entry.family_id.get());
+            reject_symlink(&child_path)?;
+            if !child_path.join("CURRENT").is_file() || !child_path.join("IDENTITY").is_file() {
+                return Err(Error::corruption(
+                    "catalog recovery",
+                    "missing participant storage",
+                ));
+            }
+            let mut options = self.options.clone();
+            options.create_if_missing = false;
+            options.error_if_exists = false;
+            let db = Arc::new(Database::open_for_catalog(
+                &child_path,
+                options,
+                self.filesystem.clone(),
+            )?);
+            registry
+                .opened
+                .insert(entry.family_id.get(), Arc::clone(&db));
+            databases.push((entry.family_id, db));
+        }
+        Database::recover_catalog_batch(
+            &databases,
+            &descriptors,
+            &mut journal,
+            &stage,
+            transaction,
+            &self.filesystem,
+        )?;
+        drop(journal);
+        let _ = self.filesystem.remove_stage(&stage);
+        let _ = self.filesystem.sync_directory(&self.root);
+        Ok(())
+    }
+
+    /// Atomically commit nonempty batches across at least two distinct registered
+    /// families. Always uses Sync durability, regardless of earlier write modes.
+    /// No participant becomes visible before all participant WALs are durable.
+    /// After an uncertain I/O failure, close/drop and reopen ColumnFamilies
+    /// before inspecting the outcome or retrying. Ordinary single-family APIs
+    /// retain their existing contract. PITR-bound catalogs reject this operation.
+    pub fn write_atomic(
+        &self,
+        batches: Vec<(ColumnFamilyId, WriteBatch)>,
+    ) -> Result<crate::DatabaseId> {
+        self.write_atomic_checked(batches, None)
+    }
+
+    /// Optimistic serializable cross-family commit against a catalog snapshot.
+    /// All families in the snapshot are validated under the ordered writer
+    /// gates; any intervening mutation causes a conservative conflict.
+    /// This also protects reads and predicates in families not being written.
+    pub fn write_atomic_if_snapshot(
+        &self,
+        snapshot: &ColumnFamiliesSnapshot,
+        batches: Vec<(ColumnFamilyId, WriteBatch)>,
+    ) -> Result<crate::DatabaseId> {
+        if !Arc::ptr_eq(&self.snapshot_pin, &snapshot._catalog_pin) {
+            return Err(Error::invalid_argument(
+                "snapshot",
+                "snapshot belongs to another catalog handle",
+            ));
+        }
+        self.write_atomic_checked(batches, Some(snapshot))
+    }
+
+    fn write_atomic_checked(
+        &self,
+        mut batches: Vec<(ColumnFamilyId, WriteBatch)>,
+        snapshot: Option<&ColumnFamiliesSnapshot>,
+    ) -> Result<crate::DatabaseId> {
+        self.ensure_writable()?;
+        batches.sort_by_key(|(id, _)| *id);
+        if batches.len() < 2 || batches.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(Error::invalid_argument(
+                "participants",
+                "expected at least two distinct families",
+            ));
+        }
+        if batches.len() > crate::database::coordinated::CATALOG_MAX_PARTICIPANTS {
+            return Err(Error::ResourceLimit {
+                resource: "catalog_participants",
+                limit: crate::database::coordinated::CATALOG_MAX_PARTICIPANTS as u64,
+                observed: batches.len() as u64,
+            });
+        }
+        let mut registry = self.lock_registry()?;
+        if registry.pitr {
+            return Err(Error::invalid_argument(
+                "pitr",
+                "coordinated transactions cannot be mixed with PITR",
+            ));
+        }
+        let mut by_id = BTreeMap::new();
+        by_id.insert(
+            ColumnFamilyId::DEFAULT,
+            (Arc::clone(&self.default), None, None),
+        );
+        if let Some(snapshot) = snapshot {
+            // Creation can extend the registry while a snapshot pins old
+            // handles. Validate membership as well as every captured horizon.
+            if snapshot.entries.len() != registry.data.names.len() + 1
+                || snapshot.entries.iter().any(|(info, _, _)| {
+                    info.id != ColumnFamilyId::DEFAULT
+                        && registry.data.names.get(&info.id.get()) != Some(&info.name)
+                })
+            {
+                return Err(Error::Conflict { keys: Vec::new() });
+            }
+            for (info, db, token) in &snapshot.entries {
+                by_id.insert(info.id, (Arc::clone(db), None, Some(token)));
+            }
+        }
+        for (id, batch) in batches {
+            let db = self.resolve_locked(id, &mut registry)?;
+            let entry = by_id.entry(id).or_insert((db, None, None));
+            if snapshot.is_some() && entry.2.is_none() {
+                return Err(Error::Conflict { keys: Vec::new() });
+            }
+            entry.1 = Some(batch);
+        }
+        let (databases, expected): (Vec<_>, Vec<_>) = by_id
+            .into_iter()
+            .map(|(id, (db, batch, token))| ((id, db, batch), token))
+            .unzip();
+        Database::commit_catalog_batch(&databases, &expected, &self.filesystem)
+    }
+
+    /// Look up the latest durable decision by transaction ID after reopening.
+    /// Older decisions may have been replaced; None is not proof of abort.
+    pub fn catalog_transaction_outcome(
+        &self,
+        transaction: crate::DatabaseId,
+    ) -> Result<Option<crate::CatalogTransactionOutcome>> {
+        let _registry = self.lock_registry()?;
+        crate::database::coordinated::read_receipt(
+            &self.filesystem,
+            &self.root,
+            self.default.identity(),
+            transaction,
+        )
     }
 
     pub(crate) fn pin_pitr_catalog(&self) -> Result<()> {
@@ -465,6 +659,30 @@ impl ColumnFamilies {
         options: WriteOptions,
     ) -> Result<()> {
         self.resolve(id)?.delete(key, options)
+    }
+
+    /// Persists an MVCC interval in one family without enumerating keys.
+    pub fn delete_range_native(
+        &self,
+        id: ColumnFamilyId,
+        start: impl AsRef<[u8]>,
+        end: impl AsRef<[u8]>,
+        options: WriteOptions,
+    ) -> Result<()> {
+        self.resolve(id)?.delete_range_native(start, end, options)
+    }
+
+    /// Snapshot-validated native range mutation in one family.
+    pub fn delete_range_native_if_snapshot(
+        &self,
+        id: ColumnFamilyId,
+        start: impl AsRef<[u8]>,
+        end: impl AsRef<[u8]>,
+        snapshot: &Snapshot,
+        options: WriteOptions,
+    ) -> Result<()> {
+        self.resolve(id)?
+            .delete_range_native_if_snapshot(start, end, snapshot, options)
     }
 
     /// Atomic bounded point-tombstone range deletion in one family.
@@ -1228,6 +1446,147 @@ use forgedb_core::crc32c;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn catalog_atomic_commit_crash_boundaries() -> Result<()> {
+        use super::*;
+        use crate::fault::{Action, Faults, Op};
+        const PATH: &str = "FORGEDB_TEST_ATOMIC_CATALOG_PATH";
+        const CASE: &str = "FORGEDB_TEST_ATOMIC_CATALOG_CASE";
+        fn payload(value: &[u8]) -> Result<WriteBatch> {
+            let mut batch = WriteBatch::new();
+            batch.put(b"key", value)?;
+            Ok(batch)
+        }
+        if let Some(path) = std::env::var_os(PATH) {
+            let case =
+                std::env::var(CASE).map_err(|_| Error::corruption("test", "missing crash case"))?;
+            let faults = Arc::new(Faults::default());
+            let group = ColumnFamilies::open_managed(
+                PathBuf::from(path),
+                Options::default(),
+                ManagedFs(None, Some(faults.clone())),
+            )?;
+            let family = ColumnFamilyId::new(1);
+            // Resolve participant before arming so opening never consumes a fault.
+            group.get(family, b"key")?;
+            let (op, prefix, skip) = match case.as_str() {
+                "prepared" => (Op::Sync, "COORDINATOR", 1),
+                "root-fenced" => (Op::Rename, "IDENTITY", 0),
+                "all-fenced" => (Op::Rename, "IDENTITY", 1),
+                "commit" | "commit-missing" => (Op::Sync, "COORDINATOR", 2),
+                "receipt" => (Op::Rename, ".forgedb-last-transaction", 0),
+                "one-install" => (Op::Sync, "WAL-", 4),
+                "one-cleared" => (Op::Rename, "IDENTITY", 2),
+                "root-cleared" => (Op::Rename, "IDENTITY", 3),
+                _ => return Err(Error::corruption("test", "unknown crash case")),
+            };
+            faults.arm(op, prefix, skip, Action::ExitAfter);
+            group.write_atomic(vec![
+                (ColumnFamilyId::DEFAULT, payload(b"new")?),
+                (family, payload(b"new")?),
+            ])?;
+            return Err(Error::corruption(
+                "test",
+                format!("fault not reached: {case}"),
+            ));
+        }
+        for (case, committed) in [
+            ("prepared", false),
+            ("root-fenced", false),
+            ("all-fenced", false),
+            ("commit", true),
+            ("commit-missing", true),
+            ("receipt", true),
+            ("one-install", true),
+            ("one-cleared", true),
+            ("root-cleared", true),
+        ] {
+            let root = std::env::temp_dir().join(format!(
+                "forgedb-atomic-{case}-{}",
+                crate::DatabaseId::random()
+            ));
+            let group = ColumnFamilies::open(&root, Options::default())?;
+            let family = group.create("named")?;
+            group.write(
+                ColumnFamilyId::DEFAULT,
+                payload(b"old")?,
+                WriteOptions::sync(),
+            )?;
+            group.write(family, payload(b"old")?, WriteOptions::sync())?;
+            group.flush(ColumnFamilyId::DEFAULT)?;
+            group.flush(family)?;
+            group.close()?;
+            drop(group);
+            let exe =
+                std::env::current_exe().map_err(|source| Error::io("test_exe", None, source))?;
+            let status = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "column_families::tests::catalog_atomic_commit_crash_boundaries",
+                ])
+                .env(PATH, &root)
+                .env(CASE, case)
+                .status()
+                .map_err(|source| Error::io("test_child", None, source))?;
+            assert_eq!(status.code(), Some(91), "{case}");
+            if case != "prepared" && case != "root-cleared" {
+                assert!(Database::open(&root, Options::default()).is_err(), "{case}");
+            }
+            let (_, fence) = forgedb_fs::read_catalog_identity(&ManagedFs::default(), &root)?;
+            if case == "commit-missing" {
+                let transaction =
+                    fence.ok_or_else(|| Error::corruption("test", "missing root fence"))?;
+                let participant = crate::database::coordinated::stage_path(&root, transaction)
+                    .join("P-0000000001");
+                fs::remove_dir_all(&participant).map_err(|source| {
+                    Error::io("test_remove_participant", Some(participant), source)
+                })?;
+                assert!(ColumnFamilies::open(&root, Options::default()).is_err());
+                assert!(Database::open(&root, Options::default()).is_err());
+                fs::remove_dir_all(&root)
+                    .map_err(|source| Error::io("test_cleanup", Some(root), source))?;
+                continue;
+            }
+            let group = ColumnFamilies::open(&root, Options::default())?;
+            if let Some(transaction) = fence {
+                let outcome = if committed {
+                    crate::CatalogTransactionOutcome::Committed
+                } else {
+                    crate::CatalogTransactionOutcome::Aborted
+                };
+                assert_eq!(
+                    group.catalog_transaction_outcome(transaction)?,
+                    Some(outcome),
+                    "{case}"
+                );
+            }
+            let expected = if committed { b"new" } else { b"old" };
+            assert_eq!(
+                group.get(ColumnFamilyId::DEFAULT, b"key")?,
+                Some(expected.to_vec()),
+                "{case}"
+            );
+            assert_eq!(
+                group.get(family, b"key")?,
+                Some(expected.to_vec()),
+                "{case}"
+            );
+            group.close()?;
+            drop(group);
+            let reopened = ColumnFamilies::open(&root, Options::default())?;
+            assert_eq!(
+                reopened.get(family, b"key")?,
+                Some(expected.to_vec()),
+                "{case}"
+            );
+            reopened.close()?;
+            drop(reopened);
+            fs::remove_dir_all(&root)
+                .map_err(|source| Error::io("test_cleanup", Some(root), source))?;
+        }
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

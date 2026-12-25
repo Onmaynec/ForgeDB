@@ -33,7 +33,7 @@ def verify(exe, db, expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0", "v1.6.0", "v1.7.0", "v1.8.0", "v1.9.0", "v1.10.0"])
+    parser.add_argument("--baseline", default="v1.0.0", choices=["v1.0.0", "v1.0.1", "v1.1.0", "v1.2.0", "v1.3.0", "v1.4.0", "v1.4.1", "v1.5.0", "v1.6.0", "v1.7.0", "v1.8.0", "v1.9.0", "v1.10.0", "v1.11.0"])
     base = parser.parse_args().baseline
     current_target = ROOT / "target" / "release" / EXE
     run("cargo", "build", "--locked", "--release", "-p", "forgedb-cli")
@@ -130,7 +130,7 @@ def main():
                 offset = end + 32
             if offset != len(stream) or digest != head[76:108]:
                 raise RuntimeError("Неверная граница PITR")
-            if base in {"v1.9.0","v1.10.0"}:
+            if base in {"v1.9.0", "v1.10.0", "v1.11.0"}:
                 run(previous, "pitr-info", history)
                 run(previous, "pitr-restore", history, root / "legacy", "--point", 1)
                 verify(current_target, root / "legacy", {**expected, "point": b"ready"})
@@ -154,7 +154,7 @@ def main():
                     or hashlib.sha256(segment[16:-32]).digest() != head[76:108]
                     or segment[-32:] != head[76:108]):
                 raise RuntimeError("Нарушена цепочка PITR V2 после ротации")
-            if base == "v1.10.0":
+            if base in {"v1.10.0", "v1.11.0"}:
                 run(previous, "pitr-info", rotated)
                 run(previous, "pitr-restore", rotated, root / "rotated-legacy", "--point", 1)
                 verify(current_target, root / "rotated-legacy", {**expected, "increment": b"new", "rotation": b"keep"})

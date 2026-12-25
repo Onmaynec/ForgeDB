@@ -141,3 +141,16 @@ python3 scripts/benchmark_matrix.py --engines pitr-v1 pitr-v2 --mb 100 \
 **ForgeDB performance matrix**. Профили engines, scaling, soak, pitr и paired
 сохраняют отчёты в артефактах. Большие размеры запускаются отдельно на
 выделенном диске.
+
+
+## v1.12.0 reproduction
+
+The release PR runs the existing 100 MB, six-engine Linux matrix (ForgeDB,
+RocksDB, redb, Fjall, LevelDB, LMDB) with three trials. The raw report includes
+the precise command, source/lockfile/binary hashes, host RAM, filesystem and
+compiler. Native harness and /proc-based OS metrics remain Linux-only. The
+older cross-platform Sync protocol in [BENCHMARK_ENGINES.md](BENCHMARK_ENGINES.md)
+runs separately on Windows and Linux; it is not the same six-engine matrix.
+The matrix's `cold` flag remains advisory eviction before opening the database;
+it is not a guarantee of nonresident pages after open. For verified Linux SST
+first-pass scans and dedicated churn, see [PERFORMANCE_SCALABILITY.md](PERFORMANCE_SCALABILITY.md).

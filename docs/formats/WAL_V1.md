@@ -1,60 +1,60 @@
-# Формат WAL V1
+# WAL V1 Format
 
-Статус: нормативный для ForgeDB v0.1.0.
+Status: current WAL frame format for ForgeDB 1.x; the historical layout was introduced in v0.1.0.
 
-Все целые числа кодируются в little-endian. Размеры и счётчики проверяются до выделения памяти.
-Reader обязан отклонять неизвестные версии, ненулевые reserved-поля, несовпадающий database identity,
-неверный номер файла, переполнение длины и checksum mismatch.
+All integers are encoded in little-endian byte order. Sizes and counters are validated before memory allocation. A reader MUST reject unknown versions, non-zero reserved fields, mismatched database identity, an unexpected file number, length overflow, and checksum mismatches.
 
-## Имя файла
+## File names and generations
 
-В v0.1.0 используется один файл:
+WAL V1 uses canonical numbered filenames:
 
 ```text
-WAL-000001.log
+WAL-{file_number:06}.log
 ```
 
-Номер файла в заголовке обязан быть равен `1`.
+`file_number` is a non-zero generation number. For example, `WAL-000001.log` is the first generation. The file header stores the same number that the reader expects.
 
-## Заголовок файла: 64 байта
+ForgeDB v0.1.0 used only `WAL-000001.log`. The current engine may use multiple numbered WAL generations. The active and previous generations are selected through `log_number` and `previous_log_number` in the authoritative MANIFEST; a reader MUST NOT select them by simply scanning the directory. Creating a new generation and retiring an old one are storage-engine/MANIFEST operations, not new WAL V1 frame-layout variants.
 
-| Смещение | Размер | Поле | Значение |
+## File header: 64 bytes
+
+| Offset | Size | Field | Value |
 |---:|---:|---|---|
 | 0 | 8 | magic | ASCII `FORGEWAL` |
 | 8 | 2 | format_version | `1` |
 | 10 | 2 | header_length | `64` |
 | 12 | 4 | flags | `0` |
-| 16 | 16 | database_id | байты `DatabaseId` |
-| 32 | 8 | file_number | `1` |
-| 40 | 8 | created_unix_ms | время создания |
-| 48 | 12 | reserved | все байты `0` |
-| 60 | 4 | header_crc32c | CRC32C диапазона `[0, 60)` |
+| 16 | 16 | database_id | `DatabaseId` bytes |
+| 32 | 8 | file_number | non-zero generation number; must match the expected number |
+| 40 | 8 | created_unix_ms | creation time |
+| 48 | 12 | reserved | all bytes are `0` |
+| 60 | 4 | header_crc32c | CRC32C over range `[0, 60)` |
 
-CRC использует полином Castagnoli. Повреждённый или физически усечённый заголовок всегда блокирует открытие.
+The CRC uses the Castagnoli polynomial. A corrupted or physically truncated header always prevents the database from opening.
 
-## Кадр WriteBatch
+## WriteBatch frame
 
-Каждый batch хранится одним логическим кадром. Fragmentation и resynchronization в v0.1.0 отсутствуют.
+Each batch is stored as one logical frame. Fragmentation and resynchronization are not supported.
 
-### Заголовок кадра: 32 байта
+### Frame header: 32 bytes
 
-| Смещение | Размер | Поле | Значение |
+| Offset | Size | Field | Value |
 |---:|---:|---|---|
 | 0 | 4 | frame_magic | ASCII `FWF1` |
 | 4 | 4 | total_frame_length | `32 + payload_length` |
-| 8 | 4 | frame_crc32c | CRC32C заголовка `[12, 32)` и payload |
-| 12 | 1 | record_type | `1` для WriteBatch |
+| 8 | 4 | frame_crc32c | CRC32C over header bytes `[12, 32)` and the payload |
+| 12 | 1 | record_type | `1` for WriteBatch |
 | 13 | 1 | flags | `0` |
 | 14 | 2 | reserved | `0` |
-| 16 | 8 | sequence_start | первый sequence batch, не `0` |
-| 24 | 4 | operation_count | число операций, больше `0` |
-| 28 | 4 | payload_length | размер payload |
+| 16 | 8 | sequence_start | first sequence number in the batch; must not be `0` |
+| 24 | 4 | operation_count | number of operations; must be greater than `0` |
+| 28 | 4 | payload_length | payload size |
 
-`sequence_start + operation_count - 1` обязан помещаться в допустимый диапазон `SequenceNumber`.
+`sequence_start + operation_count - 1` MUST fit in the supported `SequenceNumber` range.
 
 ## Payload
 
-Payload содержит ровно `operation_count` операций подряд.
+The payload contains exactly `operation_count` operations, concatenated without separators.
 
 ### Put
 
@@ -77,33 +77,30 @@ value_length = 0                  varint32
 key                               key_length bytes
 ```
 
-После последней операции не допускаются trailing bytes. `value_length` у Delete обязан быть равен нулю.
+Trailing bytes after the final operation are not allowed. For Delete, `value_length` MUST be zero. The current WriteBatch decoder accepts only the local default column family (ID 0); a nonzero ID is rejected by the core batch API.
 
 ## Varint32
 
-Используется unsigned LEB128 не длиннее пяти байт. Пятый байт не может содержать значимые биты выше `0x0f`.
-Переполненный, слишком длинный или усечённый varint считается corruption.
+Unsigned LEB128 is used, with a maximum encoded length of five bytes. The fifth byte MUST NOT contain significant bits above `0x0f`. An overflowing, longer-than-five-byte, or truncated varint is corruption. Writers emit the shortest encoding; V1 readers accept non-minimal encodings that terminate within five bytes and fit in u32.
 
-## Правила replay
+## Replay rules
 
-1. Заголовок файла читается и полностью проверяется.
-2. Кадры читаются строго последовательно без поиска следующего magic.
-3. Полный кадр проверяется по структуре, лимитам и CRC32C до применения операций.
-4. Batch применяется к memtable только после успешного декодирования всего кадра.
-5. Разрешены возрастающие sequence с пропусками, возникшими из-за `DisableWal`.
-6. Пересечение с уже воспроизведённым sequence-диапазоном или откат sequence считается corruption.
-7. Только последний физически неполный заголовок или payload может быть отброшен.
-8. При read-write открытии неполный хвост усекается до последней проверенной границы и синхронизируется.
-9. Checksum mismatch полного кадра, неверная сигнатура или структурная ошибка всегда блокируют открытие.
+1. The header of every selected generation is read and fully validated, including database identity and the expected file number.
+2. Frames are read strictly in sequence; the reader MUST NOT search for the next magic value.
+3. A complete frame is validated for structure, limits, and CRC32C before any operation is applied.
+4. A batch is applied to the memtable only after the entire frame has been decoded successfully.
+5. Increasing sequence numbers with gaps are allowed within a generation when gaps were produced by `DisableWal`. Ordering across generations is additionally controlled by MANIFEST state and the storage engine's replay coordinator.
+6. Overlap with an already replayed sequence range or a sequence rollback is corruption.
+7. Only the final physically incomplete header or payload in the selected tail generation may be discarded under the recovery policy. A complete frame with invalid contents is not an allowed truncation.
+8. On read-write open, an allowed incomplete tail is truncated to the last validated boundary and synchronized.
+9. A complete frame with a checksum mismatch, invalid signature, or structural error always prevents the database from opening.
 
-## Ограничения v0.1.0
+## V1 format limits
 
-- один WAL-файл;
-- нет rotation;
-- нет fragment records;
-- нет compression и encryption;
-- нет MANIFEST, поэтому номер WAL фиксирован;
-- максимальный payload ограничен `Limits::max_batch_size`;
-- максимальное число операций ограничено `Limits::max_batch_operations`.
+- One WriteBatch per frame; fragment records are not supported.
+- Compression and encryption are not supported.
+- WAL format does not define rotation, active/previous generation selection, or retirement; those are defined by MANIFEST and the storage engine.
+- Maximum payload size is limited by `Limits::max_batch_size`.
+- Maximum operation count is limited by `Limits::max_batch_operations`.
 
-Любое изменение layout требует нового `format_version` и отдельного ADR.
+Any change to the layout or semantics of a required record type requires a new `format_version` and a separate ADR.

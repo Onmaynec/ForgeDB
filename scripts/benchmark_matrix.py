@@ -12,6 +12,9 @@ import platform
 import shutil
 import statistics
 import subprocess
+import sys
+from datetime import datetime, timezone
+from benchmark_soak import command_output, total_memory_bytes, processor_model
 import tempfile
 import tomllib
 
@@ -378,6 +381,21 @@ def main():
     def fingerprint(path):
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
+    data["environment"] = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "command": [sys.executable, *sys.argv],
+        "commit": command_output(["git", "rev-parse", "HEAD"]),
+        "rustc": command_output(["rustc", "-vV"]),
+        "cargo": command_output(["cargo", "--version"]),
+        "cxx": command_output(["c++", "--version"]),
+        "os": platform.platform(),
+        "cpu": processor_model(),
+        "total_memory_bytes": total_memory_bytes(),
+        "lockfile_sha256": fingerprint(WORK / "Cargo.lock"),
+        "key_bytes": 8, "value_bytes": 1016,
+        "durability": "Sync / Immediate / corresponding durable transaction; compression off",
+        "cache_policy": "warm: workload-specific warmup; cold: private-file advisory eviction before open, not verified by mincore",
+    }
     data["binaries"] = {
         k: fingerprint(a.native if k in NATIVE else binary) for k in a.engines
     }
@@ -397,7 +415,8 @@ def main():
     for mb in a.mb:
         rows = (mb * 10**6 + 1023) // 1024
         for trial in range(a.trials):
-            for engine in a.engines:
+            engine_order = a.engines if trial % 2 == 0 else list(reversed(a.engines))
+            for engine in engine_order:
                 factor = 6 if engine.startswith("pitr") else 3
                 if engine == "forge" and set(a.cases) <= {
                     "C",

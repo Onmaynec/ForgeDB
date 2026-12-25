@@ -37,6 +37,9 @@ fn main() -> Result<()> {
             | "reverse"
             | "sst_scan"
             | "sst_reverse"
+            | "range"
+            | "sst_range"
+            | "write"
     );
     if rows == 0 || queries == 0 || !supported {
         return Err(Error::invalid_argument(
@@ -45,18 +48,27 @@ fn main() -> Result<()> {
         ));
     }
 
-    let path = std::env::temp_dir().join(format!("forgedb-scalability-{}", DatabaseId::random()));
+    let root = args
+        .get(5)
+        .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
+    let path = root.join(format!("forgedb-scalability-{}", DatabaseId::random()));
+    let verified_cold = args.get(6).is_some_and(|arg| arg == "verified-cold");
+    if verified_cold && !matches!(mode, "sst_scan" | "sst_reverse") {
+        return Err(Error::invalid_argument(
+            "benchmark",
+            "verified cold requires an SST full scan",
+        ));
+    }
     let governor = Arc::new(ResourceGovernor::new(ResourceLimits::default())?);
-    let db = Database::open_with_resources(
-        &path,
-        Options {
-            data_block_size: 4096,
-            memtable_size: 64 * 1024 * 1024,
-            ..Options::default()
-        },
-        Arc::clone(&governor),
-    )?;
+    let options = Options {
+        data_block_size: 4096,
+        memtable_size: 64 * 1024 * 1024,
+        ..Options::default()
+    };
+    let mut db = Database::open_with_resources(&path, options.clone(), Arc::clone(&governor))?;
     let mut samples = Vec::new();
+    let mut setup_samples = Vec::new();
+    let mut warm_scan = None;
 
     if mode == "txn" {
         let mut tx = db.begin_transaction()?;
@@ -78,20 +90,88 @@ fn main() -> Result<()> {
         tx.rollback()?;
     } else {
         for key in 0..rows {
-            db.put(key.to_be_bytes(), VALUE, WriteOptions::no_sync())?;
+            if mode == "write" {
+                let start = Instant::now();
+                db.put(key.to_be_bytes(), VALUE, WriteOptions::no_sync())?;
+                samples.push(start.elapsed().as_nanos());
+            } else {
+                db.put(key.to_be_bytes(), VALUE, WriteOptions::no_sync())?;
+            }
         }
 
         let sst_mode = matches!(
             mode,
-            "sst" | "sst_get" | "sst_multi" | "sst_scan" | "sst_reverse"
+            "sst" | "sst_get" | "sst_multi" | "sst_scan" | "sst_reverse" | "sst_range"
         );
         if sst_mode {
             db.flush()?;
+        }
+        if verified_cold {
+            db.close()?;
+            drop(db);
+            db = Database::open_with_resources(&path, options, Arc::clone(&governor))?;
+            benchmark_handshake(&format!("COLD_READY={}", path.display()))?;
         }
         let snapshot = db.snapshot()?;
         let read_options = ReadOptions::from_snapshot(&snapshot);
 
         match mode {
+            "write" => {
+                // NoSync write timings; correctness verification is untimed.
+                for key in 0..rows {
+                    if !expected_value(
+                        db.get_with_options(key.to_be_bytes(), read_options.clone())?,
+                    ) {
+                        return Err(Error::corruption(
+                            "benchmark",
+                            "write verification mismatch",
+                        ));
+                    }
+                }
+            }
+            "range" | "sst_range" => {
+                const WIDTH: u32 = 32;
+                let width = WIDTH.min(rows);
+                for i in 0..queries {
+                    let lower = i.wrapping_mul(2654435761) % (rows - width + 1);
+                    let upper = lower + width - 1;
+                    let range = lower.to_be_bytes().to_vec()..=upper.to_be_bytes().to_vec();
+                    let reverse = i % 2 != 0;
+                    let start = Instant::now();
+                    let iterator = if reverse {
+                        db.scan_reverse(range, read_options.clone())?
+                    } else {
+                        db.scan(range, read_options.clone())?
+                    };
+                    setup_samples.push(start.elapsed().as_nanos());
+                    let mut count = 0u32;
+                    for row in iterator {
+                        let (key, value) = row?;
+                        let expected = if reverse {
+                            upper.saturating_sub(count)
+                        } else {
+                            lower.saturating_add(count)
+                        };
+                        if count >= width
+                            || key.as_slice() != expected.to_be_bytes()
+                            || value != VALUE
+                        {
+                            return Err(Error::corruption(
+                                "benchmark",
+                                "bounded scan result mismatch",
+                            ));
+                        }
+                        count += 1;
+                    }
+                    if count != width {
+                        return Err(Error::corruption(
+                            "benchmark",
+                            "bounded scan count mismatch",
+                        ));
+                    }
+                    samples.push(start.elapsed().as_nanos());
+                }
+            }
             "get" | "sst_get" => {
                 for i in 0..queries {
                     let key = rows - 1 - (i.wrapping_mul(2654435761) % rows);
@@ -126,36 +206,45 @@ fn main() -> Result<()> {
             }
             "scan" | "reverse" | "sst_scan" | "sst_reverse" => {
                 let reverse = matches!(mode, "reverse" | "sst_reverse");
-                let start = Instant::now();
-                let iterator = if reverse {
-                    db.scan_reverse(.., read_options)?
-                } else {
-                    db.scan(.., read_options)?
-                };
-                let mut expected = if reverse { rows - 1 } else { 0 };
-                let mut count = 0u32;
-                for item in iterator {
-                    let (key, value) = item?;
-                    if key.as_slice() != expected.to_be_bytes().as_slice() || value != VALUE {
+                for pass in 0..2 {
+                    let start = Instant::now();
+                    let iterator = if reverse {
+                        db.scan_reverse(.., read_options.clone())?
+                    } else {
+                        db.scan(.., read_options.clone())?
+                    };
+                    let setup = start.elapsed().as_nanos();
+                    let mut expected = if reverse { rows - 1 } else { 0 };
+                    let mut count = 0u32;
+                    for item in iterator {
+                        let (key, value) = item?;
+                        if key.as_slice() != expected.to_be_bytes().as_slice() || value != VALUE {
+                            return Err(Error::corruption(
+                                "benchmark",
+                                "full scan ordering or value mismatch",
+                            ));
+                        }
+                        count += 1;
+                        expected = if reverse {
+                            expected.saturating_sub(1)
+                        } else {
+                            expected.saturating_add(1)
+                        };
+                    }
+                    if count != rows {
                         return Err(Error::corruption(
                             "benchmark",
-                            "full scan ordering or value mismatch",
+                            "full scan row count mismatch",
                         ));
                     }
-                    count += 1;
-                    expected = if reverse {
-                        expected.saturating_sub(1)
+                    let elapsed = start.elapsed().as_nanos();
+                    if pass == 0 {
+                        setup_samples.push(setup);
+                        samples.push(elapsed);
                     } else {
-                        expected.saturating_add(1)
-                    };
+                        warm_scan = Some((setup, elapsed));
+                    }
                 }
-                if count != rows {
-                    return Err(Error::corruption(
-                        "benchmark",
-                        "full scan row count mismatch",
-                    ));
-                }
-                samples.push(start.elapsed().as_nanos());
             }
             _ => {
                 // Keep the original point-range scan microbenchmark as a baseline.
@@ -169,6 +258,7 @@ fn main() -> Result<()> {
                     } else {
                         db.scan_reverse(range, opts)?
                     };
+                    setup_samples.push(start.elapsed().as_nanos());
                     let first = iterator.next().transpose()?;
                     if first != Some((key.to_be_bytes().to_vec(), VALUE.to_vec()))
                         || iterator.next().is_some()
@@ -196,8 +286,46 @@ fn main() -> Result<()> {
         percentile(99),
         governor.stats()?.iterators.peak
     );
+    if !setup_samples.is_empty() {
+        setup_samples.sort_unstable();
+        let setup_p = |p: usize| setup_samples[(setup_samples.len() - 1) * p / 100];
+        println!(
+            "setup_p50_ns={} setup_p95_ns={} setup_p99_ns={}",
+            setup_p(50),
+            setup_p(95),
+            setup_p(99)
+        );
+    }
+    if let Some((setup, elapsed)) = warm_scan {
+        println!(
+            "warm_setup_ns={setup} warm_scan_ns={elapsed} warm_iteration_ns={}",
+            elapsed.saturating_sub(setup)
+        );
+    }
+    if args.get(4).is_some_and(|arg| arg == "rss-handshake") {
+        benchmark_handshake("RSS_READY")?;
+    }
     db.close()?;
     drop(db);
     std::fs::remove_dir_all(&path).map_err(|e| Error::io("bench_cleanup", Some(path), e))?;
+    Ok(())
+}
+
+fn benchmark_handshake(marker: &str) -> Result<()> {
+    use std::io::Write;
+    println!("{marker}");
+    std::io::stdout()
+        .flush()
+        .map_err(|e| Error::io("bench_stdout", None, e))?;
+    let mut reply = String::new();
+    std::io::stdin()
+        .read_line(&mut reply)
+        .map_err(|e| Error::io("bench_stdin", None, e))?;
+    if reply.trim() != "go" {
+        return Err(Error::invalid_argument(
+            "benchmark",
+            "monitor handshake missing",
+        ));
+    }
     Ok(())
 }

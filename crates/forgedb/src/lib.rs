@@ -7,6 +7,8 @@
 //! FQL V1 реализован в `forgedb-cli` поверх публичных API; persisted format не меняется.
 
 mod archive;
+#[cfg(test)]
+mod catalog_barrier;
 mod column_families;
 mod database;
 mod entry_cursor;
@@ -42,6 +44,7 @@ pub use column_families::{
     ColumnFamilies, ColumnFamiliesSnapshot, ColumnFamilyInfo, FamilyMaintenance,
     FamilyMaintenanceBatchReport, FamilyMaintenanceReport, FamilyResidency,
 };
+pub use database::coordinated::CatalogTransactionOutcome;
 pub use database::{
     BackgroundOptions, BackgroundStats, BackgroundTask, GroupCommitOptions, GroupCommitStats,
     MaintenanceStats, StreamingDatabase as Database, WritePipelineOptions,
