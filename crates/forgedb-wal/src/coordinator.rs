@@ -362,6 +362,7 @@ pub enum CoordinatorOutcome {
 struct JournalState {
     records: Vec<CoordinatorRecord>,
     outcomes: BTreeMap<[u8; 16], CoordinatorOutcome>,
+    prepares: BTreeMap<[u8; 16], usize>,
     frontiers: BTreeMap<ColumnFamilyId, CoordinatorParticipant>,
     identities: BTreeMap<[u8; 16], ColumnFamilyId>,
     valid_bytes: usize,
@@ -414,6 +415,8 @@ impl JournalState {
     fn push(&mut self, record: CoordinatorRecord, encoded_len: usize) {
         let outcome = match &record.payload {
             CoordinatorPayload::Prepare(entries) => {
+                self.prepares
+                    .insert(record.transaction_id, self.records.len());
                 // Even an aborted prepare consumes its transaction ID,
                 // physical location and logical sequence interval.
                 for entry in entries {
@@ -558,6 +561,90 @@ impl<W: forgedb_fs::WritableFile> CoordinatorJournal<W> {
     pub fn outcome(&self, transaction_id: [u8; 16]) -> Result<Option<CoordinatorOutcome>> {
         self.records()?;
         Ok(self.state.outcomes.get(&transaction_id).copied())
+    }
+
+    /// Verify every participant of one durable committed transaction before
+    /// returning any batches to the caller. Pending, aborted, unknown and
+    /// poisoned outcomes never authorize reads or installation.
+    ///
+    /// The resolver must return the current registry's database identity and
+    /// trusted directory for each family, under the exclusive catalog lock.
+    /// The aggregate encoded payload and operation counts share the supplied
+    /// batch limits, checked before resolving or reading any file. This is
+    /// still only recovery validation: it neither installs nor checkpoints
+    /// the returned batches, and the caller must keep the visibility barrier
+    /// exclusive until all participants have been installed atomically.
+    pub fn read_committed<F: forgedb_fs::FileSystem>(
+        &self,
+        fs: &F,
+        transaction_id: [u8; 16],
+        limits: &Limits,
+        mut resolve: impl FnMut(ColumnFamilyId) -> Result<(DatabaseId, std::path::PathBuf)>,
+    ) -> Result<Vec<PreparedWalBatch>> {
+        if self.outcome(transaction_id)? != Some(CoordinatorOutcome::Committed) {
+            return Err(corrupt("transaction does not have a durable COMMIT"));
+        }
+        limits.validate()?;
+        let index = self
+            .state
+            .prepares
+            .get(&transaction_id)
+            .ok_or_else(|| corrupt("committed transaction has no PREPARE"))?;
+        let Some(CoordinatorPayload::Prepare(entries)) =
+            self.state.records.get(*index).map(|record| &record.payload)
+        else {
+            return Err(corrupt("committed transaction has invalid PREPARE"));
+        };
+        let overhead = (PREPARED_WAL_HEADER_SIZE + crate::WAL_FRAME_HEADER_SIZE) as u64;
+        let mut bytes = 0u64;
+        let mut operations = 0u64;
+        for entry in entries {
+            entry.validate()?;
+            if entry.offset != crate::WAL_HEADER_SIZE as u64 {
+                return Err(corrupt("invalid immutable participant offset"));
+            }
+            bytes = bytes
+                .checked_add(u64::from(entry.length) - overhead)
+                .ok_or_else(|| corrupt("transaction payload size overflow"))?;
+            operations = operations
+                .checked_add(u64::from(entry.operations))
+                .ok_or_else(|| corrupt("transaction operation count overflow"))?;
+        }
+        for (resource, observed, limit) in [
+            (
+                "coordinator_transaction_payload",
+                bytes,
+                limits.max_batch_size,
+            ),
+            (
+                "coordinator_transaction_operations",
+                operations,
+                limits.max_batch_operations,
+            ),
+        ] {
+            if observed > limit as u64 {
+                return Err(Error::ResourceLimit {
+                    resource,
+                    limit: limit as u64,
+                    observed,
+                });
+            }
+        }
+        let mut directories = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let (database_id, directory) = resolve(entry.family_id)?;
+            if database_id != entry.database_id {
+                return Err(corrupt("participant identity does not match registry"));
+            }
+            directories.push(directory);
+        }
+        entries
+            .iter()
+            .zip(directories)
+            .map(|(entry, directory)| {
+                crate::read_prepared_wal(fs, &directory, transaction_id, entry, limits)
+            })
+            .collect()
     }
 
     /// Append and fsync exactly one legal transition. An uncertain write or

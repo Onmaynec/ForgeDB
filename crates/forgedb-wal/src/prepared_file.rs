@@ -162,6 +162,144 @@ mod tests {
     }
 
     #[test]
+    fn committed_recovery_validates_every_participant_before_returning_any() -> Result<()> {
+        use crate::{
+            CoordinatorPayload, CoordinatorRecord, create_coordinator_journal,
+            open_coordinator_journal,
+        };
+        use forgedb_core::Sha256;
+
+        let dir = TestDir::new()?;
+        let fs = NativeFileSystem;
+        let limits = Limits::default();
+        let catalog_id = DatabaseId::random();
+        let transaction_id = [7; 16];
+        let first = dir.0.join("first");
+        let second = dir.0.join("second");
+        fs.create_dir_all(&first)?;
+        fs.create_dir_all(&second)?;
+        let first_id = DatabaseId::random();
+        let second_id = DatabaseId::random();
+        let mut batch = WriteBatch::new();
+        batch.put(b"key", b"value")?;
+        let mut descriptors = Vec::new();
+        for (family_id, database_id, directory) in [
+            (ColumnFamilyId::DEFAULT, first_id, &first),
+            (ColumnFamilyId::new(1), second_id, &second),
+        ] {
+            descriptors.push(create_prepared_wal(
+                &fs,
+                directory,
+                PreparedWalIdentity {
+                    transaction_id,
+                    family_id,
+                    database_id,
+                    wal_number: 1,
+                },
+                SequenceNumber::FIRST,
+                &batch,
+                &limits,
+            )?);
+        }
+        let record = CoordinatorRecord {
+            catalog_id,
+            index: 1,
+            transaction_id,
+            payload: CoordinatorPayload::Prepare(descriptors.clone()),
+        };
+        let path = dir.0.join("COORDINATOR");
+        let mut journal = create_coordinator_journal(&fs, &path, catalog_id, 2, 4096)?;
+        let mut resolutions = 0;
+        assert!(
+            journal
+                .read_committed(&fs, transaction_id, &limits, |_| {
+                    resolutions += 1;
+                    Err(corrupt("must not resolve unknown transaction"))
+                })
+                .is_err()
+        );
+        journal.append(record.clone())?;
+        assert!(
+            journal
+                .read_committed(&fs, transaction_id, &limits, |_| {
+                    resolutions += 1;
+                    Err(corrupt("must not resolve pending transaction"))
+                })
+                .is_err()
+        );
+        assert_eq!(resolutions, 0);
+        journal.append(CoordinatorRecord {
+            index: 2,
+            payload: CoordinatorPayload::Commit(Sha256::digest(&record.encode(2)?)),
+            ..record
+        })?;
+        drop(journal);
+        let journal = open_coordinator_journal(&fs, &path, catalog_id, 2, 4096)?;
+        let resolve = |family| match family {
+            ColumnFamilyId::DEFAULT => Ok((first_id, first.clone())),
+            id if id == ColumnFamilyId::new(1) => Ok((second_id, second.clone())),
+            _ => Err(corrupt("unknown test family")),
+        };
+        let batches = journal.read_committed(&fs, transaction_id, &limits, resolve)?;
+        assert_eq!(batches.len(), 2);
+        for (batch_result, descriptor) in batches.iter().zip(&descriptors) {
+            assert_eq!(batch_result.identity.database_id, descriptor.database_id);
+            assert_eq!(batch_result.batch.batch.operations(), batch.operations());
+        }
+
+        // Every aggregate preflight failure occurs before even resolving a
+        // directory; it cannot allocate a partial transaction's data.
+        let small = Limits {
+            max_batch_operations: 1,
+            ..limits
+        };
+        assert!(matches!(
+            journal.read_committed(&fs, transaction_id, &small, |_| {
+                resolutions += 1;
+                Err(corrupt("must not resolve oversized transaction"))
+            }),
+            Err(Error::ResourceLimit {
+                resource: "coordinator_transaction_operations",
+                ..
+            })
+        ));
+        assert_eq!(resolutions, 0);
+        assert!(
+            journal
+                .read_committed(&fs, transaction_id, &limits, |_| {
+                    Ok((DatabaseId::random(), first.clone()))
+                })
+                .is_err()
+        );
+
+        // Losing or damaging the last participant must not return the
+        // first participant for installation or repair the last one's file.
+        let last = second.join(wal_file_name(1));
+        let original =
+            fs::read(&last).map_err(|e| Error::io("test_read", Some(last.clone()), e))?;
+        fs.remove_file(&last)?;
+        assert!(
+            journal
+                .read_committed(&fs, transaction_id, &limits, resolve)
+                .is_err()
+        );
+        let mut damaged = original;
+        let end = damaged.len() - 1;
+        damaged[end] ^= 1;
+        fs::write(&last, &damaged).map_err(|e| Error::io("test_write", Some(last.clone()), e))?;
+        assert!(
+            journal
+                .read_committed(&fs, transaction_id, &limits, resolve)
+                .is_err()
+        );
+        assert_eq!(
+            fs::read(&last).map_err(|e| Error::io("test_read", Some(last), e))?,
+            damaged
+        );
+        Ok(())
+    }
+
+    #[test]
     fn durable_participant_round_trips_but_v1_never_replays_or_repairs_it() -> Result<()> {
         let dir = TestDir::new()?;
         let fs = NativeFileSystem;
