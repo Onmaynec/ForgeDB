@@ -30,6 +30,82 @@ def command_output(command: list[str]) -> str:
         return f"unavailable: {error}"
 
 
+def total_memory_bytes() -> int | None:
+    if os.name == "nt":
+        class MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return int(status.ullTotalPhys)
+        return None
+
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+
+    try:
+        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def processor_model() -> str | None:
+    if platform.system() == "Linux":
+        try:
+            for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+                name, separator, value = line.partition(":")
+                if separator and name.strip() == "model name":
+                    return value.strip() or None
+        except OSError:
+            pass
+    return os.environ.get("PROCESSOR_IDENTIFIER") or platform.processor() or None
+
+
+def filesystem_type(root: Path) -> str | None:
+    if os.name == "nt":
+        # Get the actual mount point, not just the drive letter, which may
+        # describe a different filesystem for directory-mounted volumes.
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        volume_path = ctypes.create_unicode_buffer(32768)
+        fs_name = ctypes.create_unicode_buffer(256)
+        get_path = kernel32.GetVolumePathNameW
+        get_path.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_path.restype = wintypes.BOOL
+        get_info = kernel32.GetVolumeInformationW
+        get_info.argtypes = [
+            wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD,
+        ]
+        get_info.restype = wintypes.BOOL
+        if get_path(str(root), volume_path, len(volume_path)) and get_info(
+            volume_path.value, None, 0, None, None, None, fs_name, len(fs_name)
+        ):
+            return fs_name.value or None
+        return None
+    if platform.system() == "Linux":
+        value = command_output(["stat", "-f", "-c", "%T", "--", str(root)])
+        return None if value.startswith("unavailable:") else value or None
+    return None
+
+
 def linux_rss_bytes(pid: int) -> int | None:
     try:
         for line in Path(f"/proc/{pid}/status").read_text(encoding="ascii").splitlines():
@@ -241,9 +317,12 @@ def main() -> int:
         "schema_version": 1,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "commit": command_output(["git", "rev-parse", "HEAD"]),
+        "working_tree": command_output(["git", "status", "--porcelain", "--untracked-files=no"]),
         "workload": {
             "rows": args.rows,
             "value_bytes": args.value_bytes,
+            "initial_value_bytes": args.rows * args.value_bytes,
+            "cache_state": "uncontrolled OS cache; fresh database; engine reopen only",
             "requested_seconds": args.seconds,
             "data_root": str(data_root),
             "durability": args.durability,
@@ -256,7 +335,9 @@ def main() -> int:
             "system": platform.system(),
             "release": platform.release(),
             "machine": platform.machine(),
-            "processor": platform.processor() or "unavailable",
+            "processor": processor_model(),
+            "total_memory_bytes": total_memory_bytes(),
+            "data_filesystem": filesystem_type(data_root),
             "logical_cpu_count": os.cpu_count(),
             "python": sys.version.split()[0],
             "rustc": command_output(["rustc", "--version"]),
@@ -278,6 +359,8 @@ def main() -> int:
             "Amplification values are workload-specific measurements, not universal SLAs.",
             "Peak RSS is measured by /proc high-water RSS on Linux and sampled PSAPI peak working set on Windows.",
             "Compare reports only when workload and host conditions are recorded and sufficiently similar.",
+            "Engine-cold latency is the first read after reopen, not an OS-cold cache measurement.",
+            "Total physical memory may differ from a container's memory limit.",
         ],
     }
 

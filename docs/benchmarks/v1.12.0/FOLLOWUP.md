@@ -91,3 +91,25 @@ reproducibility, SBOM/provenance attestation, SemVer, and storage compatibility
 workflows. These results apply to that head and must be repeated for subsequent
 code changes. No registry publication, release tag, or issue closure is
 implied.
+
+## 1 GiB Sync churn smoke (#80, 2026-12-25)
+
+[Raw local report](soak-smoke-1gib-sync.json), collected on engine head
+`83e1f26` using Rust 1.89.0 and the metadata-only runner patch. Initial
+value payload was exactly 1 GiB (8,192 × 128 KiB). The benchmark requested
+30 seconds of Sync churn, executed 4,032 operations, then flushed, performed
+deep verification and reopened read-only. End-to-end runtime including
+setup and verification was 65.553 seconds; peak sampled process RSS was
+115.7 MiB. P95/P99 batch latencies were 1,156/1,515 ms, SST write
+amplification 2.5031, merge-read amplification 3.6155, live-SST space
+amplification 1.0402. These latencies include the benchmark's read/check/write
+work in each batch, not a pure individual write latency.
+
+The runner now reports the data filesystem, CPU model, physical memory,
+source-tree status, initial value bytes and cache state. The filesystem label
+is the OS-reported filesystem family, not a claim about storage hardware.
+The run used a shared Linux environment; no approved regression thresholds
+were supplied (all gates disabled) and the first read after reopen is **not**
+a controlled OS-cold read. This is a scale-specific smoke result only.
+The required 12–24 hour runs, 10/100 GiB, approved gates and independent
+OS-cold tests remain outstanding.

@@ -75,3 +75,29 @@ dependencies remain unchanged. This gate exercises released API consumers,
 not every conceivable SemVer change, and does not prove docs.rs hosting or
 publication. A full API-signature SemVer review plus actual registry name,
 ownership, packaging and installed-package verification remain release gates.
+
+## Offline verification of real registry archives
+
+Run this preflight from the repository root:
+
+```bash
+python scripts/check_registry_packages.py
+```
+
+This stage packages all seven renamed packages in dependency order with
+`cargo package --offline --all-features`, including Cargo's build verification.
+Each exact archive is checked for its license and normalized publication
+metadata, hashed, then added to a temporary **local registry**. Dependent
+packages must resolve the preceding archives, not source path dependencies.
+The final step installs the CLI from those archives with its lockfile and
+executes the installed binary to verify the version. The disposable workspace,
+local registry and install root are deleted automatically. The source
+replacement is scoped to these Cargo invocations; no package is uploaded,
+no credentials are needed, and no global Cargo configuration is altered.
+
+A plain offline `cargo package --workspace` is insufficient while the
+internal names have not been published: Cargo cannot resolve those dependency
+versions from the real index. The isolated preflight does not replace checking
+name availability, actual account ownership, docs.rs hosting or authorized
+publication. CI runs the preflight on Linux before compiling prior release
+API consumers.

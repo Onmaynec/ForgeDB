@@ -8,7 +8,6 @@ results can be compared without treating shared CI hardware as a release gate.
 from __future__ import annotations
 
 import argparse
-import ctypes
 import hashlib
 import json
 import os
@@ -21,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from benchmark_soak import peak_rss_bytes
+from benchmark_soak import peak_rss_bytes, total_memory_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 METRIC_PATTERN = re.compile(r"\b(p50_ns|p95_ns|p99_ns|iterator_peak_bytes|setup_p50_ns|setup_p95_ns|setup_p99_ns|warm_setup_ns|warm_scan_ns|warm_iteration_ns)=(\d+)")
@@ -51,40 +50,6 @@ def command_output(command: list[str], cwd: Path = ROOT) -> str:
         ).strip()
     except (OSError, subprocess.CalledProcessError) as error:
         return f"unavailable: {error}"
-
-
-def total_memory_bytes() -> int | None:
-    if os.name == "nt":
-        class MemoryStatusEx(ctypes.Structure):
-            _fields_ = [
-                ("dwLength", ctypes.c_ulong),
-                ("dwMemoryLoad", ctypes.c_ulong),
-                ("ullTotalPhys", ctypes.c_ulonglong),
-                ("ullAvailPhys", ctypes.c_ulonglong),
-                ("ullTotalPageFile", ctypes.c_ulonglong),
-                ("ullAvailPageFile", ctypes.c_ulonglong),
-                ("ullTotalVirtual", ctypes.c_ulonglong),
-                ("ullAvailVirtual", ctypes.c_ulonglong),
-                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-            ]
-
-        status = MemoryStatusEx()
-        status.dwLength = ctypes.sizeof(status)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return int(status.ullTotalPhys)
-        return None
-
-    try:
-        for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) * 1024
-    except (OSError, ValueError, IndexError):
-        pass
-
-    try:
-        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
-    except (AttributeError, OSError, ValueError):
-        return None
 
 
 def parse_metrics(output: str) -> dict[str, int]:

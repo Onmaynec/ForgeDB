@@ -1,0 +1,101 @@
+{
+  "commit": "83e1f2633d221be10603f5243894a3c3b703b435",
+  "environment": {
+    "cargo": "cargo 1.89.0 (c24e10642 2025-06-23)",
+    "data_filesystem": "ext2/ext3",
+    "logical_cpu_count": 9,
+    "machine": "x86_64",
+    "os": "Linux-6.18.64-x86_64-with-glibc2.41",
+    "processor": "INTEL(R) XEON(R) PLATINUM 8573C",
+    "python": "3.12.16",
+    "release": "6.18.64",
+    "rustc": "rustc 1.89.0 (29483883e 2025-08-04)",
+    "system": "Linux",
+    "total_memory_bytes": 10451398656
+  },
+  "gate_violations": [],
+  "gates": {
+    "max_live_space_amp": {
+      "enabled": false,
+      "limit": 0.0,
+      "observed": 1.0402
+    },
+    "max_merge_read_amp": {
+      "enabled": false,
+      "limit": 0.0,
+      "observed": 3.6155
+    },
+    "max_p95_batch_ms": {
+      "enabled": false,
+      "limit": 0.0,
+      "observed": 1156.047535
+    },
+    "max_p99_batch_ms": {
+      "enabled": false,
+      "limit": 0.0,
+      "observed": 1514.820815
+    },
+    "max_rss_mb": {
+      "enabled": false,
+      "limit": 0.0,
+      "observed": 115.68359375
+    },
+    "max_sst_write_amp": {
+      "enabled": false,
+      "limit": 0.0,
+      "observed": 2.5031
+    }
+  },
+  "generated_at": "2026-12-25T09:04:06.823338+00:00",
+  "metrics": {
+    "committed_payload_bytes": 1594137602,
+    "compaction_input_bytes": 2881808346,
+    "compaction_output_bytes": 2394899411,
+    "engine_cold_ns": 22554,
+    "flush_output_bytes": 1595341722,
+    "live_sst_bytes": 1108432787,
+    "live_sst_space_amp": 1.0402,
+    "merge_read_amp": 3.6155,
+    "operations": 4032,
+    "p95_batch_ns": 1156047535,
+    "p99_batch_ns": 1514820815,
+    "promoted_bytes": 808017228,
+    "replacement_verify_bytes": 0,
+    "retirement_fingerprint_bytes": 2881808346,
+    "rows": 8192,
+    "seconds": 30,
+    "sst_write_amp": 2.5031,
+    "value_bytes": 131072,
+    "warm_ns": 1089
+  },
+  "notes": [
+    "Amplification values are workload-specific measurements, not universal SLAs.",
+    "Peak RSS is measured by /proc high-water RSS on Linux and sampled PSAPI peak working set on Windows.",
+    "Compare reports only when workload and host conditions are recorded and sufficiently similar.",
+    "Engine-cold latency is the first read after reopen, not an OS-cold cache measurement.",
+    "Total physical memory may differ from a container's memory limit."
+  ],
+  "peak_rss_bytes": 121303040,
+  "raw_output": "rows=8192 value_bytes=131072 seconds=30 operations=4032 p95_batch_ns=1156047535 p99_batch_ns=1514820815 engine_cold_ns=22554 warm_ns=1089\ncommitted_payload_bytes=1594137602 flush_output_bytes=1595341722 compaction_input_bytes=2881808346 compaction_output_bytes=2394899411 promoted_bytes=808017228 replacement_verify_bytes=0 retirement_fingerprint_bytes=2881808346 live_sst_bytes=1108432787 sst_write_amp=2.5031 merge_read_amp=3.6155 live_sst_space_amp=1.0402\n",
+  "schema_version": 1,
+  "working_tree": "M scripts/benchmark_independent.py\n M scripts/benchmark_soak.py\n M scripts/test_benchmark_soak.py",
+  "workload": {
+    "cache_state": "uncontrolled OS cache; fresh database; engine reopen only",
+    "command": [
+      "/workspace/scratch/95702d6e720d/ForgeDB/target/release/examples/churn_bench",
+      "8192",
+      "131072",
+      "30",
+      "/workspace/scratch/95702d6e720d/soak-scratch",
+      "sync"
+    ],
+    "data_root": "/workspace/scratch/95702d6e720d/soak-scratch",
+    "durability": "sync",
+    "elapsed_seconds": 65.553,
+    "initial_value_bytes": 1073741824,
+    "requested_seconds": 30,
+    "rows": 8192,
+    "setup_grace_seconds": 600,
+    "value_bytes": 131072
+  }
+}

@@ -138,6 +138,9 @@ jobs:
           python3 scripts/prepare_registry.py --out "$RUNNER_TEMP/forgedb-registry"
           cd "$RUNNER_TEMP/forgedb-registry"
           cargo test --locked --offline --workspace --all-features
+      - name: Verify registry archives and install CLI from temporary local registry
+        if: runner.os == 'Linux'
+        run: python scripts/check_registry_packages.py
       - name: Compile previous release API consumers against registry workspace
         if: runner.os == 'Linux'
         run: python scripts/check_registry_api.py --baseline v1.11.0
